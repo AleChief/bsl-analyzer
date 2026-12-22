@@ -4,6 +4,7 @@ use stdx::case::CaseExt;
 use base_db::FileIdInput;
 use bsl_metadata::MdoType;
 use rustc_hash::{FxHashMap, FxHashSet};
+use sdbl_hir::AttributeRead;
 
 use vfs::FileId;
 
@@ -1155,17 +1156,17 @@ pub(crate) fn project_module_call_edges(
 
 /// Project one module's SDBL query references into `query_ref` graph edges: a
 /// method (or module body) that runs a query reading a metadata object links to
-/// that object's `Mdo` node (coarse) and to each read attribute's `Attribute`
-/// node (precise). `mdo_canonical` is shared with [`project_module_call_edges`]
-/// so query- and call-derived `Mdo` nodes are the same node. The `seen_*` sets
-/// dedup across the whole workspace ("this method reads Catalog X" once), so they
+/// that object's `Mdo` node (coarse) and to each read attribute's `Attribute` or
+/// `TabularSectionAttribute` node (precise). `mdo_canonical` is shared with
+/// [`project_module_call_edges`] so query- and call-derived `Mdo` nodes are the same
+/// node. The `seen_*` sets dedup across the whole workspace ("this method reads Catalog X" once), so they
 /// are threaded through every module's projection rather than reset per module.
 pub(crate) fn project_module_query_edges(
     db: &dyn crate::configs::ConfigsDatabase,
     module: ModuleId,
     mdo_canonical: &mut MdoCanonical,
     seen_query_ref: &mut FxHashSet<(GraphNode, MdoType, String)>,
-    seen_query_attr: &mut FxHashSet<(GraphNode, MdoType, String, String)>,
+    seen_query_attr: &mut FxHashSet<(GraphNode, AttributeRead)>,
 ) -> Vec<WorkspaceCallEdge> {
     let refs = collect_module_query_refs(db, module);
     project_collected_query_edges(&refs, mdo_canonical, seen_query_ref, seen_query_attr)
@@ -1185,8 +1186,8 @@ struct QueryRefSite {
     from: GraphNode,
     /// Coarse reads: object X is read (survives unresolved columns, e.g. `ВЫБРАТЬ *`).
     tables: Vec<(MdoType, String)>,
-    /// Precise reads: object X's attribute Y is read.
-    attrs: Vec<(MdoType, String, String)>,
+    /// Precise reads: attribute Y of object X, or of its tabular section, is read.
+    attrs: Vec<AttributeRead>,
 }
 
 /// Whether a BSL source slice can possibly contain an SDBL query literal.
@@ -1372,7 +1373,7 @@ fn resolve_dereference_chains(
     db: &dyn crate::configs::ConfigsDatabase,
     file_id: FileId,
     chains: Vec<(MdoType, String, Vec<String>)>,
-    attrs: &mut Vec<(MdoType, String, String)>,
+    attrs: &mut Vec<AttributeRead>,
 ) -> Vec<(MdoType, String)> {
     use bsl_metadata::{is_standard_attribute_name, AttributeType};
 
@@ -1396,7 +1397,12 @@ fn resolve_dereference_chains(
             let is_standard = is_standard_attribute_name(&attribute.name)
                 || attribute.name_en.as_deref().is_some_and(is_standard_attribute_name);
             if !is_standard {
-                attrs.push((mdo_type, object.name.clone(), attribute.name.clone()));
+                attrs.push(AttributeRead {
+                    mdo_type,
+                    object_name: object.name.clone(),
+                    section_name: None,
+                    attr_name: attribute.name.clone(),
+                });
             }
             let next = match &attribute.attr_type {
                 AttributeType::DefinedType { name } => bsl_metadata::resolve_defined_type_terminal(
@@ -1437,7 +1443,7 @@ pub(crate) fn project_collected_query_edges(
     refs: &ModuleQueryRefs,
     mdo_canonical: &mut MdoCanonical,
     seen_query_ref: &mut FxHashSet<(GraphNode, MdoType, String)>,
-    seen_query_attr: &mut FxHashSet<(GraphNode, MdoType, String, String)>,
+    seen_query_attr: &mut FxHashSet<(GraphNode, AttributeRead)>,
 ) -> Vec<WorkspaceCallEdge> {
     use crate::call_graph::{EdgeKind, EdgeProvenance};
 
@@ -1462,23 +1468,25 @@ pub(crate) fn project_collected_query_edges(
                 crosses_client_to_server: false,
             });
         }
-        for (mdo_type, object, attr) in &site.attrs {
-            if !seen_query_attr.insert((
-                from.clone(),
-                *mdo_type,
-                object.fold_lower(),
-                attr.fold_lower(),
-            )) {
+        for read in &site.attrs {
+            if !seen_query_attr.insert((from.clone(), fold_attribute_read(read))) {
                 continue;
             }
-            let canon = mdo_canonical.canonical(*mdo_type, object);
+            let mdo_type = read.mdo_type;
+            let object_name = mdo_canonical.canonical(mdo_type, &read.object_name);
+            let attr_name = crate::name::Name::new(&read.attr_name);
+            let to = match &read.section_name {
+                Some(section) => GraphNode::TabularSectionAttribute {
+                    mdo_type,
+                    object_name,
+                    section_name: crate::name::Name::new(section),
+                    attr_name,
+                },
+                None => GraphNode::Attribute { mdo_type, object_name, attr_name },
+            };
             edges.push(WorkspaceCallEdge {
                 from: from.clone(),
-                to: GraphNode::Attribute {
-                    mdo_type: *mdo_type,
-                    object_name: canon,
-                    attr_name: crate::name::Name::new(attr),
-                },
+                to,
                 kind: EdgeKind::QueryRef,
                 provenance: EdgeProvenance::Inferred,
                 call_site: crate::call_graph::CallSite::NotRecorded,
@@ -1487,6 +1495,17 @@ pub(crate) fn project_collected_query_edges(
         }
     }
     edges
+}
+
+/// `read` with its names case-folded: the identity under which two spellings of one
+/// attribute are the same read.
+fn fold_attribute_read(read: &AttributeRead) -> AttributeRead {
+    AttributeRead {
+        mdo_type: read.mdo_type,
+        object_name: read.object_name.fold_lower(),
+        section_name: read.section_name.as_ref().map(|section| section.fold_lower()),
+        attr_name: read.attr_name.fold_lower(),
+    }
 }
 
 /// A metadata object a method touches through a manager (creation / find /
@@ -1522,8 +1541,8 @@ pub struct MethodOutboundFacts {
     pub manager_refs: Vec<ManagerRef>,
     /// Metadata objects read by an SDBL query (coarse — survives `ВЫБРАТЬ *`).
     pub query_reads: Vec<(MdoType, String)>,
-    /// Metadata attributes read by an SDBL query (precise).
-    pub query_attr_reads: Vec<(MdoType, String, String)>,
+    /// Metadata attributes read by an SDBL query (precise), tabular-section columns included.
+    pub query_attr_reads: Vec<AttributeRead>,
 }
 
 /// Project one method's outbound graph facts for embedding enrichment. Pure per
@@ -1586,9 +1605,7 @@ pub fn method_outbound_facts(
         for (ty, name) in &site.tables {
             query_reads.push((*ty, name.clone()));
         }
-        for (ty, object, attr) in &site.attrs {
-            query_attr_reads.push((*ty, object.clone(), attr.clone()));
-        }
+        query_attr_reads.extend(site.attrs.iter().cloned());
     }
 
     // Deterministic order + dedup — the embedding cache key must be run-stable.
@@ -1603,16 +1620,20 @@ pub fn method_outbound_facts(
     });
     manager_refs.dedup();
     query_reads.sort_by(|a, b| (a.0.english_name(), &a.1).cmp(&(b.0.english_name(), &b.1)));
-    query_attr_reads
-        .sort_by(|a, b| (a.0.english_name(), &a.1, &a.2).cmp(&(b.0.english_name(), &b.1, &b.2)));
+    query_attr_reads.sort_by(|a, b| {
+        (a.mdo_type.english_name(), &a.object_name, &a.section_name, &a.attr_name).cmp(&(
+            b.mdo_type.english_name(),
+            &b.object_name,
+            &b.section_name,
+            &b.attr_name,
+        ))
+    });
     // Names are case-insensitive, and one object reaches here under both its written and its
     // declared spelling; the first spelling in the order above stands for it.
     let mut seen_reads = FxHashSet::default();
     query_reads.retain(|(ty, name)| seen_reads.insert((*ty, name.fold_lower())));
     let mut seen_attr_reads = FxHashSet::default();
-    query_attr_reads.retain(|(ty, object, attr)| {
-        seen_attr_reads.insert((*ty, object.fold_lower(), attr.fold_lower()))
-    });
+    query_attr_reads.retain(|read| seen_attr_reads.insert(fold_attribute_read(read)));
 
     MethodOutboundFacts {
         dispatch,
@@ -1683,7 +1704,7 @@ pub fn workspace_call_graph_query(
     // edges so it shares the populated `mdo_canonical`; the `seen_*` sets dedup
     // across the whole workspace.
     let mut seen_query_ref: FxHashSet<(GraphNode, MdoType, String)> = FxHashSet::default();
-    let mut seen_query_attr: FxHashSet<(GraphNode, MdoType, String, String)> = FxHashSet::default();
+    let mut seen_query_attr: FxHashSet<(GraphNode, AttributeRead)> = FxHashSet::default();
     for &module in &modules {
         let edges = project_module_query_edges(
             db,

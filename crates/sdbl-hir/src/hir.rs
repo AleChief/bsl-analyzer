@@ -110,14 +110,25 @@ impl SdblHir {
     }
 }
 
+/// A declared attribute a query reads. The section and the attribute are named as the
+/// metadata declares them; the object, as the source that brought it in spells it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AttributeRead {
+    pub mdo_type: MdoType,
+    pub object_name: String,
+    /// The tabular section the attribute is a column of. `None` for an attribute of the
+    /// object itself, which may bear the same name as a column of one of its sections.
+    pub section_name: Option<String>,
+    pub attr_name: String,
+}
+
 impl SdblHir {
     /// Metadata-object attributes read by this query, resolved per query level
     /// (each subquery is its own scope). Conservative first-hop only: an explicit
     /// `alias.field`, or an unqualified `field` that matches exactly one table in
     /// scope (ambiguous matches are skipped). Register dimension/resource/attribute
-    /// columns count. Standard (platform) fields are skipped. Returns
-    /// `(mdo_type, object_name, attr_name)` with declared metadata names.
-    pub fn collect_resolved_attributes(&self, out: &mut Vec<(MdoType, String, String)>) {
+    /// columns count. Standard (platform) fields are skipped.
+    pub fn collect_resolved_attributes(&self, out: &mut Vec<AttributeRead>) {
         use std::collections::HashMap;
 
         // This level's resolved tables: case-insensitive alias → table, and the
@@ -398,19 +409,26 @@ fn find_attr_field<'a>(table: &'a ResolvedTable, col: &str) -> Option<&'a FieldD
     }
 }
 
-/// The (mdo_type, declared object name, declared attribute name) for a resolved
-/// field, or `None` for temp tables (no metadata object) and standard fields. A
-/// virtual-table field names the declared member it is derived from.
-fn attribute_of(table: &ResolvedTable, field: &FieldDef) -> Option<(MdoType, String, String)> {
+/// The declared attribute behind a resolved field, or `None` for temp tables (no
+/// metadata object) and standard fields. A virtual-table field names the declared
+/// member it is derived from.
+fn attribute_of(table: &ResolvedTable, field: &FieldDef) -> Option<AttributeRead> {
     if field.is_standard {
         return None;
     }
-    let (mdo_type, name) = match table {
-        ResolvedTable::Metadata { mdo_type, name, .. }
-        | ResolvedTable::Register { mdo_type, name, .. } => (*mdo_type, name),
+    let (mdo_type, name, section_name) = match table {
+        ResolvedTable::Metadata { mdo_type, name, tabular_section, .. } => {
+            (*mdo_type, name, tabular_section.clone())
+        }
+        ResolvedTable::Register { mdo_type, name, .. } => (*mdo_type, name, None),
         ResolvedTable::TempTable { .. } => return None,
     };
-    Some((mdo_type, name.clone(), field.source.clone().unwrap_or_else(|| field.name.clone())))
+    Some(AttributeRead {
+        mdo_type,
+        object_name: name.clone(),
+        section_name,
+        attr_name: field.source.clone().unwrap_or_else(|| field.name.clone()),
+    })
 }
 
 /// Resolve a column reference to a metadata attribute, first hop only. Qualified
@@ -420,7 +438,7 @@ fn resolve_column_attribute(
     parts: &[Name],
     by_alias: &std::collections::HashMap<String, &ResolvedTable>,
     resolved: &[&ResolvedTable],
-) -> Option<(MdoType, String, String)> {
+) -> Option<AttributeRead> {
     match parts {
         [] => None,
         [field] => {
@@ -697,6 +715,9 @@ pub enum ResolvedTable {
     Metadata {
         mdo_type: MdoType,
         name: String,
+        /// The declared name of the tabular section whose rows this table holds. `None` when
+        /// the table is the object itself, or when its third segment names no declared section.
+        tabular_section: Option<String>,
         fields: Vec<FieldDef>,
         field_model_complete: bool,
     },

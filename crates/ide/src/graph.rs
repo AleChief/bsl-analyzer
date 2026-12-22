@@ -491,8 +491,12 @@ impl Analysis {
         for (ty, obj) in &facts.query_reads {
             reads.push(format!("{}.{}", ty.russian_name(), obj));
         }
-        for (ty, obj, attr) in &facts.query_attr_reads {
-            reads.push(format!("{}.{}.{}", ty.russian_name(), obj, attr));
+        for read in &facts.query_attr_reads {
+            let object = format!("{}.{}", read.mdo_type.russian_name(), read.object_name);
+            reads.push(match &read.section_name {
+                Some(section) => format!("{object}.{section}.{}", read.attr_name),
+                None => format!("{object}.{}", read.attr_name),
+            });
         }
         reads.sort();
         reads.dedup();
@@ -884,6 +888,18 @@ fn accumulate_method_edges(
                         "{}.{}.{}",
                         mdo_type.russian_name(),
                         object_name.as_str(),
+                        attr_name.as_str()
+                    )),
+                    GraphNode::TabularSectionAttribute {
+                        mdo_type,
+                        object_name,
+                        section_name,
+                        attr_name,
+                    } => Some(format!(
+                        "{}.{}.{}.{}",
+                        mdo_type.russian_name(),
+                        object_name.as_str(),
+                        section_name.as_str(),
                         attr_name.as_str()
                     )),
                     _ => None,

@@ -18,9 +18,9 @@ pub use diagnostics::{
     SdblDiagnostic, VirtualTableParameterProblem, SCHEDULE_DATA_NULL_MESSAGE,
 };
 pub use hir::{
-    ExprHir, FieldDef, FieldHir, FunctionKind, GroupByHir, InValues, JoinHir, JoinType, Name,
-    OrderByHir, OrderByItem, ParameterSource, ParameterSourceUse, ResolvedTable, SdblHir,
-    SdblPackage, SdblQuery, SelectHir, TableRef, UnionHir, WhenClause,
+    AttributeRead, ExprHir, FieldDef, FieldHir, FunctionKind, GroupByHir, InValues, JoinHir,
+    JoinType, Name, OrderByHir, OrderByItem, ParameterSource, ParameterSourceUse, ResolvedTable,
+    SdblHir, SdblPackage, SdblQuery, SelectHir, TableRef, UnionHir, WhenClause,
 };
 pub use lower::{
     lower_sdbl_to_hir, lower_sdbl_to_hir_for_graph, lower_sdbl_to_hir_with_resolver,
