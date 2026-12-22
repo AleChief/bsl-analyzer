@@ -66,7 +66,8 @@ pub fn common_module_call_target(body: &Body, value: ExprIdx) -> Option<Name> {
 /// Soundness is conservative — a variable binds to module `M` only when it unambiguously
 /// holds that module wherever it holds a usable value:
 /// - **every** `Stmt::Assign` to it resolves to the same `M`; any other assignment
-///   (a non-`ОбщийМодуль` right-hand side, or a different module) poisons it;
+///   (a non-`ОбщийМодуль` right-hand side, or a different module) poisons it. `Неопределено`
+///   is skipped: it has no methods, so it is never the receiver of a call that runs;
 /// - it is **not a parameter** (a parameter carries an incoming value, so a use before the
 ///   reassignment, or on a branch where the reassignment did not run, would be wrong);
 /// - it is **not a loop variable** (`Для`/`Для Каждого` rebind it to an element/counter
@@ -103,6 +104,9 @@ pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
         };
         let key = var.as_str().fold_lower();
         if excluded.contains(&key) {
+            continue;
+        }
+        if matches!(body.expr_idx(*value), Expr::Literal(Literal::Undefined)) {
             continue;
         }
         let resolved = common_module_call_target(body, *value);
@@ -186,6 +190,23 @@ mod tests {
             "Процедура Тест()\n    М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    М = 1;\nКонецПроцедуры",
         );
         assert!(v.is_empty(), "reassignment to a non-module must drop the binding, got {v:?}");
+    }
+
+    #[test]
+    fn undefined_does_not_unbind() {
+        for src in [
+            "Процедура Тест(Есть)\n    М = Неопределено;\n    Если Есть Тогда\n        М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    КонецЕсли;\nКонецПроцедуры",
+            "Процедура Тест()\n    М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    М = Неопределено;\nКонецПроцедуры",
+        ] {
+            assert_eq!(bindings(src), vec![("м".to_string(), "Утилиты".to_string())], "{src}");
+        }
+        // Alone it names no module, and it does not hide another value.
+        for src in [
+            "Процедура Тест()\n    М = Неопределено;\n    М.Метод();\nКонецПроцедуры",
+            "Процедура Тест()\n    М = Неопределено;\n    М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    М = ПолучитьДругой();\nКонецПроцедуры",
+        ] {
+            assert!(bindings(src).is_empty(), "{src}");
+        }
     }
 
     #[test]
