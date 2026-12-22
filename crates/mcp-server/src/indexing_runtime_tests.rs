@@ -371,8 +371,20 @@ async fn indexing_observation_bounds() {
     assert_eq!(target(&body, "semantic")["reason_code"], "snapshot_unavailable");
     drop(held);
     let runtime = workspace.server.state.semantic_runtime();
-    let held = runtime.lock().unwrap();
-    let contended = serde_json::to_value(workspace.server.state.workspace_indexing()).unwrap();
+    // Background owners queue for the engine while it is held above, and an observation never
+    // overtakes them. Judge only a sample no owner took part in: taking the engine waits out the
+    // queue, and the admission record shows whether anyone came between that and the sample.
+    let contended = loop {
+        let idle = engine.lock().unwrap();
+        let served = engine.admission_record().0.len();
+        drop(idle);
+        let held = runtime.lock().unwrap();
+        let sample = serde_json::to_value(workspace.server.state.workspace_indexing()).unwrap();
+        drop(held);
+        if engine.queued() == 0 && engine.admission_record().0.len() == served {
+            break sample;
+        }
+    };
     let contended_target = |kind: &str| {
         contended["targets"]
             .as_array()
@@ -387,7 +399,6 @@ async fn indexing_observation_bounds() {
     assert_eq!(contended_target("lexical")["state"], "ready");
     assert_eq!(contended_target("semantic")["state"], "unknown");
     assert!(contended_target("semantic")["progress"].is_null());
-    drop(held);
     for _ in 0..5 {
         let body = status(&workspace.server).await;
         let wire = body["indexing"].to_string();
