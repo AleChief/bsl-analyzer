@@ -263,7 +263,8 @@ fn referred_object(ty: &SdblType) -> Option<&crate::types::MdoRef> {
 impl SdblHir {
     /// Every metadata object this query tree names in an expression rather than as a
     /// source: `ЗНАЧЕНИЕ(Справочник.Серии.ПустаяСсылка)` names `Справочник.Серии`, and
-    /// `ВЫРАЗИТЬ(Т.Упаковка КАК Справочник.Упаковки)` names `Справочник.Упаковки`. The
+    /// `ВЫРАЗИТЬ(Т.Упаковка КАК Справочник.Упаковки)` names `Справочник.Упаковки`, as do
+    /// `ТИП(Справочник.Упаковки)` and `Т.Упаковка ССЫЛКА Справочник.Упаковки`. The
     /// query reads such an object's data, so it is a query read like a FROM table; a
     /// non-metadata `ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход)` names nothing. Names are as
     /// written: whether the object exists is the caller's question.
@@ -306,14 +307,15 @@ impl SdblHir {
     }
 }
 
-/// The object an `ЗНАЧЕНИЕ` or `ВЫРАЗИТЬ` call or a `ССЫЛКА` check names, then every nested expression.
+/// The object an `ЗНАЧЕНИЕ`, `ТИП` or `ВЫРАЗИТЬ` call or a `ССЫЛКА` check names, then every nested
+/// expression.
 fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
     match expr {
         ExprHir::FunctionCall { function, args, cast_target, .. } => {
             if let Some(target) = cast_target {
                 out.push((target.mdo_type, target.name.clone()));
             }
-            if matches!(function, FunctionKind::Value) {
+            if matches!(function, FunctionKind::Value | FunctionKind::Type) {
                 if let Some(ExprHir::ColumnRef { parts, .. }) = args.first() {
                     if let [kind, object, ..] = parts.as_slice() {
                         if let Ok(mdo_type) = kind.as_str().parse::<MdoType>() {

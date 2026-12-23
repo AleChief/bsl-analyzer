@@ -2390,17 +2390,20 @@ fn collect_referenced_objects_names_value_and_cast_targets() {
     assert_eq!(objects, expected);
 }
 
-/// A type check `ССЫЛКА Вид.Объект` names its object in either language and in any place an
-/// expression stands; an unfinished or unknown name gives nothing.
+/// A type check, `ССЫЛКА Вид.Объект` or `ТИП(Вид.Объект)`, names its object in either language and
+/// in any place an expression stands; an unfinished, unknown or overlong name gives nothing.
 #[test]
-fn collect_referenced_objects_names_refs_targets() {
+fn collect_referenced_objects_names_type_check_targets() {
     use crate::hir::SdblHir;
     use bsl_metadata::MdoType;
 
     let code = "ВЫБРАТЬ ВЫБОР КОГДА Т.Предмет ССЫЛКА Документ.Счет ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Вид \
                 ИЗ РегистрСведений.Пометки КАК Т \
                 ГДЕ (Т.Предмет ССЫЛКА Справочник.Товары ИЛИ НЕ Т.Предмет REFS Catalog.Goods) \
-                  И (Т.Предмет ССЫЛКА Справочник.) И Т.Предмет ССЫЛКА Неизвестное.Имя";
+                  И (Т.Предмет ССЫЛКА Справочник.) И Т.Предмет ССЫЛКА Неизвестное.Имя \
+                  И (Т.Предмет ССЫЛКА Справочник.Лишний.Хвост) \
+                  И ТИПЗНАЧЕНИЯ(Т.Предмет) В (ТИП(Документ.Заказ), TYPE(Document.Invoice), ТИП(ЧИСЛО)) \
+                  И ТИПЗНАЧЕНИЯ(Т.Предмет) <> ТИП(Неизвестное.Имя)";
     let package = lower_sdbl_to_hir(&parser::parse_sdbl(code), None);
     let mut objects: Vec<(MdoType, String)> = Vec::new();
     for query in package.queries() {
@@ -2409,6 +2412,8 @@ fn collect_referenced_objects_names_refs_targets() {
     objects.sort();
     let mut expected = vec![
         (MdoType::Document, "Счет".to_string()),
+        (MdoType::Document, "Заказ".to_string()),
+        (MdoType::Document, "Invoice".to_string()),
         (MdoType::Catalog, "Товары".to_string()),
         (MdoType::Catalog, "Goods".to_string()),
     ];

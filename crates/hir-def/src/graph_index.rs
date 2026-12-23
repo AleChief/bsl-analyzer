@@ -2248,7 +2248,7 @@ fn rls_condition_objects(
         }
         sdbl_hir::ResolvedTable::TempTable { .. } => None,
     });
-    // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ` is read only when the configuration declares it.
+    // An object an expression names is read only when the configuration declares it.
     let named = referenced.into_iter().filter_map(|(mdo_type, name)| {
         config
             .as_ref()?
@@ -3041,7 +3041,7 @@ mod role_rls_tests {
 
     #[test]
     fn rls_recovers_value_and_cast_objects() {
-        // An object named by `ЗНАЧЕНИЕ`, `ВЫРАЗИТЬ` or `ССЫЛКА` is read like a subquery table; an
+        // An object named by `ЗНАЧЕНИЕ`, `ВЫРАЗИТЬ`, `ССЫЛКА` or `ТИП` is read like a subquery table; an
         // undeclared one and the restricted object itself are not.
         let found = objs(
             "Контрагенты.Организация <> ЗНАЧЕНИЕ(Справочник.организации.ПустаяСсылка) \
@@ -3049,8 +3049,13 @@ mod role_rls_tests {
         );
         assert_eq!(found, vec![(MdoType::Catalog, "Организации".to_string())]);
 
-        let found = objs("Контрагенты.Организация ССЫЛКА Справочник.Организации");
-        assert_eq!(found, vec![(MdoType::Catalog, "Организации".to_string())]);
+        for condition in [
+            "Контрагенты.Организация ССЫЛКА Справочник.Организации",
+            "ТИПЗНАЧЕНИЯ(Контрагенты.Организация) = ТИП(Справочник.Организации)",
+        ] {
+            let found = objs(condition);
+            assert_eq!(found, vec![(MdoType::Catalog, "Организации".to_string())], "{condition}");
+        }
     }
 
     #[test]
