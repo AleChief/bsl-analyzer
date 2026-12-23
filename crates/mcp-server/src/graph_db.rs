@@ -2404,7 +2404,8 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding',
+                                          'subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],
@@ -2418,7 +2419,8 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding',
+                                          'subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],

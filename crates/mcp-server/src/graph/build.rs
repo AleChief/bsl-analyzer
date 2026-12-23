@@ -12319,6 +12319,37 @@ mod form_twin_tests {
         )
     }
 
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
+    /// Reloads `graph` over the edited tree and compares the rows it then serves with a cold
+    /// build. A reload that declines the patch is right by construction: its caller rebuilds
+    /// everything. A refused one is not: the graph would stay stale.
+    fn assert_reload_matches_cold_build(graph: &GraphState, root: &Path) {
+        match graph.try_incremental_reload(root, 2, 0) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::FallBack => return,
+            PublishAttemptOutcome::Refused(failure) => {
+                panic!("the reload was refused: {}", failure.message)
+            }
+        }
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
+    }
+
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
         let id = if name == "Контрагенты" { 2 } else { 1 };
         write(
@@ -12545,6 +12576,62 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    fn write_role(root: &Path, objects: &[&str]) {
+        write(
+            root,
+            "Roles/Чтение.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Role uuid="00000000-0000-0000-0000-000000000031"><Properties><Name>Чтение</Name></Properties></Role></MetaDataObject>"#,
+        );
+        let rights: String = objects
+            .iter()
+            .map(|object| {
+                format!("<object><name>{object}</name><right><name>Read</name><value>true</value></right></object>")
+            })
+            .collect();
+        write(
+            root,
+            "Roles/Чтение/Ext/Rights.xml",
+            &format!(r#"<Rights xmlns="http://v8.1c.ru/8.2/roles">{rights}</Rights>"#),
+        );
+    }
+
+    /// An object named by a subsystem, a role and a document keeps one edge from each of them
+    /// when its own XML is edited.
+    #[test]
+    fn metadata_delta_keeps_one_incoming_edge_per_config_reference() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog_attribute(root, "Товары", "ИНН");
+        let register = |dimension: &str| {
+            format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><InformationRegister uuid="00000000-0000-0000-0000-000000000021"><Properties><Name>Цены</Name></Properties><ChildObjects><Dimension uuid="00000000-0000-0000-0000-000000000022"><Properties><Name>{dimension}</Name><Type><Type>xs:string</Type></Type></Properties></Dimension></ChildObjects></InformationRegister></MetaDataObject>"#
+            )
+        };
+        write(root, "InformationRegisters/Цены.xml", &register("Товар"));
+        write(
+            root,
+            "Documents/Заказ.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Document uuid="00000000-0000-0000-0000-000000000023"><Properties><Name>Заказ</Name><RegisterRecords><xr:Item xsi:type="xr:MDObjectRef">InformationRegister.Цены</xr:Item></RegisterRecords></Properties><ChildObjects/></Document></MetaDataObject>"#,
+        );
+        write(
+            root,
+            "Subsystems/Продажи.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Subsystem uuid="00000000-0000-0000-0000-000000000024"><Properties><Name>Продажи</Name><Content><xr:Item xsi:type="xr:MDObjectRef">Catalog.Товары</xr:Item></Content></Properties><ChildObjects/></Subsystem></MetaDataObject>"#,
+        );
+        write_role(root, &["Catalog.Товары"]);
+        let graph = started_graph(root);
+        let kinds = full_projection(&crate::cache::graph_db_path(root)).1.join("\n");
+        for kind in ["subsystem_membership", "role_reference", "register_records"] {
+            assert!(kinds.contains(kind), "the fixture has a {kind} edge");
+        }
+
+        write_catalog_attribute(root, "Товары", "КПП");
+        write(root, "InformationRegisters/Цены.xml", &register("Склад"));
+
+        assert_reload_matches_cold_build(&graph, root);
     }
 
     #[test]
