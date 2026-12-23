@@ -1191,11 +1191,19 @@ pub(crate) fn build_graph_database_inner(
     }
     let files = &universe.files;
     let modules: Vec<ModuleId> = files.iter().map(|(f, _)| ModuleId::new(*f)).collect();
+    let roots = project.search_roots.as_ref().expect("validated roots");
+    // Ids are minted from the canonical path, the one every other reader of the workspace
+    // mints them from: a root declared as `.` or through a link walks under a different
+    // spelling. Only a link target outside every root keeps the walked path, having no other
+    // place in the workspace.
     let paths: FxHashMap<FileId, String> = files
         .iter()
         .map(|(f, p)| {
-            let walked = universe.walked_path_for(p).unwrap_or(p);
-            (*f, walked.to_string_lossy().replace('\\', "/"))
+            let named = match roots.key_of_path(p) {
+                Some(_) => p,
+                None => universe.walked_path_for(p).unwrap_or(p),
+            };
+            (*f, named.to_string_lossy().replace('\\', "/"))
         })
         .collect();
     let file_paths: FxHashMap<FileId, PathBuf> =
@@ -1218,7 +1226,6 @@ pub(crate) fn build_graph_database_inner(
 
     let mut writer = GraphDbWriter::create(out_path)?;
     writer.set_workspace_roots(project.search_roots.as_ref());
-    let roots = project.search_roots.as_ref().expect("validated roots");
     let aliases = universe
         .file_key_aliases(roots)
         .ok_or_else(|| anyhow::anyhow!("graph scan file is outside registered workspace roots"))?;

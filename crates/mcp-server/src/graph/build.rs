@@ -12547,6 +12547,27 @@ mod form_twin_tests {
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
     }
 
+    /// A root declared as `.` leaves no trace in the ids of its files: every other reader of
+    /// the workspace names them by the canonical path.
+    #[test]
+    fn a_dot_root_mints_canonical_file_ids() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        for rel in ["CommonForms/Карточка", "ext/a/CommonForms/Другая"] {
+            write(root, &format!("{rel}/Ext/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
+        }
+        let out = root.join("out/graph.db");
+        build(root, &out);
+
+        let ids = full_projection(&out).0.join("\n");
+
+        for rel in ["CommonForms/Карточка", "ext/a/CommonForms/Другая"] {
+            let id = format!("method/file/{rel}/Ext/Form/Module.bsl::П");
+            assert!(ids.contains(&id), "{id} is missing from {ids}");
+        }
+    }
+
     #[test]
     fn incremental_form_reload_deduplicates_case_variant_extension_form_edges() {
         let dir = stdx::test_temp::tempdir().unwrap();
