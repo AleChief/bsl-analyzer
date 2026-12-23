@@ -12324,6 +12324,18 @@ mod form_twin_tests {
         )
     }
 
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
         let id = if name == "Контрагенты" { 2 } else { 1 };
         write(
@@ -12550,6 +12562,61 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    /// `Справочники.X.М()` touches the catalog while its manager module does not declare `М`,
+    /// and belongs to the method once it does. The caller is not edited in either direction.
+    #[test]
+    fn a_manager_method_takes_over_the_calls_that_named_it() {
+        use super::super::test_support::write_common_module as write_common;
+
+        let manager = "Catalogs/Товары/Ext/ManagerModule.bsl";
+        let method = |export: &str| format!("Процедура Подобрать(){export}\nКонецПроцедуры\n");
+        for (declared, other) in [
+            (method(" Экспорт"), None),
+            (method(""), None),
+            (method(" Экспорт"), Some("Процедура Иное() Экспорт\nКонецПроцедуры\n")),
+            (method(""), Some("Процедура Иное() Экспорт\nКонецПроцедуры\n")),
+        ] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            sample_workspace(root);
+            write_catalog_attribute(root, "Товары", "Артикул");
+            write_common(
+                root,
+                "Обмен",
+                true,
+                "Процедура Тест() Экспорт\n\tСправочники.Товары.подобрать();\nКонецПроцедуры\n",
+            );
+            if let Some(other) = other {
+                write(root, manager, other);
+            }
+            let graph = started_graph(root);
+            let assert_patched = || {
+                assert!(
+                    matches!(
+                        graph.try_incremental_reload(root, 2, 0),
+                        PublishAttemptOutcome::Published
+                    ),
+                    "the edit is served by a patch, not by a full build",
+                );
+                let cold = root.join("cold.db");
+                build(root, &cold);
+                assert_eq!(
+                    full_projection(&crate::cache::graph_db_path(root)),
+                    full_projection(&cold)
+                );
+            };
+
+            write(root, manager, &format!("{}{declared}", other.unwrap_or_default()));
+            assert_patched();
+
+            match other {
+                Some(other) => write(root, manager, other),
+                None => std::fs::remove_file(root.join(manager)).unwrap(),
+            }
+            assert_patched();
+        }
     }
 
     #[test]

@@ -1078,7 +1078,7 @@ pub(crate) fn build_pg_graph_overlay(
                     )));
                 };
                 healed_scopes.push(scope.clone());
-                if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
+                if let Some(folded) = ide::folded_scope_for_path(&norm) {
                     if folded != scope {
                         healed_scopes.push(folded);
                     }
@@ -1149,7 +1149,7 @@ pub(crate) fn build_pg_graph_overlay(
                         )));
                     };
                     target_scopes.push(scope.clone());
-                    if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
+                    if let Some(folded) = ide::folded_scope_for_path(&norm) {
                         if folded != scope {
                             target_scopes.push(folded);
                         }

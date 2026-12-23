@@ -911,8 +911,8 @@ pub fn workspace_call_graph_via_index(
 /// gains (or exports) that method. Reads only the summary its caller already resolved
 /// (the index phase's reuse entry or the module's own memo) and re-runs only the cheap
 /// locate+find resolution prefix, deliberately NOT touching the edge projection so
-/// edge output stays byte-identical. The `Err` (module-not-found) cases are omitted:
-/// a target module appearing requires a file/`.xml` add, which forces a full rebuild.
+/// edge output stays byte-identical. The `Err` (module-not-found) cases are
+/// recorded by [`extract_missing_module_refs`], which names the target by scope.
 ///
 /// Returns `(target module, lowercased method name)`; the caller is `module`.
 pub fn extract_unresolved_refs(
@@ -1022,7 +1022,7 @@ pub struct BatchCallProjection {
     /// Calls to a metadata-declared common module whose body file is not present in
     /// the current graph. The module name is retained so adding its BSL body can
     /// find and reproject callers without rescanning source text.
-    pub unresolved_declared_common: Vec<(ModuleId, String, String)>,
+    pub unresolved_without_body: Vec<(ModuleId, String, String)>,
 }
 
 /// Workspace-wide state threaded across batches: MDO spelling canonicalization and
@@ -1139,15 +1139,15 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
+        let unresolved_without_body = extract_missing_module_refs(db, module, &raw);
         let query_refs = crate::queries::collect_module_query_refs_from_loaded_bodies(db, module);
-        (resolved, notify_projection_incomplete, unresolved, unresolved_declared_common, query_refs)
+        (resolved, notify_projection_incomplete, unresolved, unresolved_without_body, query_refs)
     });
 
     let mut edges = Vec::new();
     let mut notify_projection_incomplete = Vec::new();
     let mut unresolved = Vec::new();
-    let mut unresolved_declared_common = Vec::new();
+    let mut unresolved_without_body = Vec::new();
     let mut query_refs = Vec::with_capacity(results.len());
     let dispatch = |node: &GraphNode| index.dispatch(node);
     for (summary, incomplete, unres, declared, qrefs) in results {
@@ -1162,7 +1162,7 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
         for (target, method_lower) in unres {
             unresolved.push((summary.module, target, method_lower));
         }
-        unresolved_declared_common.extend(declared);
+        unresolved_without_body.extend(declared);
         query_refs.push(qrefs);
     }
     (
@@ -1170,7 +1170,7 @@ pub fn project_batch_call_edges_with_query_refs<DB: ConfigsDatabase + Clone + Se
             edges,
             notify_projection_incomplete,
             unresolved,
-            unresolved_declared_common,
+            unresolved_without_body,
         },
         BatchQueryRefs(query_refs),
     )
@@ -1223,14 +1223,14 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         let resolved = resolve_summary_via_index(db, module, &raw, index);
         let notify_projection_incomplete = raw.notify_projection_incomplete;
         let unresolved = extract_unresolved_refs(db, module, &raw, index);
-        let unresolved_declared_common = extract_missing_common_module_refs(db, module, &raw);
-        (resolved, notify_projection_incomplete, unresolved, unresolved_declared_common)
+        let unresolved_without_body = extract_missing_module_refs(db, module, &raw);
+        (resolved, notify_projection_incomplete, unresolved, unresolved_without_body)
     });
 
     let mut edges = Vec::new();
     let mut notify_projection_incomplete = Vec::new();
     let mut unresolved = Vec::new();
-    let mut unresolved_declared_common = Vec::new();
+    let mut unresolved_without_body = Vec::new();
     let dispatch = |node: &GraphNode| index.dispatch(node);
     for (summary, incomplete, unres, declared) in &results {
         if *incomplete {
@@ -1244,14 +1244,9 @@ pub fn project_batch_call_edges<DB: ConfigsDatabase + Clone + Send>(
         for (target, method_lower) in unres {
             unresolved.push((summary.module, *target, method_lower.clone()));
         }
-        unresolved_declared_common.extend(declared.iter().cloned());
+        unresolved_without_body.extend(declared.iter().cloned());
     }
-    BatchCallProjection {
-        edges,
-        notify_projection_incomplete,
-        unresolved,
-        unresolved_declared_common,
-    }
+    BatchCallProjection { edges, notify_projection_incomplete, unresolved, unresolved_without_body }
 }
 
 /// The notify-projection screen for one batch. A module is screened only when its text
@@ -1317,10 +1312,12 @@ fn screen_module_notify_projection(
 }
 
 /// Keep a reverse reference for a qualified call only when its common-module
-/// receiver is declared by metadata but currently has no usable source body.
-/// `CallTarget::QualifiedModule` is produced by semantic call lowering, so this
+/// receiver is declared by metadata but currently has no usable source body, and for a
+/// manager call whose object has no manager module: until one appears, that call is an
+/// access to the object itself.
+/// The call targets are produced by semantic call lowering, so this
 /// does not infer receivers from arbitrary field chains or source text.
-fn extract_missing_common_module_refs(
+fn extract_missing_module_refs(
     db: &dyn ConfigsDatabase,
     module: ModuleId,
     summary: &crate::call_graph::ModuleCallSummary,
@@ -1334,21 +1331,31 @@ fn extract_missing_common_module_refs(
     let resolver = Resolver::with_workspace_scope(module);
     let mut refs = Vec::new();
     for edge in &summary.call_edges {
-        let CallTarget::QualifiedModule { module_name, method_name } = &edge.target else {
-            continue;
+        // Match the durable scopes used by `encode_scope`; folding here allows source
+        // spelling to differ from metadata's casing.
+        let (scope, method_name) = match &edge.target {
+            CallTarget::QualifiedModule { module_name, method_name } => {
+                if resolver.locate_common_module_candidates(db, module_name).is_ok()
+                    || db.resolve_common_module(module_name_owner, module_name.as_str()).is_none()
+                {
+                    continue;
+                }
+                (format!("common/{}", module_name.as_str().fold_lower()), method_name)
+            }
+            CallTarget::ManagerAccess {
+                manager_type,
+                object_name,
+                method_name: Some(method_name),
+            } => {
+                if resolver.locate_manager_module(db, *manager_type, object_name).is_ok() {
+                    continue;
+                }
+                let mdo_type = manager_type.to_mdo_type().english_name();
+                (format!("manager/{mdo_type}/{}", object_name.as_str().fold_lower()), method_name)
+            }
+            _ => continue,
         };
-        if resolver.locate_common_module_candidates(db, module_name).is_ok()
-            || db.resolve_common_module(module_name_owner, module_name.as_str()).is_none()
-        {
-            continue;
-        }
-        // Match the durable `common/<name>` scope used by `encode_scope`; folding
-        // here allows source spelling to differ from metadata's casing.
-        refs.push((
-            module,
-            format!("common/{}", module_name.as_str().fold_lower()),
-            method_name.as_str().fold_lower(),
-        ));
+        refs.push((module, scope, method_name.as_str().fold_lower()));
     }
     refs.sort_by(|a, b| (&a.1, &a.2).cmp(&(&b.1, &b.2)));
     refs.dedup();

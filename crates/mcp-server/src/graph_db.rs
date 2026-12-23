@@ -2715,6 +2715,8 @@ const REFRESH_AFFECTED_IN_DEGREE: &str = "INSERT INTO in_degree (id, degree)
 pub struct ModuleProfile {
     pub sig_hash: u64,
     pub exported_lower: std::collections::BTreeSet<String>,
+    /// The lowercased names of all its methods, exported or not.
+    pub declared_lower: std::collections::BTreeSet<String>,
     pub has_collision: bool,
     /// The module's bytes could not be read. Not a property of its declarations —
     /// which is exactly why the caller-delta cannot work with it, see
@@ -2727,6 +2729,7 @@ impl ModuleProfile {
         Self {
             sig_hash: 0,
             exported_lower: std::collections::BTreeSet::new(),
+            declared_lower: std::collections::BTreeSet::new(),
             has_collision: false,
             unread: false,
         }
@@ -2805,6 +2808,7 @@ pub fn recompute_module_profiles_aliased(
             ModuleProfile {
                 sig_hash,
                 exported_lower,
+                declared_lower: lowers.into_iter().collect(),
                 has_collision,
                 unread: index.is_unread(*module).unwrap_or(false),
             },
@@ -2899,8 +2903,7 @@ fn plan_caller_delta(
             let Some(scope) = ide::scope_for_path(file) else {
                 return Ok(None); // not name-keyed → its callers aren't indexable
             };
-            let folded_scope =
-                ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
+            let folded_scope = ide::folded_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
                  WHERE target_scope = ?1 OR target_scope = ?2",
@@ -2942,14 +2945,19 @@ fn plan_caller_delta(
         }
         // Newly-resolvable names: callers that called them were previously unresolved
         // (dropped from `edges`), so find them through the reverse index by scope+name.
-        let added: Vec<&String> =
-            profile.exported_lower.iter().filter(|n| !old_exported.contains(*n)).collect();
+        let mut added: std::collections::BTreeSet<&String> =
+            profile.exported_lower.difference(&old_exported).collect();
+        // A private method of a manager module answers a call too: it takes the call away from
+        // the metadata object, and its removal gives the call back.
+        let old_declared: std::collections::BTreeSet<String> = old_lowers.into_iter().collect();
+        if ide::scope_for_path(file).is_some_and(|scope| scope.starts_with("manager/")) {
+            added.extend(profile.declared_lower.symmetric_difference(&old_declared));
+        }
         if !added.is_empty() {
             let Some(scope) = ide::scope_for_path(file) else {
                 return Ok(None); // not name-keyed → its callers aren't indexable
             };
-            let folded_scope =
-                ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
+            let folded_scope = ide::folded_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
                      WHERE (target_scope = ?1 OR target_scope = ?2) AND method_lower = ?3",
@@ -3545,6 +3553,7 @@ mod tests {
         let profile = ModuleProfile {
             sig_hash: 999,
             exported_lower: std::collections::BTreeSet::new(),
+            declared_lower: std::collections::BTreeSet::new(),
             has_collision: false,
             unread: false,
         };

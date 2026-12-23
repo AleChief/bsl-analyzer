@@ -1368,7 +1368,7 @@ pub fn build_workspace_graph_rows(
                 unresolved_calls.push((scope, method_lower, file));
             }
         }
-        for (caller, scope, method_lower) in proj.unresolved_declared_common {
+        for (caller, scope, method_lower) in proj.unresolved_without_body {
             if let Some(file) = file_of(caller) {
                 unresolved_calls.push((scope, method_lower, file));
             }
@@ -1513,12 +1513,15 @@ pub fn scope_for_path(path: &str) -> Option<String> {
     module_key_for_path(path).map(|k| encode_scope(&k))
 }
 
-/// Folded durable scope for a common module path. Used for reverse references
-/// captured from semantic qualified calls when the declared module has no body
+/// Folded durable scope for a common or manager module path. Used for reverse references
+/// captured from semantic qualified calls when the called module has no body
 /// path yet; Unicode case folding must happen in Rust rather than SQLite `lower()`.
-pub fn folded_common_scope_for_path(path: &str) -> Option<String> {
+pub fn folded_scope_for_path(path: &str) -> Option<String> {
     match module_key_for_path(path)? {
         hir::ModuleKey::Common { name } => Some(format!("common/{}", name.fold_lower())),
+        hir::ModuleKey::Manager { mdo_type, name } => {
+            Some(format!("manager/{}/{}", mdo_type.english_name(), name.fold_lower()))
+        }
         _ => None,
     }
 }
@@ -1679,7 +1682,7 @@ pub fn reproject_changed_modules(
             Some((scope_of(target)?, method_lower, paths.get(&caller.file_id)?.clone()))
         })
         .collect();
-    unresolved_calls.extend(call_proj.unresolved_declared_common.into_iter().filter_map(
+    unresolved_calls.extend(call_proj.unresolved_without_body.into_iter().filter_map(
         |(caller, scope, method_lower)| {
             Some((scope, method_lower, paths.get(&caller.file_id)?.clone()))
         },
