@@ -3041,12 +3041,15 @@ mod role_rls_tests {
 
     #[test]
     fn rls_recovers_value_and_cast_objects() {
-        // An object named by `ЗНАЧЕНИЕ` or `ВЫРАЗИТЬ` is read like a subquery table; an
+        // An object named by `ЗНАЧЕНИЕ`, `ВЫРАЗИТЬ` or `ССЫЛКА` is read like a subquery table; an
         // undeclared one and the restricted object itself are not.
         let found = objs(
             "Контрагенты.Организация <> ЗНАЧЕНИЕ(Справочник.организации.ПустаяСсылка) \
              И ВЫРАЗИТЬ(Контрагенты.Ссылка КАК Справочник.Контрагенты) <> ЗНАЧЕНИЕ(Справочник.Пропавший.ПустаяСсылка)",
         );
+        assert_eq!(found, vec![(MdoType::Catalog, "Организации".to_string())]);
+
+        let found = objs("Контрагенты.Организация ССЫЛКА Справочник.Организации");
         assert_eq!(found, vec![(MdoType::Catalog, "Организации".to_string())]);
     }
 

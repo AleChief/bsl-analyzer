@@ -664,7 +664,10 @@ impl LoweringContext<'_> {
                 }
             }
 
-            ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. } => {}
+            ExprHir::Literal { .. }
+            | ExprHir::Parameter { .. }
+            | ExprHir::RefsTarget { .. }
+            | ExprHir::Missing { .. } => {}
         }
     }
 
@@ -855,6 +858,7 @@ impl LoweringContext<'_> {
             ExprHir::ColumnRef { .. }
             | ExprHir::Literal { .. }
             | ExprHir::Parameter { .. }
+            | ExprHir::RefsTarget { .. }
             | ExprHir::Missing { .. } => {}
         }
     }
@@ -940,6 +944,7 @@ fn direct_operands(expr: &ExprHir) -> Vec<&ExprHir> {
         | ExprHir::Literal { .. }
         | ExprHir::Subquery { .. }
         | ExprHir::Parameter { .. }
+        | ExprHir::RefsTarget { .. }
         | ExprHir::Missing { .. } => Vec::new(),
     }
 }

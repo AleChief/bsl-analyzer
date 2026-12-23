@@ -306,7 +306,7 @@ impl SdblHir {
     }
 }
 
-/// The object an `ЗНАЧЕНИЕ` or `ВЫРАЗИТЬ` call names, then every nested expression.
+/// The object an `ЗНАЧЕНИЕ` or `ВЫРАЗИТЬ` call or a `ССЫЛКА` check names, then every nested expression.
 fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
     match expr {
         ExprHir::FunctionCall { function, args, cast_target, .. } => {
@@ -374,6 +374,7 @@ fn collect_expr_objects(expr: &ExprHir, out: &mut Vec<(MdoType, String)>) {
                 collect_expr_objects(elem, out);
             }
         }
+        ExprHir::RefsTarget { target, .. } => out.push((target.mdo_type, target.name.clone())),
         ExprHir::ColumnRef { .. }
         | ExprHir::Literal { .. }
         | ExprHir::Parameter { .. }
@@ -506,7 +507,10 @@ fn walk_level_expr<'a>(
                 walk_level_expr(elem, cols, subqueries);
             }
         }
-        ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. } => {}
+        ExprHir::Literal { .. }
+        | ExprHir::Parameter { .. }
+        | ExprHir::RefsTarget { .. }
+        | ExprHir::Missing { .. } => {}
     }
 }
 
@@ -569,6 +573,7 @@ fn collect_expr_tables<'a>(expr: &'a ExprHir, out: &mut Vec<&'a ResolvedTable>) 
         ExprHir::ColumnRef { .. }
         | ExprHir::Literal { .. }
         | ExprHir::Parameter { .. }
+        | ExprHir::RefsTarget { .. }
         | ExprHir::Missing { .. } => {}
     }
 }
@@ -1055,6 +1060,12 @@ pub enum ExprHir {
         range: TextRange,
     },
 
+    /// The table a `ССЫЛКА Вид.Объект` check names, the right side of its comparison.
+    RefsTarget {
+        target: MdoRef,
+        range: TextRange,
+    },
+
     Missing {
         range: TextRange,
     },
@@ -1075,12 +1086,12 @@ impl ExprHir {
             Self::Between { ty, .. } => ty,
             Self::Like { ty, .. } => ty,
             Self::IsNull { ty, .. } => ty,
-            Self::Tuple { .. } => &SdblType::Unknown,
+            Self::Tuple { .. } | Self::RefsTarget { .. } => &SdblType::Unknown,
             Self::Missing { .. } => &SdblType::Error,
         }
     }
 
-    /// The same expression typed `new_ty`; a tuple and a missing expression carry no type.
+    /// The same expression typed `new_ty`; a tuple, a `ССЫЛКА` target and a missing expression carry no type.
     pub fn with_type(mut self, new_ty: SdblType) -> Self {
         match &mut self {
             Self::ColumnRef { ty, .. }
@@ -1095,7 +1106,7 @@ impl ExprHir {
             | Self::Between { ty, .. }
             | Self::Like { ty, .. }
             | Self::IsNull { ty, .. } => *ty = new_ty,
-            Self::Tuple { .. } | Self::Missing { .. } => {}
+            Self::Tuple { .. } | Self::RefsTarget { .. } | Self::Missing { .. } => {}
         }
         self
     }
@@ -1115,6 +1126,7 @@ impl ExprHir {
             Self::Like { range, .. } => *range,
             Self::IsNull { range, .. } => *range,
             Self::Tuple { range, .. } => *range,
+            Self::RefsTarget { range, .. } => *range,
             Self::Missing { range } => *range,
         }
     }
@@ -1463,6 +1475,7 @@ impl SdblPackage {
             ExprHir::ColumnRef { .. }
             | ExprHir::Literal { .. }
             | ExprHir::Parameter { .. }
+            | ExprHir::RefsTarget { .. }
             | ExprHir::Missing { .. } => {}
         }
     }

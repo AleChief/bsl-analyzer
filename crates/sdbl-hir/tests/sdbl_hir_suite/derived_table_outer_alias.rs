@@ -225,7 +225,10 @@ fn collect_table(table: &TableRef, out: &mut Refs) {
 fn collect_expr(expr: &ExprHir, out: &mut Refs) {
     match expr {
         ExprHir::ColumnRef { range, ty, .. } => out.push((*range, ty.clone())),
-        ExprHir::Literal { .. } | ExprHir::Parameter { .. } | ExprHir::Missing { .. } => {}
+        ExprHir::Literal { .. }
+        | ExprHir::Parameter { .. }
+        | ExprHir::RefsTarget { .. }
+        | ExprHir::Missing { .. } => {}
         ExprHir::BinaryOp { lhs, rhs, .. } => {
             collect_expr(lhs, out);
             collect_expr(rhs, out);
