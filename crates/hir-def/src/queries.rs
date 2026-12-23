@@ -1264,8 +1264,8 @@ struct QueryRefSite {
 /// [`crate::body::lower::utils::looks_like_sdbl`] only accepts string literals whose
 /// first word is `ВЫБРАТЬ`, `SELECT`, `УНИЧТОЖИТЬ`, or `DROP`. A slice without `"` holds
 /// no string literal at all; a slice with neither `+` (string concatenation that could
-/// split a keyword) nor `#` (preprocessor tearing a literal) cannot match unless one of
-/// those four keywords appears in its text.
+/// split a keyword or hold a query after a separator) nor `#` (preprocessor tearing a
+/// literal) cannot match unless one of those four keywords appears in its text.
 fn slice_may_contain_sdbl(slice: &str) -> bool {
     if !slice.contains('"') {
         return false;

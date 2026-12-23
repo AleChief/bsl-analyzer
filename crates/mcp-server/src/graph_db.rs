@@ -111,7 +111,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 31: an incremental patch left a common module's row on the file that defined it before its
 // `Module.bsl` appeared or went. A version-30 graph can hold such a row while every source
 // fingerprint matches, so it must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 31;
+// 33: a piece of a query text concatenated with a run-time value yields the `query_ref` edges of
+// every query in it, not only of a piece whose first word starts a query. Version-32 graphs lack
+// those edges for unchanged sources, so they must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 33;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its

@@ -22,6 +22,7 @@ smol_str.workspace = true
 smallvec.workspace = true
 text-size.workspace = true
 tracing.workspace = true
+lexer.workspace = true
 parser.workspace = true
 parser-error.workspace = true
 sdbl-hir.workspace = true
@@ -35,7 +36,6 @@ indexmap.workspace = true
 
 [dev-dependencies]
 expect-test.workspace = true
-lexer.workspace = true
 parser.workspace = true
 ide-db.workspace = true
 

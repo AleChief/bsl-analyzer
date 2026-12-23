@@ -13,6 +13,10 @@ use text_size::TextSize;
 use vfs::{FileId, FileSet, VfsPath};
 
 fn query_errors(source: &str) -> Vec<Diagnostic> {
+    diagnostics_of(source, DiagnosticCode::QueryParseError)
+}
+
+fn diagnostics_of(source: &str, code: DiagnosticCode) -> Vec<Diagnostic> {
     let mut db = RootDatabaseImpl::new();
     let file_id = FileId(0);
     let mut files = FileSet::default();
@@ -22,7 +26,7 @@ fn query_errors(source: &str) -> Vec<Diagnostic> {
     db.set_file_text(file_id, source);
     ide_diagnostics::file_diagnostics(&db, file_id, &DiagnosticsConfig::all_enabled())
         .into_iter()
-        .filter(|diagnostic| diagnostic.code == DiagnosticCode::QueryParseError)
+        .filter(|diagnostic| diagnostic.code == code)
         .collect()
 }
 
@@ -161,6 +165,26 @@ fn a_literal_concatenated_with_a_run_time_value_is_a_piece() {
         "\tТекст = \"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ \"\n\
          \t\t+ ?(Флаг, \"Т.Код = 1\", \"Т.Код = 2\");\n\tВозврат Текст;",
     );
+}
+
+#[test]
+fn a_query_after_a_separator_in_a_piece_is_checked_where_it_stands() {
+    for piece in [
+        "; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т",
+        "\n\t|;\n\t|////////\n\t|// второй; запрос\n\t|;\n\t|ВЫБРАТЬ\n\t|\tТ.Ссылка\n\t|ИЗ Справочник.Валюты КАК Т",
+        " КАК Х ГДЕ Х.Имя = \"\"а;\"\"; ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т",
+    ] {
+        let source =
+            method(&format!("\tВозврат Новый Запрос(\"ВЫБРАТЬ 1 КАК Один;\" + Имя + \"{piece}\");"));
+        let field = source.find("Т.Ссылка").unwrap();
+        let without_alias = diagnostics_of(&source, DiagnosticCode::AssignAliasFieldsInQuery);
+        assert_eq!(
+            without_alias.iter().map(|d| (d.range.start().into(), d.range.len().into())).collect::<Vec<_>>(),
+            [(field, "Т.Ссылка".len())],
+            "{source}"
+        );
+        assert_eq!(query_errors(&source).len(), 0, "a piece has no errors of its own\n{source}");
+    }
 }
 
 #[test]
