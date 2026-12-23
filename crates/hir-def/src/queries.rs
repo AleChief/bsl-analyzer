@@ -1227,8 +1227,8 @@ fn push_package_query_refs(
         query.hir.collect_referenced_objects(&mut referenced);
     }
     let dereferenced = resolve_dereference_chains(db, module.file_id, chains, &mut attrs);
-    // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ` is a read only when the configuration
-    // declares it; the declared spelling joins the FROM tables below.
+    // An object an expression names (`ЗНАЧЕНИЕ`, `ТИП`, `ВЫРАЗИТЬ`, `ССЫЛКА`) is a read only when
+    // the configuration declares it; the declared spelling joins the FROM tables below.
     let named = referenced.into_iter().filter_map(|(mdo_type, name)| {
         db.resolve_metadata_object(module.file_id, mdo_type, &name)
             .map(|object| (mdo_type, object.name.clone()))

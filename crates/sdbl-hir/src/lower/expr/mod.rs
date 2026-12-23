@@ -460,7 +460,9 @@ impl LoweringContext<'_> {
             | "ПРЕДСТАВЛЕНИЕ"
             | "PRESENTATION"
             | "ЗНАЧЕНИЕ"
-            | "VALUE" => {
+            | "VALUE"
+            | "ТИП"
+            | "TYPE" => {
                 if let Some(token) = func_name_token.as_ref() {
                     self.record_token(token, crate::source_map::TokenCategory::BuiltinFunction);
                 }
@@ -475,6 +477,7 @@ impl LoweringContext<'_> {
                     "ВЫРАЗИТЬ" | "CAST" => FunctionKind::Cast,
                     "ПРЕДСТАВЛЕНИЕ" | "PRESENTATION" => FunctionKind::Presentation,
                     "ЗНАЧЕНИЕ" | "VALUE" => FunctionKind::Value,
+                    "ТИП" | "TYPE" => FunctionKind::Type,
                     _ => unreachable!(),
                 }
             }
@@ -493,7 +496,7 @@ impl LoweringContext<'_> {
             }
         };
 
-        let args: Vec<ExprHir> = if matches!(function, FunctionKind::Value) {
+        let args: Vec<ExprHir> = if matches!(function, FunctionKind::Value | FunctionKind::Type) {
             self.lower_value_function_args(node)
         } else {
             node.children()
