@@ -1,4 +1,5 @@
-//! Syntactic resolution of `Переменная = ОбщегоНазначения[Клиент].ОбщийМодуль("Имя")`.
+//! Syntactic resolution of `Переменная = ОбщегоНазначения[Клиент].ОбщийМодуль("Имя")`
+//! and of its English spelling, `Variable = Common[Client].CommonModule("Name")`.
 //!
 //! The call graph (`call_graph`) and type inference (`hir-ty`) both need to attribute
 //! `Переменная.Метод(...)` to the common module the variable was bound to. That binding
@@ -15,8 +16,24 @@ use crate::{
     name::Name,
 };
 
-/// If `value` is `<ОбщегоНазначения|ОбщегоНазначенияКлиент>.ОбщийМодуль("Имя")` with a
-/// plain (non-dotted) string-literal argument, return that common-module name. The dotted
+/// Whether `method` is the library function that returns a common module by its name.
+///
+/// The library ships in two script variants and names the function differently in each. It is
+/// configuration code, not a platform member, so no bilingual platform table covers it.
+pub fn is_common_module_accessor(method: &Name) -> bool {
+    matches!(method.as_str().fold_lower().as_str(), "общиймодуль" | "commonmodule")
+}
+
+/// Whether `module` is a library module that declares [`is_common_module_accessor`].
+fn is_common_module_accessor_owner(module: &Name) -> bool {
+    matches!(
+        module.as_str().fold_lower().as_str(),
+        "общегоназначения" | "общегоназначенияклиент" | "common" | "commonclient"
+    )
+}
+
+/// If `value` is `<ОбщегоНазначения|ОбщегоНазначенияКлиент>.ОбщийМодуль("Имя")` or
+/// `<Common|CommonClient>.CommonModule("Name")` with a plain (non-dotted) string-literal argument, return that common-module name. The dotted
 /// form `ОбщийМодуль("Справочники.Имя")` (a manager module) is intentionally rejected.
 pub fn common_module_call_target(body: &Body, value: ExprIdx) -> Option<Name> {
     let Expr::Call { callee, args } = body.expr_idx(value) else {
@@ -26,15 +43,13 @@ pub fn common_module_call_target(body: &Body, value: ExprIdx) -> Option<Name> {
     let Expr::Field { base, field } = body.expr_idx(*callee) else {
         return None;
     };
-    if field.as_str().fold_lower() != "общиймодуль" {
+    if !is_common_module_accessor(field) {
         return None;
     }
     let Expr::Path(base_name) = body.expr_idx(*base) else {
         return None;
     };
-    let base_lower = base_name.as_str().fold_lower();
-    if base_lower != "общегоназначения" && base_lower != "общегоназначенияклиент"
-    {
+    if !is_common_module_accessor_owner(base_name) {
         return None;
     }
     let Expr::Literal(Literal::String(name_lit)) = body.expr_idx(first_arg) else {
@@ -51,7 +66,8 @@ pub fn common_module_call_target(body: &Body, value: ExprIdx) -> Option<Name> {
 /// Soundness is conservative — a variable binds to module `M` only when it unambiguously
 /// holds that module wherever it holds a usable value:
 /// - **every** `Stmt::Assign` to it resolves to the same `M`; any other assignment
-///   (a non-`ОбщийМодуль` right-hand side, or a different module) poisons it;
+///   (a non-`ОбщийМодуль` right-hand side, or a different module) poisons it. `Неопределено`
+///   is skipped: it has no methods, so it is never the receiver of a call that runs;
 /// - it is **not a parameter** (a parameter carries an incoming value, so a use before the
 ///   reassignment, or on a branch where the reassignment did not run, would be wrong);
 /// - it is **not a loop variable** (`Для`/`Для Каждого` rebind it to an element/counter
@@ -88,6 +104,9 @@ pub fn common_module_var_bindings(body: &Body) -> FxHashMap<String, Name> {
         };
         let key = var.as_str().fold_lower();
         if excluded.contains(&key) {
+            continue;
+        }
+        if matches!(body.expr_idx(*value), Expr::Literal(Literal::Undefined)) {
             continue;
         }
         let resolved = common_module_call_target(body, *value);
@@ -148,11 +167,46 @@ mod tests {
     }
 
     #[test]
+    fn english_accessors_also_bind() {
+        for (owner, module) in [("Common", "Utilities"), ("CommonClient", "UtilitiesClient")] {
+            let v = bindings(&format!(
+                "Procedure Test()\n    M = {owner}.CommonModule(\"{module}\");\n    M.Method();\nEndProcedure",
+            ));
+            assert_eq!(v, vec![("m".to_string(), module.to_string())], "{owner}");
+        }
+    }
+
+    #[test]
+    fn same_function_name_in_another_module_is_not_an_accessor() {
+        let v = bindings(
+            "Procedure Test()\n    M = Warehouse.CommonModule(\"Utilities\");\n    M.Method();\nEndProcedure",
+        );
+        assert!(v.is_empty(), "only the library modules declare the accessor, got {v:?}");
+    }
+
+    #[test]
     fn reassignment_to_non_module_poisons() {
         let v = bindings(
             "Процедура Тест()\n    М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    М = 1;\nКонецПроцедуры",
         );
         assert!(v.is_empty(), "reassignment to a non-module must drop the binding, got {v:?}");
+    }
+
+    #[test]
+    fn undefined_does_not_unbind() {
+        for src in [
+            "Процедура Тест(Есть)\n    М = Неопределено;\n    Если Есть Тогда\n        М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    КонецЕсли;\nКонецПроцедуры",
+            "Процедура Тест()\n    М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    М = Неопределено;\nКонецПроцедуры",
+        ] {
+            assert_eq!(bindings(src), vec![("м".to_string(), "Утилиты".to_string())], "{src}");
+        }
+        // Alone it names no module, and it does not hide another value.
+        for src in [
+            "Процедура Тест()\n    М = Неопределено;\n    М.Метод();\nКонецПроцедуры",
+            "Процедура Тест()\n    М = Неопределено;\n    М = ОбщегоНазначения.ОбщийМодуль(\"Утилиты\");\n    М = ПолучитьДругой();\nКонецПроцедуры",
+        ] {
+            assert!(bindings(src).is_empty(), "{src}");
+        }
     }
 
     #[test]
