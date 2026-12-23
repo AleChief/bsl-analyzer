@@ -204,6 +204,7 @@ impl LoweringContext<'_> {
                         owner_kind: *mdo_type,
                         owner_name: name.clone(),
                         members: Vec::new(),
+                        type_name: false,
                     },
                 );
             }
@@ -220,6 +221,7 @@ impl LoweringContext<'_> {
                                 kind: "TabularSection".into(),
                                 name: parts[2].to_string(),
                             }],
+                            type_name: false,
                         },
                     );
                 }

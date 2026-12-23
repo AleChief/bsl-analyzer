@@ -556,7 +556,7 @@ fn xml_queries(
                 continue;
             }
             if let Ok(identity) = db.metadata_identity(file_id, &path) {
-                if &identity == container_identity {
+                if !reference.type_name && &identity == container_identity {
                     container_ranges.push(reference.range);
                 }
                 if identity == plan.target {

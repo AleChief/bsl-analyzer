@@ -621,7 +621,10 @@ fn query_references(
                 if identity == result.target {
                     references.push(reference.range);
                 }
-                if container_identity.as_ref().is_ok_and(|container| container == &identity) {
+                // A type name binds no output, so it is no source for the output policy to cover.
+                if !reference.type_name
+                    && container_identity.as_ref().is_ok_and(|container| container == &identity)
+                {
                     containers.push(reference.range);
                 }
             }
@@ -1126,6 +1129,54 @@ mod tests {
         assert_eq!(preview.edits.len(), 1, "{preview:#?}");
         assert_eq!(preview.edits[0].old_text, "Partners");
         assert_eq!(preview.edits[0].new_text, "Buyers");
+    }
+
+    const TYPE_NAMES: &str = "Процедура Тест()\n Q = Новый Запрос(\"SELECT CAST(Partners.Caption AS Catalog.Partners) AS P FROM Catalog.Partners\");\n Q = Новый Запрос(\"SELECT C.Caption FROM Catalog.Customers AS C WHERE C.Caption = VALUE(Catalog.Partners.EmptyRef)\");\n Q = Новый Запрос(\"ВЫБРАТЬ C.Caption ИЗ Справочник.Customers КАК C ГДЕ C.Caption ССЫЛКА Справочник.Partners\");\nКонецПроцедуры\n";
+
+    #[test]
+    fn metadata_object_references_include_cast_value_and_type_check_names() {
+        let db = database(TYPE_NAMES, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let at = TextSize::from(TYPE_NAMES.find("FROM Catalog.Partners").unwrap() as u32 + 13);
+        let result = crate::references::find_references_at_rich(&db, BASE, at, false, 32);
+        let mut found = result
+            .hits
+            .iter()
+            .filter(|hit| hit.file_id == BASE)
+            .map(|hit| usize::from(hit.range.start()))
+            .collect::<Vec<_>>();
+        found.sort_unstable();
+        let expected =
+            TYPE_NAMES.match_indices(".Partners").map(|(offset, _)| offset + 1).collect::<Vec<_>>();
+        assert_eq!(found, expected, "{result:#?}");
+    }
+
+    #[test]
+    fn metadata_rename_plan_updates_type_names_and_does_not_take_them_for_sources() {
+        use crate::metadata_rename_plan::prepare_metadata_rename_plan;
+        let db = database(TYPE_NAMES, "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let snapshot = plan_snapshot(&db);
+        let mut object = target();
+        object.members.clear();
+        for (path, new_name, expected) in [
+            (
+                object,
+                "Buyers",
+                TYPE_NAMES
+                    .replace("FROM Catalog.Partners", "FROM Catalog.Buyers AS Partners")
+                    .replace(".Partners", ".Buyers"),
+            ),
+            (target(), "Heading", TYPE_NAMES.replace("Partners.Caption", "Partners.Heading")),
+        ] {
+            let plan =
+                prepare_metadata_rename_plan(&db, BASE, &path, new_name, &snapshot, 64).unwrap();
+            assert!(plan.can_apply(), "{new_name}: {:#?}", plan.problems);
+            let module = plan
+                .files
+                .iter()
+                .find(|file| file.relative_path.ends_with("Module.bsl"))
+                .unwrap_or_else(|| panic!("{plan:#?}"));
+            assert_eq!(std::str::from_utf8(&module.after_bytes).unwrap(), expected);
+        }
     }
 
     #[test]

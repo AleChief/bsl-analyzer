@@ -548,6 +548,14 @@ impl LoweringContext<'_> {
             SdblType::Ref(target) if is_cast => Some(target.clone()),
             _ => None,
         };
+        if let Some(target) = &cast_target {
+            let type_node = node.children().find(|c| c.kind() == syntax::SyntaxKind::SDBL_TYPE);
+            if let Some(name) =
+                type_node.as_ref().and_then(|ty| syntax::ast_utils::direct_name_tokens(ty).nth(1))
+            {
+                self.record_type_name(target.mdo_type, name.text(), name.text_range());
+            }
+        }
 
         let ty = if !is_cast {
             self.infer_function_return_type(&function, &args)
@@ -675,6 +683,29 @@ impl LoweringContext<'_> {
         SdblType::Unknown
     }
 
+    /// Records the object an expression names; one the metadata does not have is no reference.
+    fn record_type_name(
+        &mut self,
+        owner_kind: bsl_metadata::MdoType,
+        owner_name: &str,
+        range: TextRange,
+    ) {
+        if self.graph_only
+            || self
+                .resolver
+                .is_some_and(|r| r.resolve_metadata_object(owner_kind, owner_name).is_none())
+        {
+            return;
+        }
+        self.source_map.record_metadata_reference(crate::metadata_reference::MetadataReference {
+            range,
+            owner_kind,
+            owner_name: owner_name.to_string(),
+            members: Vec::new(),
+            type_name: true,
+        });
+    }
+
     fn lower_parameter(&mut self, node: &syntax::SyntaxNode) -> ExprHir {
         // Лексер SDBL склеивает `&` с именем в один токен, поэтому имя не
         // является токеном-именем и берётся из текста токена без ведущего
@@ -733,6 +764,7 @@ impl LoweringContext<'_> {
                     crate::source_map::TokenInfo::new(*range, syntax::SyntaxKind::IDENT, text),
                     crate::source_map::TokenCategory::TableName,
                 );
+                self.record_type_name(mdo_type, text, *range);
             }
 
             if let Some((range, text)) = ident_ranges.get(2) {

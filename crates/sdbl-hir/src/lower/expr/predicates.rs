@@ -65,27 +65,28 @@ fn is_string_literal_syntax(node: &syntax::SyntaxNode) -> bool {
     }
 }
 
-/// The table named after `ССЫЛКА`; an unfinished or unknown name is a missing expression.
-fn refs_target(node: &syntax::SyntaxNode) -> ExprHir {
-    let range = node.text_range();
-    let mut name_parts = node
-        .children_with_tokens()
-        .filter_map(|element| element.into_token())
-        .filter(|token| !token.kind().is_trivia() && token.kind() != syntax::SyntaxKind::DOT)
-        .skip(1);
-
-    let (Some(kind), Some(object), None) =
-        (name_parts.next(), name_parts.next(), name_parts.next())
-    else {
-        return ExprHir::Missing { range };
-    };
-    match kind.text().parse::<bsl_metadata::MdoType>() {
-        Ok(mdo_type) => ExprHir::RefsTarget { target: MdoRef::new(mdo_type, object.text()), range },
-        Err(_) => ExprHir::Missing { range },
-    }
-}
-
 impl LoweringContext<'_> {
+    /// The table named after `ССЫЛКА`; an unfinished or unknown name is a missing expression.
+    fn lower_refs_target(&mut self, node: &syntax::SyntaxNode) -> ExprHir {
+        let range = node.text_range();
+        let mut name_parts = node
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .filter(|token| !token.kind().is_trivia() && token.kind() != syntax::SyntaxKind::DOT)
+            .skip(1);
+
+        let (Some(kind), Some(object), None) =
+            (name_parts.next(), name_parts.next(), name_parts.next())
+        else {
+            return ExprHir::Missing { range };
+        };
+        let Ok(mdo_type) = kind.text().parse::<bsl_metadata::MdoType>() else {
+            return ExprHir::Missing { range };
+        };
+        self.record_type_name(mdo_type, object.text(), object.text_range());
+        ExprHir::RefsTarget { target: MdoRef::new(mdo_type, object.text()), range }
+    }
+
     pub(super) fn lower_in_subquery(&mut self, node: &syntax::SyntaxNode) -> SdblHir {
         use syntax::ast::AstNode;
 
@@ -475,7 +476,7 @@ impl LoweringContext<'_> {
         ExprHir::BinaryOp {
             lhs: Box::new(expr),
             op: crate::hir::BinaryOp::Eq,
-            rhs: Box::new(refs_target(node)),
+            rhs: Box::new(self.lower_refs_target(node)),
             ty: SdblType::Boolean,
             range: node.text_range(),
         }

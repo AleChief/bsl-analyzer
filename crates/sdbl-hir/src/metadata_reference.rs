@@ -9,6 +9,8 @@ pub struct MetadataReference {
     pub owner_kind: MdoType,
     pub owner_name: String,
     pub members: Vec<DeclarationSegment>,
+    /// Named by a cast, a value or a type check rather than read as a source or a column.
+    pub type_name: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +93,50 @@ mod tests {
             assert_eq!(&query[fields[0].range], "Caption");
         }
     }
+
+    #[test]
+    fn cast_value_and_type_check_names_are_references_at_the_object_name() {
+        for query in [
+            "SELECT CAST(P.Caption AS Catalog.Customers) AS A FROM Catalog.Partners AS P \
+             WHERE P.Caption REFS Catalog.Customers OR P.Caption = VALUE(Catalog.Customers.EmptyRef)",
+            "ВЫБРАТЬ ВЫРАЗИТЬ(П.Caption КАК Справочник.Customers) КАК А ИЗ Справочник.Partners КАК П \
+             ГДЕ П.Caption ССЫЛКА Справочник.Customers ИЛИ П.Caption = ЗНАЧЕНИЕ(Справочник.Customers.ПустаяСсылка)",
+        ] {
+            let lowered =
+                crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(configuration()));
+            let found = lowered
+                .source_map
+                .metadata_references()
+                .iter()
+                .filter(|reference| reference.owner_name == "Customers")
+                .map(|reference| {
+                    assert!(reference.members.is_empty());
+                    (usize::from(reference.range.start()), &query[reference.range])
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(found, query.match_indices("Customers").collect::<Vec<_>>(), "{query}");
+        }
+    }
+
+    #[test]
+    fn unfinished_and_unknown_type_names_are_not_references() {
+        for condition in [
+            "CAST(P.Caption AS Catalog.) = 1",
+            "CAST(P.Caption AS Catalog.Missing) = 1",
+            "CAST(P.Caption AS Unknown.Customers) = 1",
+            "P.Caption = VALUE(Catalog.)",
+            "P.Caption = VALUE(Catalog.Missing.EmptyRef)",
+            "P.Caption REFS Catalog.",
+            "P.Caption REFS Catalog.Missing",
+        ] {
+            let query = format!("SELECT P.Caption FROM Catalog.Partners AS P WHERE {condition}");
+            let lowered =
+                crate::lower_sdbl_to_hir(&parser::parse_sdbl(&query), Some(configuration()));
+            let references = lowered.source_map.metadata_references();
+            assert!(references.iter().all(|found| found.owner_name == "Partners"), "{query}");
+        }
+    }
+
     #[test]
     fn implicit_physical_table_alias_resolves_select_and_where() {
         let query = "SELECT Partners.Caption FROM Catalog.Partners WHERE partners.Caption = \"x\"";
