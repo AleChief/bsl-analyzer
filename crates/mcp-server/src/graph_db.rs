@@ -1640,6 +1640,9 @@ pub(crate) fn local_metadata_delta(
     for xml_path in xml_paths {
         let xml = xml_path.to_string_lossy().replace('\\', "/");
         let mut found_owner = false;
+        // Owners of the files before this one say nothing about it: counting them would let
+        // a file nobody owns pass as a local edit.
+        let first_owner = owners.len();
         let current_owner = current_mdos.get(&xml);
         let mut previous_mdo_owners = Vec::new();
         if let Some(owner) = current_owner {
@@ -1672,8 +1675,11 @@ pub(crate) fn local_metadata_delta(
         // An MDO's forms can bind directly to its attributes. Reproject every form
         // module owned by that object together with the catalog rows so data_binding
         // edges are rebuilt from the same metadata generation.
-        let mdo_owners: Vec<_> =
-            owners.iter().filter(|owner| owner.starts_with("mdo/")).cloned().collect();
+        let mdo_owners: Vec<_> = owners[first_owner..]
+            .iter()
+            .filter(|owner| owner.starts_with("mdo/"))
+            .cloned()
+            .collect();
         for (_file_id, module_path) in &universe.files {
             let text = module_path.to_string_lossy().replace('\\', "/");
             let Some((Some((kind, object)), form_name)) = ide::form_key_for_path(&text) else {

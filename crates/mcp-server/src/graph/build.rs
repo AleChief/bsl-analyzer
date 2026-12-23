@@ -12319,6 +12319,37 @@ mod form_twin_tests {
         )
     }
 
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
+    /// Reloads `graph` over the edited tree and compares the rows it then serves with a cold
+    /// build. A reload that declines the patch is right by construction: its caller rebuilds
+    /// everything. A refused one is not: the graph would stay stale.
+    fn assert_reload_matches_cold_build(graph: &GraphState, root: &Path) {
+        match graph.try_incremental_reload(root, 2, 0) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::FallBack => return,
+            PublishAttemptOutcome::Refused(failure) => {
+                panic!("the reload was refused: {}", failure.message)
+            }
+        }
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
+    }
+
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
         let id = if name == "Контрагенты" { 2 } else { 1 };
         write(
@@ -12545,6 +12576,53 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    fn write_role(root: &Path, objects: &[&str]) {
+        write(
+            root,
+            "Roles/Чтение.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Role uuid="00000000-0000-0000-0000-000000000031"><Properties><Name>Чтение</Name></Properties></Role></MetaDataObject>"#,
+        );
+        let rights: String = objects
+            .iter()
+            .map(|object| {
+                format!("<object><name>{object}</name><right><name>Read</name><value>true</value></right></object>")
+            })
+            .collect();
+        write(
+            root,
+            "Roles/Чтение/Ext/Rights.xml",
+            &format!(r#"<Rights xmlns="http://v8.1c.ru/8.2/roles">{rights}</Rights>"#),
+        );
+    }
+
+    /// An XML file no owner claims forces a full rebuild even when the same drift also edits
+    /// an object that has forms.
+    #[test]
+    fn global_xml_edited_together_with_a_form_owner_is_not_dropped() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog_attribute(root, "Товары", "ИНН");
+        write_catalog_attribute(root, "Контрагенты", "Код");
+        write(
+            root,
+            "Catalogs/Товары/Forms/Карточка/Ext/Form.xml",
+            r#"<Form xmlns="http://v8.1c.ru/8.3/xcf/logform"/>"#,
+        );
+        write(
+            root,
+            "Catalogs/Товары/Forms/Карточка/Ext/Form/Module.bsl",
+            "Процедура П()\nКонецПроцедуры",
+        );
+        write_role(root, &["Catalog.Товары"]);
+        let graph = started_graph(root);
+
+        write_catalog_attribute(root, "Товары", "КПП");
+        write_role(root, &["Catalog.Товары", "Catalog.Контрагенты"]);
+
+        assert_reload_matches_cold_build(&graph, root);
     }
 
     #[test]
