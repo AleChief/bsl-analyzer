@@ -1845,6 +1845,26 @@ pub(crate) fn compute_body_patch_with_metadata(
             }
         }
     }
+    // A module of the configuration and the same module of an extension mint equal method
+    // ids, and replacing a node drops the edges either of them contributed. Project every
+    // body behind an edited module, not only the edited one.
+    let edited_scopes: std::collections::HashSet<String> = effective_changed_paths
+        .iter()
+        .filter_map(|path| ide::scope_for_path(&path.to_string_lossy()))
+        .map(|scope| scope.to_lowercase())
+        .collect();
+    if !edited_scopes.is_empty() {
+        let bodies: Vec<PathBuf> = files
+            .iter()
+            .filter(|(_, path)| {
+                ide::scope_for_path(&path.to_string_lossy())
+                    .is_some_and(|scope| edited_scopes.contains(&scope.to_lowercase()))
+            })
+            .filter(|(_, path)| !effective_changed_paths.contains(path))
+            .map(|(_, path)| path.clone())
+            .collect();
+        effective_changed_paths.extend(bodies);
+    }
     let changed_set: std::collections::HashSet<&Path> =
         effective_changed_paths.iter().map(|p| p.as_path()).collect();
     let changed_modules: Vec<ModuleId> = files
