@@ -12319,6 +12319,37 @@ mod form_twin_tests {
         )
     }
 
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
+    /// Reloads `graph` over the edited tree and compares the rows it then serves with a cold
+    /// build. A reload that declines the patch is right by construction: its caller rebuilds
+    /// everything. A refused one is not: the graph would stay stale.
+    fn assert_reload_matches_cold_build(graph: &GraphState, root: &Path) {
+        match graph.try_incremental_reload(root, 2, 0) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::FallBack => return,
+            PublishAttemptOutcome::Refused(failure) => {
+                panic!("the reload was refused: {}", failure.message)
+            }
+        }
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
+    }
+
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
         let id = if name == "Контрагенты" { 2 } else { 1 };
         write(
@@ -12545,6 +12576,42 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    /// A base form and the extension form of the same name share one node. Editing the module
+    /// of either keeps the elements both of them declare.
+    #[test]
+    fn form_module_edit_keeps_the_namesake_forms_elements() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "cf/Configuration.xml", "<Configuration/>");
+        write(root, "cfe/Configuration.xml", "<Configuration/>");
+        write(
+            root,
+            "bsl-analyzer.toml",
+            "[source]\nroot = \"cf\"\nextensions = [{ name = \"a\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+        );
+        for (rel, item) in
+            [("cf/CommonForms/Карточка/Ext", "Код"), ("cfe/CommonForms/Карточка/Ext", "Цена")]
+        {
+            write(root, &format!("{rel}/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
+            write(
+                root,
+                &format!("{rel}/Form.xml"),
+                &format!(
+                    "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='{item}' id='1'/></ChildItems></Form>"
+                ),
+            );
+        }
+        let graph = started_graph(root);
+
+        write(
+            root,
+            "cfe/CommonForms/Карточка/Ext/Form/Module.bsl",
+            "Процедура П()\nА = 1;\nКонецПроцедуры",
+        );
+
+        assert_reload_matches_cold_build(&graph, root);
     }
 
     #[test]

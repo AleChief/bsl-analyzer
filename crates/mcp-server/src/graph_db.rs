@@ -2014,6 +2014,30 @@ pub(crate) fn compute_body_patch_with_metadata(
             metadata_form_paths.push(path.clone());
         }
     }
+    // A base form and an extension form of the same name share one node, and replacing it
+    // clears the rows of both. Project every module behind a cleared form, not only the
+    // edited one.
+    let cleared_forms: std::collections::HashSet<String> = metadata_owner_ids
+        .iter()
+        .filter(|owner| owner.starts_with("form/"))
+        .map(|owner| owner.to_lowercase())
+        .collect();
+    if !cleared_forms.is_empty() {
+        for (_, path) in files {
+            let Some((owner, form)) = ide::form_key_for_path(&path.to_string_lossy()) else {
+                continue;
+            };
+            let scope = owner.map_or_else(
+                || "common".to_owned(),
+                |(kind, name)| format!("{}/{}", kind.english_name(), name),
+            );
+            let owner_id = format!("form/{scope}/{form}");
+            if cleared_forms.contains(&owner_id.to_lowercase()) {
+                metadata_owner_ids.push(owner_id);
+                metadata_form_paths.push(path.clone());
+            }
+        }
+    }
     metadata_owner_ids.sort();
     metadata_owner_ids.dedup();
 
