@@ -577,6 +577,24 @@ pub fn resolve_summary_via_index(
                     ),
                 }
             }
+            // The interceptor's `ПродолжитьВызов`: the original in the extended module.
+            CallTarget::InterceptedMethod { method_name } => {
+                let original = crate::queries::resolve_intercepted_method(db, module, |extended| {
+                    index
+                        .find_method(extended, method_name)
+                        .map(|m| MethodId { module: extended, local_id: m.local_id })
+                });
+                match original {
+                    Some(method_id) => {
+                        (ResolvedTarget::Method(method_id), EdgeProvenance::Resolved, edge.kind)
+                    }
+                    None => (
+                        ResolvedTarget::Unresolved(edge.target.clone()),
+                        EdgeProvenance::Unresolved,
+                        edge.kind,
+                    ),
+                }
+            }
             CallTarget::ThisObjectMethod { .. } | CallTarget::Unresolved => (
                 ResolvedTarget::Unresolved(edge.target.clone()),
                 EdgeProvenance::Unresolved,
@@ -957,6 +975,18 @@ pub fn extract_unresolved_refs(
                     {
                         out.push((target, method_name.as_str().fold_lower()));
                     }
+                }
+            }
+            // Recorded against the interceptor's own module: it has the scope of the module
+            // it extends, and that module may not have a body yet.
+            CallTarget::InterceptedMethod { method_name } => {
+                let original = crate::queries::resolve_intercepted_method(db, module, |extended| {
+                    index
+                        .find_method(extended, method_name)
+                        .map(|m| MethodId { module: extended, local_id: m.local_id })
+                });
+                if original.is_none() {
+                    out.push((module, method_name.as_str().fold_lower()));
                 }
             }
             _ => {}

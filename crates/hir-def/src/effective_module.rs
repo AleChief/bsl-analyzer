@@ -290,6 +290,8 @@ pub fn module_call_summary_effective<'db>(
         &item_tree,
         &bodies,
         form_handlers,
+        // The merged text is the configuration module's own, so nothing in it intercepts.
+        &Default::default(),
         &mut || db.unwind_if_revision_cancelled(),
     ))
 }

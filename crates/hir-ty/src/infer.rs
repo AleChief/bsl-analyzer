@@ -11638,12 +11638,8 @@ fn infer_weaving_owner_with_query_facts(
     finish_owner_inference(owner, ctx.finish())
 }
 
-/// Whether a bare call name is the platform `ПродолжитьВызов` / `ProceedWithCall` global, the
-/// call that re-enters the original base method from a `&Вместо` interceptor. Mirrors the
-/// recognition in `hir_def::body::lower::expr` (which is private there), folding the name to
-/// lower so the bilingual case-insensitive spellings match.
 fn is_proceed_with_call_name(name: &Name) -> bool {
-    matches!(name.as_str().fold_lower().as_str(), "продолжитьвызов" | "proceedwithcall")
+    hir_def::weaving::is_proceed_with_call(name.as_str())
 }
 
 /// Categories whose verdict is drawn here rather than in lowering, because it

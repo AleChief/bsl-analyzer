@@ -524,7 +524,7 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             });
         }
 
-        if is_proceed_with_call_method(&name_lower) && !ctx.is_instead_method {
+        if crate::weaving::is_proceed_with_call(&name_lower) && !ctx.is_instead_method {
             ctx.emit(BodyDiagnostic::WrongUseFunctionProceedWithCall {
                 range: actual_callee.text_range(),
             });
@@ -1686,10 +1686,6 @@ fn has_capability_entry(
     kind: CapabilityEntryKind,
 ) -> bool {
     bsl_platform::capability::registry().lookup(category, kind, name).is_some()
-}
-
-fn is_proceed_with_call_method(name_lower: &str) -> bool {
-    matches!(name_lower, "продолжитьвызов" | "proceedwithcall")
 }
 
 fn check_using_external_code_tools(

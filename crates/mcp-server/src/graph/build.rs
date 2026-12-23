@@ -9825,6 +9825,91 @@ extensions = [
             .to_string()
     }
 
+    /// An interceptor waits in the reverse index for the method it names. The method may be
+    /// private, and its module may be one no other call reaches by name, as a form is.
+    #[test]
+    fn a_private_original_that_appears_reprojects_its_interceptor() {
+        let form = "Catalogs/Товары/Forms/Форма/Ext/Form/Module.bsl";
+        let common = "CommonModules/Ядро/Ext/Module.bsl";
+        for module in [common, form] {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path();
+            fs::write(
+                root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+            )
+            .unwrap();
+            for config in ["cf", "cfe"] {
+                write(root, &format!("{config}/Configuration.xml"), "<Configuration/>");
+                write_common_module(&root.join(config), "Ядро", true, "");
+            }
+            write(root, &format!("cf/{module}"), "Процедура Другая()\nКонецПроцедуры\n");
+            write(
+                root,
+                &format!("cfe/{module}"),
+                "&Вместо(\"М\")\nПроцедура Р_М()\nПродолжитьВызов();\nПродолжитьВызов();\nКонецПроцедуры\n",
+            );
+            let meta = || crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            };
+            let pre = root.join(".build/pre.db");
+            fs::create_dir_all(pre.parent().unwrap()).unwrap();
+            build_whole_graph(root, &pre, 1, &meta()).expect("pre build");
+            let (_, edges, _, unresolved) = dump_data(&pre);
+            assert!(edges.is_empty(), "{edges:?}");
+            assert_eq!(unresolved.len(), 1, "{module}: the call is counted once: {unresolved:?}");
+
+            write(
+                root,
+                &format!("cf/{module}"),
+                "Процедура Другая()\nКонецПроцедуры\nПроцедура М()\nКонецПроцедуры\n",
+            );
+            let original = root.join("cf").join(module).canonicalize().unwrap();
+            let key = original.to_string_lossy().into_owned();
+            let profiles =
+                recompute_profiles_for_test(root, std::slice::from_ref(&original)).unwrap();
+            let project = crate::graph::ProjectSnapshot::load(root);
+            let callers = crate::graph_db::caller_delta_plan(
+                &pre,
+                &[(key.as_str(), &profiles[&key])],
+                project.search_roots.as_ref(),
+            )
+            .unwrap()
+            .expect("a new private method keeps the update incremental");
+            assert_eq!(callers, [root.join("cfe").join(module).canonicalize().unwrap()]);
+
+            let incremental = root.join(".build/inc.db");
+            let changed: Vec<PathBuf> = std::iter::once(original).chain(callers).collect();
+            update_bodies_for_test(root, &pre, &incremental, &changed, 1, &meta()).unwrap();
+            let full = root.join(".build/full.db");
+            build_whole_graph(root, &full, usize::MAX, &meta()).expect("full rebuild");
+            assert_eq!(dump_data(&incremental), dump_data(&full), "{module}");
+
+            let (_, edges, _, unresolved) = dump_data(&full);
+            assert!(unresolved.is_empty(), "{unresolved:?}");
+            let interceptor = if module == common {
+                "method/common/Ядро/Р_М".to_owned()
+            } else {
+                format!("method/file/cfe/{module}::Р_М")
+            };
+            assert!(edges.iter().all(|edge| edge.contains(&interceptor)), "{edges:?}");
+            let answer = GraphDb::open(&full)
+                .unwrap()
+                .neighbors(
+                    &asking_for_call_sites(&interceptor, ide::Direction::Out),
+                    project.search_roots.as_ref(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer.edges.len(), 1, "two calls are one edge: {:?}", answer.edges);
+            assert_eq!(answer.edges[0].call_sites_total, Some(2), "{:?}", answer.edges);
+        }
+    }
+
     /// Two calls to one method from one body are ONE edge with TWO places, and each place
     /// cuts the call it stands for.
     ///

@@ -95,6 +95,7 @@ mod heap_estimate {
             }
             CallTarget::ThisObjectMethod { method_name } => name_bytes(method_name),
             CallTarget::RegisterMovement { register_name } => name_bytes(register_name),
+            CallTarget::InterceptedMethod { method_name } => name_bytes(method_name),
             CallTarget::Local { .. } | CallTarget::Unresolved => 0,
         }
     }
@@ -751,8 +752,62 @@ pub fn module_call_summary_query<'db>(
         item_tree,
         module_bodies,
         form_handlers,
+        &intercepted_methods(db, module_id, item_tree),
         &mut || db.unwind_if_revision_cancelled(),
     ))
+}
+
+/// The method every `&Вместо` interceptor of `module` replaces. Only a module that carries
+/// the annotation reads its syntax tree: the item tree keeps the annotation, not its target.
+fn intercepted_methods(
+    db: &dyn DefDatabase,
+    module: ModuleId,
+    item_tree: &crate::item_tree::ItemTree,
+) -> crate::call_graph::InterceptedMethods {
+    let mut intercepted = crate::call_graph::InterceptedMethods::default();
+    let is_around = |method: &crate::item_tree::MethodItem<'_>| {
+        method.annotations().iter().any(|a| a.kind == crate::item_tree::AnnotationKind::Instead)
+    };
+    if !item_tree.methods().any(|method| is_around(&method)) {
+        return intercepted;
+    }
+    let parse = db.parse(module.file_id);
+    for method in item_tree.methods().filter(is_around) {
+        let node =
+            crate::symbol_tree::method_node_at(&parse, method.source_range(), method.is_function());
+        let Some(interception) = node.as_ref().and_then(crate::weaving::interceptor_target) else {
+            continue;
+        };
+        let target = crate::name::Name::new(&interception.target);
+        // The node id of a module known by name does not tell the configuration module from
+        // the extension module over it. An interceptor named like its original shares its
+        // node there, and the edge would read as a method calling itself.
+        let shares_node = method.key().name == intern::NormName::intern(target.as_str())
+            && is_keyed_by_name(db, module.file_id);
+        if interception.kind == crate::weaving::InterceptionKind::Around && !shares_node {
+            intercepted.insert(method.key(), target);
+        }
+    }
+    intercepted
+}
+
+fn is_keyed_by_name(db: &dyn DefDatabase, file_id: FileId) -> bool {
+    let source_root = db.source_root_input(db.file_source_root_input(file_id).source_root_id(db));
+    let path = source_root.root(db).file_set().path_for_file(&file_id);
+    path.and_then(|path| path.as_path().to_str())
+        .is_some_and(|path| crate::module_index::module_key_for_path(path).is_some())
+}
+
+/// The method `ПродолжитьВызов` re-enters from an interceptor in `module`. The original need
+/// not be exported, as in the inference of the call: a form or object handler never is, and
+/// extensions intercept those. `find` answers a lookup in the extended module, so the Salsa
+/// fold and the graph index share this rule.
+pub(crate) fn resolve_intercepted_method(
+    db: &dyn crate::configs::ConfigsDatabase,
+    module: ModuleId,
+    find: impl FnOnce(ModuleId) -> Option<crate::MethodId>,
+) -> Option<crate::MethodId> {
+    find(ModuleId::new(db.extended_module_file(module.file_id)?))
 }
 
 #[salsa::tracked(
@@ -854,6 +909,22 @@ pub fn resolved_module_summary_query<'db>(
                         EdgeProvenance::Inferred,
                         EdgeKind::RegisterMovement,
                     ),
+                    None => (
+                        ResolvedTarget::Unresolved(edge.target.clone()),
+                        EdgeProvenance::Unresolved,
+                        edge.kind,
+                    ),
+                }
+            }
+            // The interceptor's `ПродолжитьВызов`: the original in the extended module.
+            CallTarget::InterceptedMethod { method_name } => {
+                let original = resolve_intercepted_method(db, module_id, |extended| {
+                    db.symbol_tree_ref(extended).find_method(method_name).map(|m| m.id)
+                });
+                match original {
+                    Some(method_id) => {
+                        (ResolvedTarget::Method(method_id), EdgeProvenance::Resolved, edge.kind)
+                    }
                     None => (
                         ResolvedTarget::Unresolved(edge.target.clone()),
                         EdgeProvenance::Unresolved,

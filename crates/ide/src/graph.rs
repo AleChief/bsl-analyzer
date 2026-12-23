@@ -1328,7 +1328,7 @@ pub fn build_workspace_graph_rows(
 
     // `paths`-derived scope/file for an unresolved-call ref's target/caller modules.
     let scope_of = |m: ModuleId| -> Option<String> {
-        paths.get(&m.file_id).and_then(|p| module_key_for_path(p)).map(|k| encode_scope(&k))
+        paths.get(&m.file_id).map(|p| reference_scope_for_path(p))
     };
     let file_of = |m: ModuleId| -> Option<String> { paths.get(&m.file_id).cloned() };
 
@@ -1513,6 +1513,14 @@ pub fn scope_for_path(path: &str) -> Option<String> {
     module_key_for_path(path).map(|k| encode_scope(&k))
 }
 
+/// The scope the reverse index keeps an unresolved call under. Only an interceptor calls into
+/// a module the metadata index does not key by name (a form, a command), and such modules
+/// share one scope: a lookup by method name may then return an interceptor of a namesake in
+/// another form, which costs a needless reprojection and never misses one.
+pub fn reference_scope_for_path(path: &str) -> String {
+    scope_for_path(path).unwrap_or_else(|| "file".to_owned())
+}
+
 /// Folded durable scope for a common module path. Used for reverse references
 /// captured from semantic qualified calls when the declared module has no body
 /// path yet; Unicode case folding must happen in Rust rather than SQLite `lower()`.
@@ -1670,7 +1678,7 @@ pub fn reproject_changed_modules(
 
     // The reprojected modules' unresolved-call refs, for refreshing the reverse index.
     let scope_of = |m: ModuleId| -> Option<String> {
-        paths.get(&m.file_id).and_then(|p| module_key_for_path(p)).map(|k| encode_scope(&k))
+        paths.get(&m.file_id).map(|p| reference_scope_for_path(p))
     };
     let mut unresolved_calls: Vec<(String, String, String)> = call_proj
         .unresolved

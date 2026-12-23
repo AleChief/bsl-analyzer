@@ -1118,10 +1118,11 @@ pub(crate) fn build_pg_graph_overlay(
         let mut added_method_lowers: Vec<String> = Vec::new();
         for (pair, canonical) in &sig_changed_existing {
             let mut old_exported: HashSet<String> = HashSet::new();
+            let mut old_declared: HashSet<&str> = HashSet::new();
             if let Some(old_list) = old_methods_by_file.get(pair) {
-                let mut seen_lowers: HashSet<&str> = HashSet::with_capacity(old_list.len());
+                old_declared.reserve(old_list.len());
                 for (lower, is_exp) in old_list {
-                    if !seen_lowers.insert(lower.as_str()) {
+                    if !old_declared.insert(lower.as_str()) {
                         return Ok(PgOverlayOutcome::Fallback(format!(
                             "old baseline module {} had method name collision",
                             pair.1
@@ -1140,14 +1141,22 @@ pub(crate) fn build_pg_graph_overlay(
                     .filter(|m| !old_exported.contains(*m))
                     .cloned()
                     .collect();
-                if !newly_exported.is_empty() {
+                // A new private method is resolvable by the `&Вместо` interceptor naming it.
+                let newly_private: Vec<String> = profile
+                    .declared_lower
+                    .difference(&profile.exported_lower)
+                    .filter(|m| !old_declared.contains(m.as_str()))
+                    .cloned()
+                    .collect();
+                if !newly_exported.is_empty() || !newly_private.is_empty() {
                     let norm = canonical.to_string_lossy().replace('\\', "/");
-                    let Some(scope) = ide::scope_for_path(&norm) else {
+                    if !newly_exported.is_empty() && ide::scope_for_path(&norm).is_none() {
                         return Ok(PgOverlayOutcome::Fallback(format!(
                             "sig-changed module {} added exports on non-indexable scope",
                             pair.1
                         )));
-                    };
+                    }
+                    let scope = ide::reference_scope_for_path(&norm);
                     target_scopes.push(scope.clone());
                     if let Some(folded) = ide::folded_common_scope_for_path(&norm) {
                         if folded != scope {
@@ -1155,6 +1164,7 @@ pub(crate) fn build_pg_graph_overlay(
                         }
                     }
                     added_method_lowers.extend(newly_exported);
+                    added_method_lowers.extend(newly_private);
                 }
             }
         }
@@ -1963,5 +1973,87 @@ mod tests {
         assert!(pruned.executed);
         assert_eq!(pruned.pruned_snapshot_ids, vec!["graph:develop:v1".to_owned()]);
         assert_eq!(adapter.list_snapshots().unwrap().len(), 1);
+    }
+
+    /// The overlay finds an interceptor waiting for the method it names even when that
+    /// method is private, in a module other code reaches by name and in one it does not.
+    #[test]
+    #[ignore = "requires an isolated live Postgres; set BSL_TEST_PG_URL and run with --ignored"]
+    fn postgres_overlay_reprojects_the_interceptor_of_a_new_private_method() {
+        let pg_url = std::env::var("BSL_TEST_PG_URL")
+            .expect("BSL_TEST_PG_URL must point to an isolated live Postgres");
+        let modules =
+            ["CommonModules/Ядро/Ext/Module.bsl", "CommonForms/Форма/Ext/Form/Module.bsl"];
+        for (case, module) in modules.into_iter().enumerate() {
+            let schema = format!("test_graph_around_{}_{case}", std::process::id());
+            let adapter = PostgresGraphBaselineAdapter::new(&pg_url, &schema, Some(2)).unwrap();
+            adapter.migrate().unwrap();
+
+            let tmp = stdx::test_temp::tempdir().unwrap();
+            let root = tmp.path();
+            std::fs::write(
+                root.join("bsl-analyzer.toml"),
+                "[source]\nroot = \"cf\"\nextensions = [{ name = \"Р\", path = \"cfe\", scope = \"InfoBase\" }]\n",
+            )
+            .unwrap();
+            let write = |config: &str, text: &str| {
+                let path = root.join(config).join(module);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                write_test_config_xml(&root.join(config), &["Ядро"]);
+                std::fs::write(path, text).unwrap();
+            };
+            write("cf", "Процедура Другая()\nКонецПроцедуры\n");
+            write("cfe", "&Вместо(\"М\")\nПроцедура Р_М()\nПродолжитьВызов();\nКонецПроцедуры\n");
+            let sqlite_base = root.join(".baseline.db");
+            build_sqlite_graph_for_cli(root, &sqlite_base).unwrap();
+            publish_sqlite_graph_to_postgres(
+                &sqlite_base,
+                &adapter,
+                "graph:develop:v1",
+                Some("develop"),
+                Some("111111111111"),
+                None,
+            )
+            .unwrap();
+            let snapshot = adapter
+                .resolve_snapshot(Some("develop"), Some("111111111111"), None)
+                .unwrap()
+                .expect("published snapshot must resolve");
+
+            write("cf", "Процедура Другая()\nКонецПроцедуры\nПроцедура М()\nКонецПроцедуры\n");
+            let layout = crate::cache::WorkspaceCacheLayout::for_project(
+                &crate::project::at(root).unwrap(),
+                None,
+                root,
+                None,
+            );
+            let exclusions = layout.unwrap().exclusions(root);
+            let project = crate::graph::ProjectSnapshot::load_excluding(root, &exclusions);
+            let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+            let fp = crate::graph::scan::fingerprint_of_project(&universe.stats, &project).unwrap();
+            let outcome = build_pg_graph_overlay(
+                &adapter,
+                &snapshot,
+                &project,
+                &universe,
+                fp,
+                crate::graph::build::GRAPH_BUILD_BATCH,
+            );
+            let mut client = postgres::Client::connect(&pg_url, postgres::NoTls).unwrap();
+            client.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE;")).unwrap();
+            let overlay = match outcome.unwrap() {
+                PgOverlayOutcome::Ready(overlay) => overlay,
+                PgOverlayOutcome::Fallback(reason) => panic!("{module}: {reason}"),
+            };
+            let calls: Vec<_> = overlay
+                .edges_by_from
+                .values()
+                .flatten()
+                .filter(|edge| edge.from.ends_with("Р_М") && edge.kind == "call")
+                .collect();
+            assert_eq!(calls.len(), 1, "{module}: {calls:?}");
+            assert!(calls[0].to.ends_with('М') && !calls[0].to.ends_with("Р_М"), "{calls:?}");
+            assert_eq!(calls[0].provenance, "resolved");
+        }
     }
 }

@@ -159,6 +159,7 @@ impl ModuleCallSummary {
                         CallTarget::Local { .. }
                             | CallTarget::QualifiedModule { .. }
                             | CallTarget::ManagerAccess { method_name: Some(_), .. }
+                            | CallTarget::InterceptedMethod { .. }
                     )
             })
             .filter(|edge| seen_edges.insert((edge.caller, edge.target.clone(), edge.kind)))
@@ -450,6 +451,11 @@ pub enum CallTarget {
     /// type is resolved later from configuration (see `Resolver::resolve_register_by_name`).
     RegisterMovement {
         register_name: Name,
+    },
+    /// `ПродолжитьВызов(…)` inside `&Вместо("M")`: a call of the method `M` the
+    /// interceptor replaces, in the configuration module its own module extends.
+    InterceptedMethod {
+        method_name: Name,
     },
     Unresolved,
 }
@@ -934,14 +940,19 @@ pub fn extract_call_summary(
         item_tree,
         module_bodies,
         form_event_handlers,
+        &InterceptedMethods::default(),
         &mut || {},
     )
 }
+
+/// The method each `&Вместо` interceptor of a module replaces, by the interceptor's key.
+pub(crate) type InterceptedMethods = FxHashMap<MethodKey, Name>;
 
 pub(crate) fn extract_call_summary_with_cancellation(
     item_tree: &ItemTree,
     module_bodies: &ModuleBodies,
     form_event_handlers: &[bsl_metadata::FormEventHandler],
+    intercepted_methods: &InterceptedMethods,
     cancel: &mut dyn FnMut(),
 ) -> ModuleCallSummary {
     // Method enumeration is the cheap, body-free part — share it with the graph
@@ -985,6 +996,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             lower_result.source_map(),
             CallerId::Method(local_id),
             &local_method_ids,
+            intercepted_methods.get(&local_id),
             module_bodies.method_env_scope(local_id),
             module_var_scopes,
             &mut call_edges,
@@ -1010,6 +1022,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
             module_code.source_map(),
             CallerId::ModuleCode,
             &local_method_ids,
+            None,
             crate::common_module_ref::EnvScope::all(),
             module_var_scopes,
             &mut call_edges,
@@ -1201,6 +1214,7 @@ fn extract_from_body(
     source_map: crate::body::SourceMapAt<'_>,
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
+    intercepted_method: Option<&Name>,
     method_env: crate::common_module_ref::EnvScope,
     module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
     call_edges: &mut Vec<CallEdge>,
@@ -1338,6 +1352,17 @@ fn extract_from_body(
                             if let Some(reg) = extract_idle_reg(body, caller, args, range) {
                                 idle_handler_regs.push(reg);
                             }
+                        } else if let Some(method_name) = intercepted_method
+                            .filter(|_| crate::weaving::is_proceed_with_call(&name_lower))
+                        {
+                            call_edges.push(CallEdge {
+                                caller,
+                                target: CallTarget::InterceptedMethod {
+                                    method_name: method_name.clone(),
+                                },
+                                kind: EdgeKind::DirectQualifiedModule,
+                                range,
+                            });
                         } else if let Some(&callee_local_id) =
                             local_method_ids.get(&NormName::intern(name.as_str()))
                         {
@@ -3518,7 +3543,13 @@ mod tests {
         let parse = parser::parse(code);
         let item_tree = ItemTree::from_parse(&parse);
         let module_bodies = ModuleBodies::from_parse(&parse);
-        extract_call_summary_with_cancellation(&item_tree, &module_bodies, handlers, cancel)
+        extract_call_summary_with_cancellation(
+            &item_tree,
+            &module_bodies,
+            handlers,
+            &InterceptedMethods::default(),
+            cancel,
+        )
     }
 
     #[test]

@@ -105,7 +105,10 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // (`Common[Use][Client].CommonModule`) and enforces owner shadowing, single-argument arity,
 // and preprocessor branch scoping, so version-28 graphs can carry stale call edges when
 // sources match.
-pub(crate) const SCHEMA_VERSION: u32 = 29;
+// 30: `ПродолжитьВызов` inside an `&Вместо` interceptor is a `call` edge to the method it
+// replaces. Version-29 graphs lack those edges, and the `unresolved_calls` rows of the
+// interceptors without an original, for unchanged sources.
+pub(crate) const SCHEMA_VERSION: u32 = 30;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -2715,6 +2718,9 @@ const REFRESH_AFFECTED_IN_DEGREE: &str = "INSERT INTO in_degree (id, degree)
 pub struct ModuleProfile {
     pub sig_hash: u64,
     pub exported_lower: std::collections::BTreeSet<String>,
+    /// Lowercased names of every method, exported or not: an `&Вместо` interceptor in an
+    /// extension reaches a private method of the module it extends.
+    pub declared_lower: std::collections::BTreeSet<String>,
     pub has_collision: bool,
     /// The module's bytes could not be read. Not a property of its declarations —
     /// which is exactly why the caller-delta cannot work with it, see
@@ -2727,6 +2733,7 @@ impl ModuleProfile {
         Self {
             sig_hash: 0,
             exported_lower: std::collections::BTreeSet::new(),
+            declared_lower: std::collections::BTreeSet::new(),
             has_collision: false,
             unread: false,
         }
@@ -2805,6 +2812,7 @@ pub fn recompute_module_profiles_aliased(
             ModuleProfile {
                 sig_hash,
                 exported_lower,
+                declared_lower: lowers.into_iter().collect(),
                 has_collision,
                 unread: index.is_unread(*module).unwrap_or(false),
             },
@@ -2823,7 +2831,7 @@ pub fn recompute_module_profiles_aliased(
 ///   gains a resolvable `name` (looked up in the `unresolved_calls` reverse index).
 ///   Excludes the changed modules themselves.
 /// - `Ok(None)` — not eligible: a first-wins name collision (invalid-BSL shadowing,
-///   old or new), or an added resolvable name on a module whose scope is not
+///   old or new), or an added exported name on a module whose scope is not
 ///   name-keyed (so its callers cannot be found). The caller must do a full rebuild.
 ///
 /// `sig_changed` pairs each changed module's normalised `(file_root_id, file_path)` key with its
@@ -2942,12 +2950,19 @@ fn plan_caller_delta(
         }
         // Newly-resolvable names: callers that called them were previously unresolved
         // (dropped from `edges`), so find them through the reverse index by scope+name.
-        let added: Vec<&String> =
+        // A new private method is resolvable too, by the interceptor naming it.
+        let newly_exported: Vec<&String> =
             profile.exported_lower.iter().filter(|n| !old_exported.contains(*n)).collect();
+        if !newly_exported.is_empty() && ide::scope_for_path(file).is_none() {
+            return Ok(None); // not name-keyed → its callers aren't indexable
+        }
+        let newly_private = profile
+            .declared_lower
+            .difference(&profile.exported_lower)
+            .filter(|n| !old_lowers.contains(*n));
+        let added: Vec<&String> = newly_exported.into_iter().chain(newly_private).collect();
         if !added.is_empty() {
-            let Some(scope) = ide::scope_for_path(file) else {
-                return Ok(None); // not name-keyed → its callers aren't indexable
-            };
+            let scope = ide::reference_scope_for_path(file);
             let folded_scope =
                 ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
@@ -3545,6 +3560,7 @@ mod tests {
         let profile = ModuleProfile {
             sig_hash: 999,
             exported_lower: std::collections::BTreeSet::new(),
+            declared_lower: std::collections::BTreeSet::new(),
             has_collision: false,
             unread: false,
         };
