@@ -163,6 +163,14 @@ impl LoweringContext<'_> {
                                         .unwrap_or_else(|| node.text_range()),
                                 });
                             }
+                        } else if self.syntax_clean
+                            && !crate::is_mdo_type(alias)
+                            && self.scope.is_unknown_head(alias)
+                        {
+                            self.diagnostics.push(SdblDiagnostic::UnknownSource {
+                                name: alias.to_string(),
+                                range: ident_ranges[0],
+                            });
                         }
                     }
                 }

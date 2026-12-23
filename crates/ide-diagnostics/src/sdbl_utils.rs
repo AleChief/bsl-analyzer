@@ -188,6 +188,7 @@ pub(crate) fn verdict_depends_on_names(diag: &sdbl_hir::SdblDiagnostic) -> bool 
         diag,
         D::QueryToMissingMetadata { .. }
             | D::UnknownField { .. }
+            | D::UnknownSource { .. }
             | D::UnknownPredefinedValue { .. }
             | D::UnknownFunction { .. }
             | D::UnionFieldCountMismatch { .. }
@@ -223,6 +224,7 @@ pub(crate) fn is_rewritten_text(
 
 /// Whether `diag` cannot be trusted because `query_info` is a dynamic concatenation fragment:
 /// - `UnionFieldCountMismatch` needs the complete select lists of every union part;
+/// - `UnknownSource` needs every source, and the missing piece may join one more;
 /// - `QueryToMissingMetadata` and `UnknownPredefinedValue` whose span reaches the very end of the
 ///   fragment may be a name cut mid-identifier by `+ Suffix`, whereas a complete name earlier in
 ///   the fragment stays reported.
@@ -234,7 +236,8 @@ pub(crate) fn suppressed_by_incomplete_fragment(
         return false;
     }
     match diag {
-        sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. } => true,
+        sdbl_hir::SdblDiagnostic::UnionFieldCountMismatch { .. }
+        | sdbl_hir::SdblDiagnostic::UnknownSource { .. } => true,
         sdbl_hir::SdblDiagnostic::QueryToMissingMetadata { range, .. }
         | sdbl_hir::SdblDiagnostic::UnknownPredefinedValue { range, .. } => {
             usize::from(range.end()) >= query_info.query_text.len()

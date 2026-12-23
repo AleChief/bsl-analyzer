@@ -13,27 +13,40 @@ use text_size::TextRange;
 
 use super::context::LoweringContext;
 
-/// The explicit aliases a query gives its sources in FROM and JOIN, folded to lower case. Nested
-/// queries declare their own and are not entered.
-pub(super) fn declared_source_aliases(
+/// The explicit aliases a query gives its sources in FROM and JOIN, folded to lower case, and the
+/// number of those sources. Nested queries declare their own and are not entered.
+///
+/// A data-composition extension beside a source may join one more (`{ЛЕВОЕ СОЕДИНЕНИЕ ...}`). It
+/// is not lowered, so it counts as a source that never gets registered.
+pub(super) fn declared_sources(
     from_clause: Option<syntax::ast::SdblFromClause>,
-) -> FxHashSet<String> {
-    fn collect(ds: &syntax::ast::SdblDataSource, out: &mut FxHashSet<String>) {
+) -> (FxHashSet<String>, usize) {
+    fn collect(
+        ds: &syntax::ast::SdblDataSource,
+        aliases: &mut FxHashSet<String>,
+        count: &mut usize,
+    ) {
         if let Some(name) = ds.alias().and_then(|alias| alias.name()) {
-            out.insert(name.fold_lower());
+            aliases.insert(name.fold_lower());
         }
+        let extensions = ds
+            .syntax()
+            .children()
+            .filter(|child| child.kind() == syntax::SyntaxKind::SDBL_QUERY_EXTENSION);
+        *count += 1 + extensions.count();
         for join in ds.join_clauses() {
             if let Some(joined) = join.data_source() {
-                collect(&joined, out);
+                collect(&joined, aliases, count);
             }
         }
     }
 
     let mut aliases = FxHashSet::default();
+    let mut count = 0;
     for ds in from_clause.iter().flat_map(|from| from.data_sources()) {
-        collect(&ds, &mut aliases);
+        collect(&ds, &mut aliases, &mut count);
     }
-    aliases
+    (aliases, count)
 }
 
 impl LoweringContext<'_> {
