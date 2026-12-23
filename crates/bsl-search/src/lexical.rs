@@ -54,20 +54,41 @@ pub(crate) fn lexical_hits_for_documents<'a>(
         .collect()
 }
 
+/// Split text into the words FTS5's `unicode61` tokenizer sees: runs of alphanumeric characters,
+/// lowercased. An underscore separates words there, so it does here.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// How many times `phrase` occurs in `haystack` as adjacent whole words.
+fn phrase_occurrences(haystack: &[String], phrase: &[String]) -> usize {
+    if phrase.is_empty() {
+        return 0;
+    }
+    haystack.windows(phrase.len()).filter(|window| *window == phrase).count()
+}
+
+/// Score a document held in memory.
+///
+/// Matches whole words, exactly like the FTS5 index the same document sits in once it is
+/// persisted. Matching substrings instead would make a query's answer depend on whether the
+/// file was edited since the last full build.
 pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f32> {
     let terms = query_terms(query);
     if terms.is_empty() {
         return None;
     }
 
-    let symbol = document.symbol_name.to_lowercase();
-    let text = document.text.to_lowercase();
-
     // A symbol whose name is exactly the whole query is the strongest possible lexical signal.
-    let whole = query.trim().to_lowercase();
-    if symbol == whole {
+    if document.symbol_name.to_lowercase() == query.trim().to_lowercase() {
         return Some(1.0);
     }
+
+    let symbol = words(&document.symbol_name);
+    let text = words(&document.text);
 
     // OR semantics: any matched term surfaces the document. The strongest single-term match sets
     // the base score and each additional matched term adds a small breadth bonus, so a chunk that
@@ -76,14 +97,14 @@ pub(crate) fn lexical_score(document: &IndexedDocument, query: &str) -> Option<f
     let mut best = 0.0f32;
     let mut matched = 0usize;
     for term in &terms {
-        let term = term.to_lowercase();
-        let term_score = if symbol.contains(&term) {
+        let phrase = words(term);
+        let term_score = if phrase_occurrences(&symbol, &phrase) > 0 {
             0.95
-        } else if text.contains(&term) {
-            let occurrences = text.matches(&term).count().min(10) as f32;
-            (0.70 + occurrences * 0.02).min(0.90)
         } else {
-            0.0
+            match phrase_occurrences(&text, &phrase) {
+                0 => 0.0,
+                occurrences => (0.70 + occurrences.min(10) as f32 * 0.02).min(0.90),
+            }
         };
         if term_score > 0.0 {
             matched += 1;
@@ -181,5 +202,51 @@ mod tests {
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].file_path, "both.bsl");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    /// Every query answers the same from memory and from the FTS5 table the documents are
+    /// persisted in.
+    #[test]
+    fn in_memory_matching_agrees_with_fts5() {
+        let documents = [
+            doc("whole.bsl", "Альфа", "А = Общий.Гамма(1);"),
+            doc("part.bsl", "Бета", "А = РасшОбщий.Гамма(1);"),
+            doc("part_of_name.bsl", "ОбщийСклад", "Возврат;"),
+            doc("underscore.bsl", "Расш_Общий", "Возврат;"),
+            doc("upper.bsl", "Дельта", "ОБЩИЙ.ГАММА();"),
+            doc("apart.bsl", "Эта", "Общий = 1; Гамма();"),
+        ];
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE fts USING fts5(symbol_name, text, tokenize='unicode61');",
+        )
+        .unwrap();
+        for (rowid, document) in documents.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO fts(rowid, symbol_name, text) VALUES (?1, ?2, ?3)",
+                rusqlite::params![rowid as i64, document.symbol_name, document.text],
+            )
+            .unwrap();
+        }
+
+        for query in
+            ["Общий", "общий гамма", "Общий.Гамма", "Общий.Гамма()", "Расш", "Гам", "Расш_Общий"]
+        {
+            let mut persisted: Vec<String> = conn
+                .prepare("SELECT rowid FROM fts WHERE fts MATCH ?1")
+                .unwrap()
+                .query_map([fts5_match_query(query).unwrap()], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .map(|rowid| documents[rowid.unwrap() as usize].path.clone())
+                .collect();
+            let mut in_memory: Vec<String> =
+                lexical_hits_for_documents(documents.iter(), query, 10)
+                    .into_iter()
+                    .map(|hit| hit.file_path)
+                    .collect();
+            persisted.sort();
+            in_memory.sort();
+            assert_eq!(in_memory, persisted, "query {query:?}");
+        }
     }
 }
