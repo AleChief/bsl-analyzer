@@ -2390,6 +2390,32 @@ fn collect_referenced_objects_names_value_and_cast_targets() {
     assert_eq!(objects, expected);
 }
 
+/// A type check `ССЫЛКА Вид.Объект` names its object in either language and in any place an
+/// expression stands; an unfinished or unknown name gives nothing.
+#[test]
+fn collect_referenced_objects_names_refs_targets() {
+    use crate::hir::SdblHir;
+    use bsl_metadata::MdoType;
+
+    let code = "ВЫБРАТЬ ВЫБОР КОГДА Т.Предмет ССЫЛКА Документ.Счет ТОГДА 1 ИНАЧЕ 0 КОНЕЦ КАК Вид \
+                ИЗ РегистрСведений.Пометки КАК Т \
+                ГДЕ (Т.Предмет ССЫЛКА Справочник.Товары ИЛИ НЕ Т.Предмет REFS Catalog.Goods) \
+                  И (Т.Предмет ССЫЛКА Справочник.) И Т.Предмет ССЫЛКА Неизвестное.Имя";
+    let package = lower_sdbl_to_hir(&parser::parse_sdbl(code), None);
+    let mut objects: Vec<(MdoType, String)> = Vec::new();
+    for query in package.queries() {
+        SdblHir::collect_referenced_objects(&query.hir, &mut objects);
+    }
+    objects.sort();
+    let mut expected = vec![
+        (MdoType::Document, "Счет".to_string()),
+        (MdoType::Catalog, "Товары".to_string()),
+        (MdoType::Catalog, "Goods".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(objects, expected);
+}
+
 /// A cast dereferenced through parentheses, `(ВЫРАЗИТЬ(... КАК Справочник.X)).Поле`, still
 /// names `Справочник.X`, while the column keeps the unknown type of the member it reads.
 #[test]
