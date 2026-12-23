@@ -794,6 +794,20 @@ pub fn matches_read_object_rel_path(relative: &Path, format: SourceFormat) -> bo
     }
 }
 
+/// The subsystem names along `Parent.Subsystem.Child`, outermost first. `None` when the
+/// spelling is not such a chain, or a name in it cannot be one path component.
+pub fn subsystem_names(qualified: &str) -> Option<Vec<&str>> {
+    let mut parts = qualified.split('.');
+    let mut names = vec![parts.next()?];
+    while let Some(kind) = parts.next() {
+        if !kind.eq_ignore_ascii_case("Subsystem") {
+            return None;
+        }
+        names.push(parts.next()?);
+    }
+    names.iter().all(|name| !name.is_empty() && !name.contains(['/', '\\'])).then_some(names)
+}
+
 /// Candidate path and segment match modes for a subsystem chain `names`
 /// (e.g. `["Operations", "Rules"]`) in a specific storage format.
 pub fn subsystem_candidate(

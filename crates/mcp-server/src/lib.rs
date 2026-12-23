@@ -1787,13 +1787,30 @@ impl McpServer {
                 // This tool's miss is an error from an object lookup whose type CAN resolve.
                 // A bad object type is returned as-is: no re-scan can turn it into a type,
                 // and asking for one would let a typo walk the tree.
-                let outcome = session.read_retrying_a_stale_miss(read, |answer| {
+                let is_stale_miss = |answer: &Result<_, _>| {
                     action == "object"
                         && answer.is_err()
                         && object_type
                             .as_deref()
                             .is_some_and(tools::metadata::is_resolvable_object_type)
-                });
+                };
+                // An object, unlike a symbol, has one place to be declared in, so the walk
+                // is owed only to a name that place holds.
+                let may_be_declared = |answered: &_| {
+                    let object = object_type.as_deref().zip(object_name.as_deref());
+                    object.zip(session.project_on_disk(answered)).is_none_or(
+                        |((kind, name), project)| {
+                            tools::metadata::may_be_declared(
+                                &project,
+                                kind,
+                                name,
+                                root_id.as_deref(),
+                            )
+                        },
+                    )
+                };
+                let outcome =
+                    session.read_retrying_a_locatable_miss(read, is_stale_miss, may_be_declared);
 
                 match outcome {
                     ResidentOutcome::Ready(result, _freshness) => result.and_then(|result| {
@@ -7102,10 +7119,14 @@ mod rescan_hatch_consultations {
 
     fn stand() -> (tempfile::TempDir, McpServer, DiagnosticsState) {
         let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        crate::graph::test_support::sample_workspace(root);
-        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
-        let state = SharedState::workspace(root.to_path_buf()).expect("valid workspace project");
+        crate::graph::test_support::sample_workspace(dir.path());
+        std::fs::write(dir.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+        serve(dir)
+    }
+
+    fn serve(dir: tempfile::TempDir) -> (tempfile::TempDir, McpServer, DiagnosticsState) {
+        let state =
+            SharedState::workspace(dir.path().to_path_buf()).expect("valid workspace project");
         state.diagnostics().ensure_loading();
         crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
         let diag = state.diagnostics().clone();
@@ -7206,6 +7227,77 @@ mod rescan_hatch_consultations {
             before,
             "control: an unresolvable type does not"
         );
+
+        server.shutdown();
+    }
+
+    /// Consulting the hatch is not walking: a name the disk does not hold costs no force.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metadata_object_forces_no_walk_for_a_name_the_disk_does_not_hold() {
+        let (dir, server, diag) = stand();
+        let ask = |object_type: &str, object_name: &str| {
+            let params = metadata_params(object_type, object_name);
+            server.metadata(params, token(), tasks::TaskCapable(false))
+        };
+
+        let forced = diag.forced_rescans();
+        for object_type in ["Справочник", "Роль", "Подсистема", "ScheduledJob", "HTTPService"]
+        {
+            assert!(ask(object_type, "Поздний").await.is_err(), "{object_type}");
+        }
+        assert_eq!(diag.forced_rescans(), forced, "an absent name forced a walk");
+
+        // Kept outside every collection, so no listing speaks for it.
+        assert!(ask("ExternalReport", "Поздний").await.is_err());
+        assert!(diag.forced_rescans() > forced, "control: a type nobody can rule out does");
+
+        crate::diagnostics_state::test_support::write(
+            dir.path(),
+            "Catalogs/Поздний.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Catalog uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Поздний</Name></Properties></Catalog></MetaDataObject>"#,
+        );
+        assert!(ask("Справочник", "Поздний").await.is_ok(), "control: and a late one is found");
+
+        server.shutdown();
+    }
+
+    /// The root a role is asked for in is the root the disk is asked about: a namesake in
+    /// another one neither costs a walk nor hides a role that is late in this one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metadata_object_asks_the_disk_about_the_root_it_was_asked_about() {
+        fn write_role(workspace: &std::path::Path, root: &str, name: &str) {
+            crate::diagnostics_state::test_support::write(
+                workspace,
+                &format!("{root}/Roles/{name}.xml"),
+                &format!(
+                    r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Role uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>{name}</Name></Properties></Role></MetaDataObject>"#
+                ),
+            );
+        }
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        for root in ["src/cf", "src/cfe/Расш"] {
+            crate::diagnostics_state::test_support::write(
+                dir.path(),
+                &format!("{root}/Configuration.xml"),
+                "<Configuration/>",
+            );
+        }
+        write_role(dir.path(), "src/cf", "Общая");
+        let (dir, server, diag) = serve(dir);
+        let ask = |name: &str, root_id: &str| {
+            let mut params = metadata_params("Роль", name);
+            params.0.root_id = Some(root_id.to_owned());
+            server.metadata(params, token(), tasks::TaskCapable(false))
+        };
+
+        assert!(ask("Общая", "").await.is_ok(), "control: the base declares it");
+        let forced = diag.forced_rescans();
+        assert!(ask("Общая", "Расш").await.is_err(), "the extension does not");
+        assert_eq!(diag.forced_rescans(), forced, "a namesake in the base forced a walk");
+
+        write_role(dir.path(), "src/cfe/Расш", "Поздняя");
+        assert!(ask("Поздняя", "Расш").await.is_ok(), "written right before the request");
 
         server.shutdown();
     }

@@ -345,7 +345,7 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     ("diagnostics_state/lifecycle.rs", "wait_until_settled", ".wait(", Waiting::OwnProtocol),
     (
         "diagnostics_state/session.rs",
-        "read_retrying_a_stale_miss",
+        "read_retrying_a_locatable_miss",
         "thread::sleep",
         Waiting::Request,
     ),

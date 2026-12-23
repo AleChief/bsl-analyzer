@@ -130,26 +130,34 @@ impl RootDatabaseImpl {
         &self,
         root_id: Option<&str>,
     ) -> Result<Vec<(String, PathBuf)>, String> {
-        let db = self;
-        let snapshot = db.workspace_configs_snapshot();
+        self.workspace_configs_snapshot().inspection_roots(root_id)
+    }
+}
+
+impl super::WorkspaceConfigsSnapshot {
+    /// The selected root last, behind the base and the roots it is composed over.
+    pub fn inspection_roots(
+        &self,
+        root_id: Option<&str>,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
         let selected = match root_id {
             Some(id) => {
-                snapshot.paths.iter().position(|(label, _)| label.as_deref().unwrap_or("") == id)
+                self.paths.iter().position(|(label, _)| label.as_deref().unwrap_or("") == id)
             }
-            None => snapshot
+            None => self
                 .paths
                 .iter()
                 .position(|(label, _)| label.is_none())
-                .or_else(|| (snapshot.paths.len() == 1).then_some(0)),
+                .or_else(|| (self.paths.len() == 1).then_some(0)),
         }
         .ok_or_else(|| {
             "Selected metadata root is absent or ambiguous; specify root_id".to_string()
         })?;
         let mut visible = Vec::new();
-        if let Some(base) = snapshot.paths.iter().position(|(label, _)| label.is_none()) {
+        if let Some(base) = self.paths.iter().position(|(label, _)| label.is_none()) {
             visible.push(base);
         }
-        if let Some(closure) = snapshot.closures.get(selected) {
+        if let Some(closure) = self.closures.get(selected) {
             for index in closure {
                 if !visible.contains(index) {
                     visible.push(*index);
@@ -162,7 +170,7 @@ impl RootDatabaseImpl {
         Ok(visible
             .into_iter()
             .map(|index| {
-                let (label, path) = &snapshot.paths[index];
+                let (label, path) = &self.paths[index];
                 (label.clone().unwrap_or_default(), path.clone())
             })
             .collect())

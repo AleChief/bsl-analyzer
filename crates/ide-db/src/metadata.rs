@@ -2775,17 +2775,10 @@ pub fn resolve_subsystem_in_root(
     root: &str,
     name: &str,
 ) -> Option<Arc<bsl_metadata::Subsystem>> {
-    let parts: Vec<_> = name.split('.').collect();
-    if parts.len().is_multiple_of(2)
-        || parts.iter().step_by(2).any(|part| part.is_empty() || part.contains(['/', '\\']))
-        || !parts.iter().skip(1).step_by(2).all(|part| part.eq_ignore_ascii_case("Subsystem"))
-    {
-        return None;
-    }
+    let names = bsl_metadata::source_layout::subsystem_names(name)?;
     let source = db.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
     let root_path = Path::new(root);
     let active_format = active_root_format_in_metadata_source(db, source, root_path);
-    let names: Vec<&str> = parts.iter().step_by(2).copied().collect();
     let (candidate_path, modes) =
         bsl_metadata::source_layout::subsystem_candidate(root_path, active_format, &names)?;
     let main = base_db::resolve_vfs_path_ci_query(

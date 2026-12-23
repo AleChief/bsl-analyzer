@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use super::lifecycle::DiagnosticsState;
 use super::resident::DiagnosticsResident;
-use super::types::ResidentOutcome;
+use super::types::{Freshness, ResidentOutcome};
 use crate::cancel::{join_unless_cancelled, RequestCancel};
 
 /// How a resident call ended, before any tool-specific rendering.
@@ -204,6 +204,24 @@ impl ResidentSession {
         self.diag.force_rescan_after_drift()
     }
 
+    /// The project as the disk declares it now, for a question its roots and a few
+    /// directory listings can settle without walking the tree. `None` when they cannot
+    /// settle it: the disk may not be read, or it declares other roots than `answered` was
+    /// computed over. Noticing those is the walk's work too, whatever name was asked for,
+    /// and a project that does not parse declares none.
+    pub(crate) fn project_on_disk(
+        &self,
+        answered: &Freshness,
+    ) -> Option<crate::graph::input::ProjectSnapshot> {
+        let root = self.diag.workspace_root.as_deref()?;
+        if stdx::read_gate::is_paused(root) {
+            return None;
+        }
+        let project =
+            crate::graph::input::ProjectSnapshot::load_excluding(root, &self.diag.excluded);
+        (project.portable_topology == answered.topology).then_some(project)
+    }
+
     /// Read once, and read again behind a forced re-scan when the first answer is a miss
     /// the caller would act on as final.
     ///
@@ -234,8 +252,25 @@ impl ResidentSession {
         read: impl Fn() -> ResidentOutcome<T>,
         is_stale_miss: impl Fn(&T) -> bool,
     ) -> ResidentOutcome<T> {
+        self.read_retrying_a_locatable_miss(read, is_stale_miss, |_| true)
+    }
+
+    /// [`Self::read_retrying_a_stale_miss`] for a tool that knows where on the disk the
+    /// missed thing would be declared.
+    ///
+    /// `may_be_on_disk` is asked once, about a miss that already qualifies, with the
+    /// freshness that miss was read at. Its `false`
+    /// is the verdict the walk would reach: the first answer stands and nothing is walked.
+    /// So it has to be a proof of absence — a caller in doubt answers `true` and pays for
+    /// the walk.
+    pub(crate) fn read_retrying_a_locatable_miss<T>(
+        &self,
+        read: impl Fn() -> ResidentOutcome<T>,
+        is_stale_miss: impl Fn(&T) -> bool,
+        may_be_on_disk: impl FnOnce(&Freshness) -> bool,
+    ) -> ResidentOutcome<T> {
         let outcome = read();
-        let ResidentOutcome::Ready(answer, _) = &outcome else {
+        let ResidentOutcome::Ready(answer, freshness) = &outcome else {
             return outcome;
         };
         // A worktree has a dedicated watcher and a single publisher. Forcing
@@ -248,6 +283,9 @@ impl ResidentSession {
         {
             self.diag.note_stale_miss_consultation();
             self.diag.fire_pre_force_probe();
+        }
+        if !may_be_on_disk(freshness) {
+            return outcome;
         }
         if let Some(owed) = self.force_rescan() {
             // Blocking is the right shape here: this whole body already runs on a blocking
@@ -379,7 +417,7 @@ mod tests {
     use crate::diagnostics_state::drift::FORCE_RESCAN_FLOOR;
     use crate::diagnostics_state::lock_recover;
     use crate::diagnostics_state::test_support::{
-        join_load, wait_ready, wait_until, write, write_common_module,
+        join_load, wait_ready, wait_until, write, write_catalog, write_common_module,
     };
     use crate::walk_probe::{
         await_walk_start, entered, hold_walk_start, install, reset, WALK_GATE,
@@ -1446,7 +1484,14 @@ mod tests {
         let dir = stdx::test_temp::tempdir().unwrap();
         let root = dir.path();
         write_common_module(root, "Сервер", true, MODULE);
+        let state = a_resident_inside_its_drift_window(root);
+        write_common_module(root, "Опоздавший", true, MODULE);
+        (dir, state)
+    }
 
+    /// A resident of what `root` holds now, blind to anything written after it: the window
+    /// is open for the whole test, and older than the floor, so a force is not declined.
+    fn a_resident_inside_its_drift_window(root: &std::path::Path) -> DiagnosticsState {
         let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
         state.drift_interval = Duration::from_secs(600);
         state.ensure_loading();
@@ -1467,8 +1512,7 @@ mod tests {
         });
 
         std::thread::sleep(FORCE_RESCAN_FLOOR + Duration::from_millis(50));
-        write_common_module(root, "Опоздавший", true, MODULE);
-        (dir, state)
+        state
     }
 
     /// Stamp the throttle cache as walked JUST NOW — the single state in which the storm
@@ -1677,6 +1721,283 @@ mod tests {
             "control: and it really walked — a miss the storm guard silently declined to \
              re-scan says nothing about what a walk finds"
         );
+    }
+
+    /// Every type `metadata object` has a card for, with the directory its descriptors are in.
+    const CARDS: [(&str, &str); 28] = [
+        ("Catalog", "Catalogs"),
+        ("Document", "Documents"),
+        ("InformationRegister", "InformationRegisters"),
+        ("AccumulationRegister", "AccumulationRegisters"),
+        ("AccountingRegister", "AccountingRegisters"),
+        ("CalculationRegister", "CalculationRegisters"),
+        ("ChartOfCharacteristicTypes", "ChartsOfCharacteristicTypes"),
+        ("ChartOfAccounts", "ChartsOfAccounts"),
+        ("ChartOfCalculationTypes", "ChartsOfCalculationTypes"),
+        ("BusinessProcess", "BusinessProcesses"),
+        ("Task", "Tasks"),
+        ("Enum", "Enums"),
+        ("ExchangePlan", "ExchangePlans"),
+        ("Constant", "Constants"),
+        ("DataProcessor", "DataProcessors"),
+        ("Report", "Reports"),
+        ("Queue", "Queues"),
+        ("PaletteColor", "PaletteColors"),
+        ("EventSubscription", "EventSubscriptions"),
+        ("Subsystem", "Subsystems"),
+        ("Role", "Roles"),
+        ("ScheduledJob", "ScheduledJobs"),
+        ("FunctionalOption", "FunctionalOptions"),
+        ("CommonCommand", "CommonCommands"),
+        ("CommonPicture", "CommonPictures"),
+        ("HTTPService", "HTTPServices"),
+        ("WebService", "WebServices"),
+        ("IntegrationService", "IntegrationServices"),
+    ];
+
+    #[derive(Clone, Copy, Debug)]
+    enum Layout {
+        Designer,
+        Edt,
+    }
+
+    impl Layout {
+        const ALL: [Self; 2] = [Self::Designer, Self::Edt];
+
+        fn declare_root(self, root: &std::path::Path) {
+            match self {
+                Self::Designer => {
+                    write(root, "Configuration.xml", &self.descriptor("Configuration", "К"))
+                }
+                Self::Edt => write(
+                    root,
+                    "Configuration/Configuration.mdo",
+                    &self.descriptor("Configuration", "К"),
+                ),
+            }
+        }
+
+        /// Declare an object in the file `stem` of `collection`, calling it `name` inside.
+        fn declare(
+            self,
+            root: &std::path::Path,
+            (kind, collection): (&str, &str),
+            stem: &str,
+            name: &str,
+        ) {
+            let file = match self {
+                Self::Designer => format!("{collection}/{stem}.xml"),
+                Self::Edt => format!("{collection}/{stem}/{stem}.mdo"),
+            };
+            write(root, &file, &self.descriptor(kind, name));
+        }
+
+        fn descriptor(self, kind: &str, name: &str) -> String {
+            const UUID: &str = "00000000-0000-0000-0000-000000000001";
+            match self {
+                Self::Designer => format!(
+                    r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><{kind} uuid="{UUID}"><Properties><Name>{name}</Name></Properties></{kind}></MetaDataObject>"#
+                ),
+                Self::Edt => format!(
+                    r#"<mdclass:{kind} xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{UUID}"><name>{name}</name></mdclass:{kind}>"#
+                ),
+            }
+        }
+    }
+
+    /// One `metadata object` lookup as the handler runs it, retry included. `None` while
+    /// there is no resident to answer.
+    fn metadata_object(
+        session: &ResidentSession,
+        kind: &str,
+        name: &str,
+        root_id: Option<&str>,
+    ) -> Option<bool> {
+        use crate::tools::metadata;
+
+        let read = || {
+            session.read(|_, analysis, _| match kind {
+                "Role" => metadata::role_from_db(analysis.database(), root_id, name),
+                _ => metadata::object_from_db(analysis.database(), kind, name),
+            })
+        };
+        let served = session.read_retrying_a_locatable_miss(read, Result::is_err, |answered| {
+            session
+                .project_on_disk(answered)
+                .is_none_or(|project| metadata::may_be_declared(&project, kind, name, root_id))
+        });
+        match served {
+            ResidentOutcome::Ready(answer, _) => Some(answer.is_ok()),
+            _ => None,
+        }
+    }
+
+    /// The promise the shortcut must not break: an object written right before the request
+    /// is found by that request, whatever its type, its layout and the root it lies in. The
+    /// absent name asked for just before it is the other half — it is answered without a
+    /// walk, so the walk counted for the late object was spent because the disk said yes.
+    #[test]
+    fn metadata_finds_every_type_written_right_before_the_request() {
+        fn check(layout: Layout, home: &str, role_root: Option<&str>) {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            layout.declare_root(&dir.path().join("src/cf"));
+            layout.declare_root(&dir.path().join("src/cfe/Расш"));
+            let state = a_resident_inside_its_drift_window(dir.path());
+            let session = session_over(&state);
+            for card in CARDS {
+                let kind = card.0;
+                // Of these types only a role is asked for in one root, as the tool accepts it.
+                let root_id = role_root.filter(|_| kind == "Role");
+                let ask = || metadata_object(&session, kind, "Поздний", root_id);
+                let walks = state.scan_count();
+                assert_eq!(ask(), Some(false), "{layout:?} {home} {kind}: declared nowhere yet");
+                assert_eq!(state.scan_count(), walks, "{layout:?} {home} {kind}: walked for");
+
+                layout.declare(&dir.path().join(home), card, "Поздний", "Поздний");
+                assert_eq!(ask(), Some(true), "{layout:?} {home} {kind}: written just before");
+                assert_eq!(state.scan_count(), walks + 1, "{layout:?} {home} {kind}: one walk");
+            }
+        }
+
+        std::thread::scope(|scope| {
+            for layout in Layout::ALL {
+                scope.spawn(move || check(layout, "src/cf", None));
+                scope.spawn(move || check(layout, "src/cfe/Расш", Some("Расш")));
+            }
+        });
+    }
+
+    /// A nested subsystem is asked for by its chain and kept under its parent, so it is in
+    /// no collection of the root.
+    #[test]
+    fn metadata_finds_a_nested_subsystem_written_right_before_the_request() {
+        for layout in Layout::ALL {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path().join("src/cf");
+            layout.declare_root(&root);
+            layout.declare(&root, ("Subsystem", "Subsystems"), "Продажи", "Продажи");
+            let state = a_resident_inside_its_drift_window(dir.path());
+            let session = session_over(&state);
+            let walks = state.scan_count();
+
+            let retail = "Продажи.Subsystem.Розница";
+            assert_eq!(metadata_object(&session, "Subsystem", retail, None), Some(false));
+            assert_eq!(state.scan_count(), walks, "{layout:?}: absent, and walked for");
+
+            let nested = ("Subsystem", "Subsystems/Продажи/Subsystems");
+            layout.declare(&root, nested, "Розница", "Розница");
+            assert_eq!(metadata_object(&session, "Subsystem", retail, None), Some(true));
+            assert_eq!(state.scan_count(), walks + 1, "{layout:?}: behind exactly one walk");
+        }
+    }
+
+    /// A file may call its object by another name inside. The lookup goes by the file, so
+    /// the inner name is a miss — and the walk that used to follow found nothing either: the
+    /// answer given without it has to be the one it would have confirmed.
+    #[test]
+    fn metadata_answers_a_name_found_only_inside_a_file_as_the_walk_would() {
+        for layout in Layout::ALL {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            let root = dir.path().join("src/cf");
+            layout.declare_root(&root);
+            for card in CARDS {
+                layout.declare(&root, card, "Файл", "Внутри");
+            }
+            let state = a_resident_inside_its_drift_window(dir.path());
+            let session = session_over(&state);
+            let walks = state.scan_count();
+            let ask = |kind| metadata_object(&session, kind, "Внутри", None);
+
+            let unwalked = CARDS.map(|(kind, _)| ask(kind));
+            assert_eq!(unwalked, CARDS.map(|_| Some(false)), "{layout:?}");
+            assert_eq!(state.scan_count(), walks, "{layout:?}: no walk was spent");
+
+            assert!(session.force_rescan().is_none(), "the walk is not declined");
+            assert_eq!(CARDS.map(|(kind, _)| ask(kind)), unwalked, "{layout:?}: after a walk");
+            assert_eq!(state.scan_count(), walks + 1, "control: that walk ran");
+        }
+    }
+
+    /// However often an absent name is asked for, and in whatever letter case a late one is.
+    #[test]
+    fn metadata_walks_for_a_late_object_and_not_for_an_absent_one() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().join("src/cf");
+        Layout::Designer.declare_root(&root);
+        write_catalog(&root, "Товары", 9);
+        let state = a_resident_inside_its_drift_window(dir.path());
+        let session = session_over(&state);
+        assert_eq!(metadata_object(&session, "Catalog", "Товары", None), Some(true), "control");
+
+        let (walks, forces) = (state.scan_count(), state.forced_rescans());
+        for _ in 0..10 {
+            assert_eq!(metadata_object(&session, "Catalog", "Призрак", None), Some(false));
+        }
+        assert_eq!(state.scan_count(), walks, "an absent name walked the tree");
+        assert_eq!(state.forced_rescans(), forces, "and asked for no walk either");
+
+        write_catalog(&root, "Опоздавший", 9);
+        assert_eq!(metadata_object(&session, "Catalog", "ОПОЗДАВШИЙ", None), Some(true));
+        assert_eq!(state.scan_count(), walks + 1, "control: behind exactly one walk");
+    }
+
+    /// Roots the resident was not built over are the walk's to notice, whatever name was
+    /// asked for: until it has, a listing over either set of roots proves nothing.
+    #[test]
+    fn metadata_walks_for_any_name_until_the_resident_adopts_the_roots_on_the_disk() {
+        for layout in Layout::ALL {
+            let dir = stdx::test_temp::tempdir().unwrap();
+            layout.declare_root(&dir.path().join("src/cf"));
+            let state = a_resident_inside_its_drift_window(dir.path());
+            let session = session_over(&state);
+            let absent = || metadata_object(&session, "Catalog", "Призрак", None);
+            let forces = state.forced_rescans();
+            assert_eq!(absent(), Some(false));
+            assert_eq!(state.forced_rescans(), forces, "{layout:?}: control: the roots agree");
+
+            let ext = dir.path().join("src/cfe/Новое");
+            layout.declare_root(&ext);
+            layout.declare(&ext, ("Catalog", "Catalogs"), "Поздний", "Поздний");
+            let _ = absent();
+            assert!(state.forced_rescans() > forces, "{layout:?}: the new root went unnoticed");
+
+            // Other roots are a rebuild, not an apply, so the name resolves in the resident
+            // the rebuild publishes.
+            wait_until("the rebuild adopts the new root", || {
+                match metadata_object(&session, "Catalog", "Поздний", None) {
+                    Some(true) => Ok(()),
+                    other => Err(other),
+                }
+            });
+            let forces = state.forced_rescans();
+            assert_eq!(absent(), Some(false));
+            assert_eq!(state.forced_rescans(), forces, "{layout:?}: the roots agree again");
+        }
+    }
+
+    /// A disk that cannot be asked proves no absence.
+    #[test]
+    fn metadata_leaves_a_miss_to_the_walk_while_the_disk_cannot_answer() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        Layout::Designer.declare_root(&dir.path().join("src/cf"));
+        let state = a_resident_inside_its_drift_window(dir.path());
+        let session = session_over(&state);
+        let absent = || metadata_object(&session, "Catalog", "Призрак", None);
+        let forces = state.forced_rescans();
+        assert_eq!(absent(), Some(false));
+        assert_eq!(state.forced_rescans(), forces, "control: a disk that can be asked");
+
+        stdx::read_gate::register(dir.path());
+        stdx::read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        assert_eq!(absent(), Some(false));
+        assert!(state.forced_rescans() > forces, "reads are paused");
+        stdx::read_gate::resume(dir.path()).unwrap();
+        stdx::read_gate::unregister(dir.path());
+
+        let forces = state.forced_rescans();
+        write(dir.path(), "bsl-analyzer.toml", "invalid {{{{ toml");
+        assert_eq!(absent(), Some(false));
+        assert!(state.forced_rescans() > forces, "the project does not parse");
     }
 
     /// A force the storm guard DECLINES must not become the answer.

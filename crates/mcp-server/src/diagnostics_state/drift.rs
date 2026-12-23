@@ -498,8 +498,9 @@ impl DiagnosticsState {
         self.scan_count.load(Ordering::SeqCst)
     }
 
+    /// `pub(crate)`, unlike its neighbours: the handler-level gates live in `lib.rs`.
     #[cfg(test)]
-    pub(super) fn forced_rescans(&self) -> usize {
+    pub(crate) fn forced_rescans(&self) -> usize {
         self.forced_rescans.load(Ordering::SeqCst)
     }
 

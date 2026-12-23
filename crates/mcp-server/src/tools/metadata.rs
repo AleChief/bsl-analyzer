@@ -6,8 +6,10 @@ use rmcp::ErrorData as McpError;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+mod disk_presence;
 mod inspection_cards;
 mod source_cards;
+pub(crate) use disk_presence::may_be_declared;
 pub use inspection_cards::{form_from_db, role_from_db, template_from_db};
 pub use source_cards::bound_source_response;
 pub use source_cards::select_predefined_account;
