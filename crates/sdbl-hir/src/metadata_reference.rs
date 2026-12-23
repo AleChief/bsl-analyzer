@@ -98,9 +98,11 @@ mod tests {
     fn cast_value_and_type_check_names_are_references_at_the_object_name() {
         for query in [
             "SELECT CAST(P.Caption AS Catalog.Customers) AS A FROM Catalog.Partners AS P \
-             WHERE P.Caption REFS Catalog.Customers OR P.Caption = VALUE(Catalog.Customers.EmptyRef)",
+             WHERE P.Caption REFS Catalog.Customers OR P.Caption = VALUE(Catalog.Customers.EmptyRef) \
+             OR VALUETYPE(P.Caption) = TYPE(Catalog.Customers)",
             "ВЫБРАТЬ ВЫРАЗИТЬ(П.Caption КАК Справочник.Customers) КАК А ИЗ Справочник.Partners КАК П \
-             ГДЕ П.Caption ССЫЛКА Справочник.Customers ИЛИ П.Caption = ЗНАЧЕНИЕ(Справочник.Customers.ПустаяСсылка)",
+             ГДЕ П.Caption ССЫЛКА Справочник.Customers ИЛИ П.Caption = ЗНАЧЕНИЕ(Справочник.Customers.ПустаяСсылка) \
+             ИЛИ ТИПЗНАЧЕНИЯ(П.Caption) = ТИП(Справочник.Customers)",
         ] {
             let lowered =
                 crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(configuration()));
@@ -128,6 +130,9 @@ mod tests {
             "P.Caption = VALUE(Catalog.Missing.EmptyRef)",
             "P.Caption REFS Catalog.",
             "P.Caption REFS Catalog.Missing",
+            "VALUETYPE(P.Caption) = TYPE(Catalog.)",
+            "VALUETYPE(P.Caption) = TYPE(Catalog.Missing)",
+            "VALUETYPE(P.Caption) = TYPE(Unknown.Customers)",
         ] {
             let query = format!("SELECT P.Caption FROM Catalog.Partners AS P WHERE {condition}");
             let lowered =

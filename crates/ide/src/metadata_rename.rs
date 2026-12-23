@@ -1131,7 +1131,7 @@ mod tests {
         assert_eq!(preview.edits[0].new_text, "Buyers");
     }
 
-    const TYPE_NAMES: &str = "Процедура Тест()\n Q = Новый Запрос(\"SELECT CAST(Partners.Caption AS Catalog.Partners) AS P FROM Catalog.Partners\");\n Q = Новый Запрос(\"SELECT C.Caption FROM Catalog.Customers AS C WHERE C.Caption = VALUE(Catalog.Partners.EmptyRef)\");\n Q = Новый Запрос(\"ВЫБРАТЬ C.Caption ИЗ Справочник.Customers КАК C ГДЕ C.Caption ССЫЛКА Справочник.Partners\");\nКонецПроцедуры\n";
+    const TYPE_NAMES: &str = "Процедура Тест()\n Q = Новый Запрос(\"SELECT CAST(Partners.Caption AS Catalog.Partners) AS P FROM Catalog.Partners\");\n Q = Новый Запрос(\"SELECT C.Caption FROM Catalog.Customers AS C WHERE C.Caption = VALUE(Catalog.Partners.EmptyRef)\");\n Q = Новый Запрос(\"ВЫБРАТЬ C.Caption ИЗ Справочник.Customers КАК C ГДЕ C.Caption ССЫЛКА Справочник.Partners\");\n Q = Новый Запрос(\"ВЫБРАТЬ C.Caption ИЗ Справочник.Customers КАК C ГДЕ ТИПЗНАЧЕНИЯ(C.Caption) = ТИП(Справочник.Partners)\");\nКонецПроцедуры\n";
 
     #[test]
     fn metadata_object_references_include_cast_value_and_type_check_names() {
@@ -2071,6 +2071,33 @@ mod tests {
             .contains("<dataPath>Stable</dataPath><field>Stable</field><title>Caption</title>"));
         assert!(plan.resources.is_empty());
         assert_eq!(plan.read_set.len(), snapshot.files.len());
+    }
+
+    #[test]
+    fn metadata_xml_plan_does_not_take_a_type_name_for_a_source() {
+        use crate::metadata_rename_plan::*;
+        let mut db = database("", "", "<ObjectBelonging>Own</ObjectBelonging>", "");
+        let condition = "&lt;&gt; VALUE(Catalog.Partners.EmptyRef)";
+        let composition = include_str!("../../bsl-metadata/fixtures/rename/composition.xml")
+            .replace("P.Code = &amp;Code", &format!("P.Caption {condition}"));
+        assert!(composition.contains(condition));
+        add_xml(
+            &mut db,
+            FileId(200),
+            "/rename/base/Reports/Report/Templates/Layout/Ext/Template.xml",
+            &composition,
+        );
+        let plan =
+            prepare_metadata_rename_plan(&db, BASE, &target(), "Heading", &plan_snapshot(&db), 64)
+                .unwrap();
+        assert!(plan.can_apply(), "{:#?}", plan.problems);
+        let layout = plan
+            .files
+            .iter()
+            .find(|file| file.relative_path.to_string_lossy().ends_with("Template.xml"))
+            .unwrap();
+        let after = std::str::from_utf8(&layout.after_bytes).unwrap();
+        assert!(after.contains(&format!("P.Heading {condition}")), "{after}");
     }
 
     #[test]
