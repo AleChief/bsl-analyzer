@@ -1668,6 +1668,11 @@ pub(crate) fn local_metadata_delta(
             {
                 return Ok(None);
             }
+            // A subscription's only edge leads to its handler method. Resolving that takes the
+            // index of every module, which the owner projection does not have.
+            if previous_mdo_owners[0].starts_with("mdo/EventSubscription/") {
+                return Ok(None);
+            }
         }
         // An MDO's forms can bind directly to its attributes. Reproject every form
         // module owned by that object together with the catalog rows so data_binding
