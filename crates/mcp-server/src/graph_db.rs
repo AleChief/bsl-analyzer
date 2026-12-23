@@ -1420,6 +1420,19 @@ fn aux_object(id: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// The rows were projected, but a full build of the same tree could write different ones.
+/// Not a failure: the edit is served by a full build instead.
+#[derive(Debug)]
+pub(crate) struct UnsafePatch(String);
+
+impl std::fmt::Display for UnsafePatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsafePatch {}
+
 /// Refuse the body-only fast path for the two aux-spelling cases its DB-pinned
 /// canonicalisation cannot reproduce byte-identically — both require cross-module
 /// casing inconsistency, so a normal (consistent-casing) edit is unaffected:
@@ -1483,14 +1496,14 @@ fn incremental_safety_check(
         .chain(rows.edges.iter().map(|e| e.to_id.as_str()));
     for id in reprojected_aux {
         if touches_variant(id) {
-            anyhow::bail!("incremental update: touches casing-variant object {id}; full rebuild");
+            anyhow::bail!(UnsafePatch(format!(
+                "incremental update: touches casing-variant object {id}; full rebuild"
+            )));
         }
         if let Some((etype, obj)) = aux_object(id) {
             if let Some(stored) = stored_obj.get(&(etype.to_lowercase(), obj.to_lowercase())) {
                 if stored != obj {
-                    anyhow::bail!(
-                        "incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild"
-                    );
+                    anyhow::bail!(UnsafePatch(format!("incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild")));
                 }
             }
         }
@@ -1508,9 +1521,9 @@ fn incremental_safety_check(
     };
     for id in &old_aux {
         if touches_variant(id) {
-            anyhow::bail!(
+            anyhow::bail!(UnsafePatch(format!(
                 "incremental update: drops/keeps a casing-variant object {id}; full rebuild"
-            );
+            )));
         }
     }
     let new_aux: HashSet<&str> = rows
@@ -1529,9 +1542,7 @@ fn incremental_safety_check(
     for dropped in old_aux.iter().filter(|x| !new_aux.contains(x.as_str())) {
         let survivors: i64 = conn.query_row(survivors_sql, params![dropped], |r| r.get(0))?;
         if survivors > 0 {
-            anyhow::bail!(
-                "incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild"
-            );
+            anyhow::bail!(UnsafePatch(format!("incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild")));
         }
     }
     Ok(())

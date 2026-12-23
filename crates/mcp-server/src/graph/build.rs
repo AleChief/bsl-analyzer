@@ -1202,6 +1202,7 @@ impl GraphState {
             },
         };
         let built_at = chrono::Utc::now().to_rfc3339();
+        let mut unsafe_patch = false;
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let patch = crate::graph_db::compute_body_patch_with_metadata(
                 &project,
@@ -1214,7 +1215,10 @@ impl GraphState {
                 &xml_observations,
                 GRAPH_BUILD_BATCH,
             )
-            .map_err(LoadFailure::operation)?;
+            .map_err(|error| {
+                unsafe_patch = error.is::<crate::graph_db::UnsafePatch>();
+                LoadFailure::operation(error)
+            })?;
             let post_project = crate::graph::ProjectSnapshot::load_excluding(
                 workspace_root,
                 &self.cache_exclusions(),
@@ -1494,6 +1498,12 @@ impl GraphState {
                     "graph incremental reload complete"
                 );
                 PublishAttemptOutcome::Published
+            }
+            // Refusing here would leave the graph stale for good: every retry computes the same
+            // patch and declines it again.
+            Ok(Err(e)) if unsafe_patch => {
+                tracing::info!(reason = %e.message, "incremental patch declined");
+                self.note_incremental("unsafe_patch")
             }
             Ok(Err(e)) => {
                 tracing::warn!(
@@ -12319,6 +12329,18 @@ mod form_twin_tests {
         )
     }
 
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
         let id = if name == "Контрагенты" { 2 } else { 1 };
         write(
@@ -12545,6 +12567,32 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    /// A patch the safety check declines is served by a full build, not left stale.
+    #[test]
+    fn declined_patch_falls_back_to_a_full_build() {
+        use super::super::test_support::write_common_module as write_common;
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_catalog_attribute(root, "Товары", "ИНН");
+        let body =
+            |calls: &str| format!("&НаСервере\nФункция Считать() Экспорт\n{calls}КонецФункции");
+        let create = "Справочники.Товары.СоздатьЭлемент();\n";
+        write_common(root, "Сервер", true, &body(create));
+        write_common(root, "Склад", true, &body(create));
+        let graph = started_graph(root);
+
+        // The other module still names the catalog, so the spelling its node was first seen
+        // with cannot be rechecked from the changed module alone.
+        write(root, "CommonModules/Сервер/Ext/Module.bsl", &body(""));
+
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::FallBack
+        ));
     }
 
     #[test]
