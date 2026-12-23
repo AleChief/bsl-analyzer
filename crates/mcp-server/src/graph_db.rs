@@ -3011,6 +3011,11 @@ fn plan_caller_delta(
         };
         callers.insert(path.to_string_lossy().into_owned());
     }
+    // The one recorded caller that is not a module is an event subscription waiting for a
+    // handler this change supplies. Only a full build projects its edge.
+    if callers.iter().any(|caller| !project_model::is_bsl_source_path(Path::new(caller))) {
+        return Ok(None);
+    }
     Ok(Some(
         callers
             .into_iter()

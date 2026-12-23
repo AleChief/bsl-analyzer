@@ -1025,12 +1025,22 @@ pub struct BatchCallProjection {
     pub unresolved_declared_common: Vec<(ModuleId, String, String)>,
 }
 
+/// An event subscription naming a handler the workspace does not export.
+pub struct UnresolvedSubscription {
+    pub subscription: String,
+    pub module: crate::name::Name,
+    pub method: crate::name::Name,
+}
+
 /// Workspace-wide state threaded across batches: MDO spelling canonicalization and
 /// query-ref dedup. Reuse ONE instance for the whole build — recreating it per
 /// batch would split an object's `Mdo` node across spellings and re-emit duplicate
 /// query_ref edges.
 #[derive(Default)]
 pub struct GraphBuildState {
+    /// Subscriptions whose handler does not resolve yet, gathered by
+    /// [`project_workspace_subscription_edges`].
+    pub unresolved_subscriptions: Vec<UnresolvedSubscription>,
     mdo_canonical: crate::queries::MdoCanonical,
     seen_query_ref: FxHashSet<(GraphNode, MdoType, String)>,
     seen_query_attr: FxHashSet<(GraphNode, MdoType, String, String)>,
@@ -1915,7 +1925,8 @@ pub fn project_workspace_catalog_edges<DB: ConfigsDatabase>(
 /// [`GraphIndex::module_sig_hash`], which fails the body-only precondition and forces a
 /// full rebuild rather than a body-only reproject. A handler that does not resolve to an
 /// exported method yields no edge (and hence no subscription node), mirroring every
-/// other unresolved target.
+/// other unresolved target; it is recorded in [`GraphBuildState::unresolved_subscriptions`],
+/// so that the method appearing later is seen as resolving it.
 pub fn project_workspace_subscription_edges<DB: ConfigsDatabase>(
     db: &DB,
     representative: FileId,
@@ -1949,12 +1960,21 @@ pub fn project_workspace_subscription_edges<DB: ConfigsDatabase>(
     let mut edges = Vec::new();
     let mut seen: FxHashSet<(GraphNode, GraphNode)> = FxHashSet::default();
     for (sub_name, module_name, method_name) in &subs {
-        let Some(handler_file) = module_index.resolve_common_module(module_name) else { continue };
-        let module_id = ModuleId::new(handler_file);
-        let Some(m) = index.find_method(module_id, method_name) else { continue };
-        if !m.is_export {
+        let handler = module_index.resolve_common_module(module_name).and_then(|handler_file| {
+            let module_id = ModuleId::new(handler_file);
+            index
+                .find_method(module_id, method_name)
+                .filter(|m| m.is_export)
+                .map(|m| (module_id, m))
+        });
+        let Some((module_id, m)) = handler else {
+            state.unresolved_subscriptions.push(UnresolvedSubscription {
+                subscription: sub_name.clone(),
+                module: module_name.clone(),
+                method: method_name.clone(),
+            });
             continue;
-        }
+        };
         let object_name = state.mdo_canonical.canonical(MdoType::EventSubscription, sub_name);
         let from = GraphNode::Mdo { mdo_type: MdoType::EventSubscription, object_name };
         let to = GraphNode::Method(MethodId { module: module_id, local_id: m.local_id });

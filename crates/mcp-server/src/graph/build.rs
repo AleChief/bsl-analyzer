@@ -12319,6 +12319,37 @@ mod form_twin_tests {
         )
     }
 
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
+    /// Reloads `graph` over the edited tree and compares the rows it then serves with a cold
+    /// build. A reload that declines the patch is right by construction: its caller rebuilds
+    /// everything. A refused one is not: the graph would stay stale.
+    fn assert_reload_matches_cold_build(graph: &GraphState, root: &Path) {
+        match graph.try_incremental_reload(root, 2, 0) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::FallBack => return,
+            PublishAttemptOutcome::Refused(failure) => {
+                panic!("the reload was refused: {}", failure.message)
+            }
+        }
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
+    }
+
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
         let id = if name == "Контрагенты" { 2 } else { 1 };
         write(
@@ -12545,6 +12576,44 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    fn write_subscription(root: &Path, source: &str, handler: &str) {
+        write(
+            root,
+            "EventSubscriptions/ПриЗаписи.xml",
+            &format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><EventSubscription uuid="00000000-0000-0000-0000-000000000041"><Properties><Name>ПриЗаписи</Name><Source><v8:Type>cfg:{source}</v8:Type></Source><Event>OnWrite</Event><Handler>CommonModule.{handler}</Handler></Properties></EventSubscription></MetaDataObject>"#
+            ),
+        );
+    }
+
+    fn subscription_edges(root: &Path) -> i64 {
+        Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM edges WHERE kind = 'event_subscription'", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    }
+
+    /// A subscription whose handler did not exist gains its edge once the method appears.
+    #[test]
+    fn subscription_gains_its_edge_when_the_handler_appears() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_subscription(root, "CatalogObject.Товары", "Сервер.ПриЗаписи");
+        let graph = started_graph(root);
+        assert_eq!(subscription_edges(root), 0, "the fixture's handler does not exist yet");
+
+        write(
+            root,
+            "CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\nФункция Считать() Экспорт КонецФункции\nПроцедура ПриЗаписи(Источник, Отказ) Экспорт\nКонецПроцедуры",
+        );
+
+        assert_reload_matches_cold_build(&graph, root);
     }
 
     #[test]

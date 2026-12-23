@@ -1453,6 +1453,19 @@ pub fn build_workspace_graph_rows(
         let db = open_batch(first);
         let edges = project_workspace_subscription_edges(&db, first[0].file_id, &index, &mut state);
         emit(&edges, &mut summary, &mut seen_aux, sink)?;
+        for unresolved in std::mem::take(&mut state.unresolved_subscriptions) {
+            let key = hir::graph_index::mdo_files_key(
+                MdoType::EventSubscription,
+                &unresolved.subscription,
+            );
+            if let Some(file) = mdo_files.get(&key) {
+                summary.unresolved_calls.push((
+                    format!("common/{}", unresolved.module.as_str().fold_lower()),
+                    unresolved.method.as_str().to_lowercase(),
+                    file.clone(),
+                ));
+            }
+        }
     }
 
     // Phase G — `subsystem_membership` edges: each subsystem → its member objects and
