@@ -1156,6 +1156,11 @@ mod tests {
 \tВозврат Запрос.Выполнить();
 КонецФункции
 
+Функция ЧерезТип() Экспорт
+\tЗапрос = Новый Запрос(\"ВЫБРАТЬ C.Ссылка КАК Ссылка ИЗ Справочник.Customers КАК C ГДЕ ТИПЗНАЧЕНИЯ(C.Ссылка) = ТИП(Справочник.Partners)\");
+\tВозврат Запрос.Выполнить();
+КонецФункции
+
 Функция ЧерезИз() Экспорт
 \tЗапрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка КАК Ссылка ИЗ Справочник.Partners КАК Т\");
 \tВозврат Запрос.Выполнить();
@@ -1176,7 +1181,7 @@ mod tests {
         };
         let refs = crate::find_references_by_name(&db, &request, &[]);
         let bsl_hits = refs.hits.iter().filter(|hit| hit.file_id == BASE).collect::<Vec<_>>();
-        assert_eq!(bsl_hits.len(), 4, "{refs:#?}");
+        assert_eq!(bsl_hits.len(), 5, "{refs:#?}");
         for hit in &bsl_hits {
             let slice = &source[usize::from(hit.range.start())..usize::from(hit.range.end())];
             assert_eq!(slice, "Partners");
@@ -1187,7 +1192,7 @@ mod tests {
         }
 
         let preview = metadata_rename_preview(&db, BASE, &object_path, "Buyers", 32).unwrap();
-        assert_eq!(preview.edits.len(), 4, "{preview:#?}");
+        assert_eq!(preview.edits.len(), 5, "{preview:#?}");
         assert!(preview
             .edits
             .iter()

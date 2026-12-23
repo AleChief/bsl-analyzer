@@ -141,6 +141,8 @@ mod tests {
             "SELECT CAST(C.Ref AS Catalog.Partners).Caption FROM Catalog.Customers AS C",
             "ВЫБРАТЬ C.Ссылка ИЗ Справочник.Customers КАК C ГДЕ C.Ссылка = ЗНАЧЕНИЕ(Справочник.Partners.ПустаяСсылка)",
             "SELECT C.Ref FROM Catalog.Customers AS C WHERE C.Ref = VALUE(Catalog.Partners.EmptyRef)",
+            "ВЫБРАТЬ C.Ссылка ИЗ Справочник.Customers КАК C ГДЕ ТИПЗНАЧЕНИЯ(C.Ссылка) = ТИП(Справочник.Partners)",
+            "SELECT C.Ref FROM Catalog.Customers AS C WHERE VALUETYPE(C.Ref) = TYPE(Catalog.Partners)",
         ];
         for query in cases {
             let lowered =
@@ -175,7 +177,8 @@ mod tests {
             ИЗ Справочник.Customers КАК C \
             ГДЕ C.Ссылка = ЗНАЧЕНИЕ(ВидДвиженияНакопления.Приход) \
                 И C.Ссылка = ЗНАЧЕНИЕ(Справочник.Missing.ПустаяСсылка) \
-                И C.Ссылка ССЫЛКА Справочник.Missing";
+                И C.Ссылка ССЫЛКА Справочник.Missing \
+                И ТИПЗНАЧЕНИЯ(C.Ссылка) В (ТИП(СТРОКА), ТИП(Справочник.Missing), ТИП(Справочник.Customers.Ссылка))";
         let lowered = crate::lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(configuration()));
         let objects = lowered
             .source_map

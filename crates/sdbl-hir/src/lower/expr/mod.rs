@@ -497,7 +497,9 @@ impl LoweringContext<'_> {
         };
 
         let args: Vec<ExprHir> = if matches!(function, FunctionKind::Value | FunctionKind::Type) {
-            self.lower_value_function_args(node)
+            // `ЗНАЧЕНИЕ(Вид.Объект.Имя)` against `ТИП(Вид.Объект)`.
+            let parts = if matches!(function, FunctionKind::Type) { 2 } else { 3 };
+            self.lower_value_function_args(node, parts)
         } else {
             node.children()
                 .filter(|c| {
@@ -693,7 +695,12 @@ impl LoweringContext<'_> {
         }
     }
 
-    fn lower_value_function_args(&mut self, node: &syntax::SyntaxNode) -> Vec<ExprHir> {
+    /// `object_path_len` is the number of names in an argument that names a metadata object.
+    fn lower_value_function_args(
+        &mut self,
+        node: &syntax::SyntaxNode,
+        object_path_len: usize,
+    ) -> Vec<ExprHir> {
         let Some(col_ref) =
             node.descendants().find(|n| n.kind() == syntax::SyntaxKind::SDBL_COLUMN_REF)
         else {
@@ -735,7 +742,7 @@ impl LoweringContext<'_> {
                     crate::source_map::TokenInfo::new(*range, syntax::SyntaxKind::IDENT, text),
                     crate::source_map::TokenCategory::TableName,
                 );
-                if ident_ranges.len() == 3
+                if ident_ranges.len() == object_path_len
                     && plain_value_column_ref(node).as_ref() == Some(&col_ref)
                 {
                     self.record_expression_metadata_object_ref(mdo_type, text, *range);
@@ -889,7 +896,7 @@ fn classify_primitive_cast_target(name: &str, decimals: &[u32]) -> SdblType {
     }
 }
 
-/// Returns the argument `SDBL_COLUMN_REF` of `VALUE(...)`/`ЗНАЧЕНИЕ(...)` only when the
+/// Returns the argument `SDBL_COLUMN_REF` of `VALUE(...)` or `TYPE(...)` only when the
 /// entire argument (modulo enclosing parentheses) is that plain dotted path.
 fn plain_value_column_ref(call: &syntax::SyntaxNode) -> Option<syntax::SyntaxNode> {
     use syntax::SyntaxKind;
