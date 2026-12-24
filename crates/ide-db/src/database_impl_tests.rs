@@ -3722,6 +3722,48 @@ fn test_workspace_call_graph_query_ref_links_method_to_mdo() {
     assert!(!qref.crosses_client_to_server);
 }
 
+/// An external processor may be analysed without any configuration. Its query still names what it
+/// reads, so the register it joins is linked the same way as the catalog next to it.
+#[test]
+fn test_workspace_call_graph_query_ref_links_registers_without_a_configuration() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, GraphNode};
+    use hir::ConfigsDatabase;
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new("/epf/ПланПолива/Ext/ObjectModule.bsl"));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(
+        file_id,
+        "Функция Замеры() Экспорт\n\
+         Возврат Новый Запрос(\"ВЫБРАТЬ З.Грядка ИЗ РегистрСведений.ЗамерыВлажности КАК З \
+         ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Грядки КАК Г ПО З.Грядка = Г.Ссылка\");\n\
+         КонецФункции",
+    );
+
+    let graph = db.workspace_call_graph(SourceRootId(0));
+    let mut read: Vec<(MdoType, String)> = graph
+        .edges()
+        .filter(|e| e.kind == EdgeKind::QueryRef)
+        .filter_map(|e| match &e.to {
+            GraphNode::Mdo { mdo_type, object_name } => {
+                Some((*mdo_type, object_name.as_str().to_string()))
+            }
+            _ => None,
+        })
+        .collect();
+    read.sort();
+    let mut expected = vec![
+        (MdoType::Catalog, "Грядки".to_string()),
+        (MdoType::InformationRegister, "ЗамерыВлажности".to_string()),
+    ];
+    expected.sort();
+    assert_eq!(read, expected);
+}
+
 /// A query that dereferences past the first hop reads every object and declared
 /// attribute it passes. The shape is a typical warehouse check
 /// (`Товары.ЕдиницаИзмерения.ТипИзмеряемойВеличины` over `Справочник.Номенклатура КАК

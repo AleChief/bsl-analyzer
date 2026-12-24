@@ -13,6 +13,7 @@ use bsl_metadata::xml_parser::{
 use bsl_metadata::Configuration;
 
 use crate::diagnostics::SdblDiagnostic;
+use crate::hir::ResolvedTable;
 use crate::lower::lower_sdbl_to_hir;
 
 const CHART_OF_ACCOUNTS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -708,6 +709,72 @@ fn without_metadata_an_unknown_register_table_is_not_reported() {
     assert!(!package
         .all_diagnostics()
         .any(|diag| matches!(diag, SdblDiagnostic::QueryToMissingMetadata { .. })),);
+}
+
+/// Which object a query reads is written in the query itself, so a register resolves without
+/// metadata the way a catalog does. Its fields stay unknown and nothing is reported about them.
+#[test]
+fn without_metadata_a_register_still_resolves_to_its_object() {
+    use bsl_metadata::MdoType;
+
+    for (source, mdo_type, name) in [
+        ("РегистрСведений.Сведения1", MdoType::InformationRegister, "Сведения1"),
+        ("РегистрСведений.Сведения1.СрезПоследних", MdoType::InformationRegister, "Сведения1"),
+        (
+            "InformationRegister.Сведения1.SliceLast(&П, Измерение1 = &И)",
+            MdoType::InformationRegister,
+            "Сведения1",
+        ),
+        ("РЕГИСТРНАКОПЛЕНИЯ.Остатки1", MdoType::AccumulationRegister, "Остатки1"),
+        (
+            "РегистрНакопления.Остатки1.Остатки(, Измерение1 = &И)",
+            MdoType::AccumulationRegister,
+            "Остатки1",
+        ),
+        ("РегистрБухгалтерии.Бухгалтерия1", MdoType::AccountingRegister, "Бухгалтерия1"),
+        ("РегистрРасчета.Расчет1", MdoType::CalculationRegister, "Расчет1"),
+        ("Справочник.Справочник1", MdoType::Catalog, "Справочник1"),
+    ] {
+        let ast = parser::parse_sdbl(&select_from(source, &["НетТакогоПоля"]));
+        for package in
+            [lower_sdbl_to_hir(&ast, None), crate::lower::lower_sdbl_to_hir_for_graph(&ast, None)]
+        {
+            let mut tables = Vec::new();
+            package.queries()[0].hir.collect_resolved_tables(&mut tables);
+            assert!(
+                matches!(tables.as_slice(), [ResolvedTable::Metadata {
+                    mdo_type: found,
+                    name: found_name,
+                    fields,
+                    field_model_complete: false,
+                }] if *found == mdo_type && found_name == name && fields.is_empty()),
+                "[{source}] {tables:?}"
+            );
+            assert!(
+                !package.all_diagnostics().any(|diag| matches!(
+                    diag,
+                    SdblDiagnostic::QueryToMissingMetadata { .. }
+                        | SdblDiagnostic::UnknownField { .. }
+                )),
+                "[{source}] nothing can be judged without metadata"
+            );
+        }
+    }
+}
+
+/// With metadata at hand an undeclared register is a mistake, not an unknown: it is reported
+/// and does not count as read.
+#[test]
+fn with_metadata_an_undeclared_register_stays_unresolved() {
+    let query = select_from("РегистрСведений.НетТакогоРегистра", &["Измерение1"]);
+    let package = lower_sdbl_to_hir(&parser::parse_sdbl(&query), Some(configuration(false)));
+    let mut tables = Vec::new();
+    package.queries()[0].hir.collect_resolved_tables(&mut tables);
+    assert!(tables.is_empty(), "{tables:?}");
+    assert_eq!(
+        missing_tables_in(configuration(false), &query),
+        vec!["РегистрСведений.НетТакогоРегистра"],
+    );
 }
 
 /// A register without correspondence keeps one account per record, so it has no

@@ -621,7 +621,9 @@ impl LoweringContext<'_> {
             "resolve_table: Starting field resolution"
         );
 
-        if is_register {
+        // Without metadata a register is as unverifiable as a catalog: the query still names it,
+        // so it takes the shared path below instead of dropping out of the resolved tables.
+        if is_register && self.resolver.is_some() {
             let resolved = self.build_register_resolved(
                 mdo_type,
                 object_name,
