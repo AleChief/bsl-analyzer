@@ -698,6 +698,21 @@ fn a_literal_containing_a_keyword_is_not_an_operator() {
 }
 
 #[test]
+fn an_error_after_a_lone_not_is_not_an_operand() {
+    // Узел ошибки стоит в пропуске после `НЕ`, между операндами сравнения: принятый
+    // за операнд, он становился бы правой частью вместо литерала.
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ Т.А ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код НЕ = 1");
+
+    let Some(ExprHir::BinaryOp { lhs, rhs, .. }) = hir.where_clause.as_ref() else {
+        panic!("ожидалось сравнение в ГДЕ");
+    };
+    assert!(matches!(lhs.as_ref(), ExprHir::ColumnRef { .. }), "{lhs:?}");
+    assert!(matches!(rhs.as_ref(), ExprHir::Literal { .. }), "{rhs:?}");
+}
+
+#[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
 

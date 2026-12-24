@@ -180,6 +180,25 @@ fn a_text_completed_by_a_later_concatenation_is_a_piece() {
     );
 }
 
+/// A condition may break off before its mandatory word only where the module goes on with it.
+#[test]
+fn an_unfinished_condition_is_reported_only_in_a_complete_text() {
+    for condition in [
+        "Т.Код ЕСТЬ",
+        "Т.Код МЕЖДУ 1",
+        "Т.Код НЕ",
+        "ВЫБОР КОГДА Т.Код = 1 КОНЕЦ",
+        "ВЫРАЗИТЬ(Т.Код)",
+    ] {
+        let text = format!("\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ {condition}\"");
+        assert_reported(&format!("\tВозврат Новый Запрос({text});"));
+        assert_silent(&format!("\tВозврат Новый Запрос({text} + Условие);"));
+        assert_silent(&format!(
+            "\tТекст = {text};\n\tТекст = Текст + Условие;\n\tВозврат Новый Запрос(Текст);"
+        ));
+    }
+}
+
 #[test]
 fn a_template_is_a_query_only_after_substitution() {
     assert_silent(

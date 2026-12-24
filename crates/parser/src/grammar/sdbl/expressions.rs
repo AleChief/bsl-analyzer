@@ -636,6 +636,12 @@ fn predicate_expr(p: &mut Parser) {
 
     if p.at(T![KwNot]) {
         p.bump();
+        if !at_predicate_word(p) {
+            p.error_custom_no_bump(
+                "ожидалось 'В' / 'IN', 'МЕЖДУ' / 'BETWEEN' или 'ПОДОБНО' / 'LIKE' \
+                 после 'НЕ' / 'NOT'",
+            );
+        }
     }
 
     if p.at(T![KwIn]) {
@@ -705,19 +711,23 @@ fn predicate_expr(p: &mut Parser) {
             p.bump();
         }
 
-        if !p.at_keyword("NULL") {
-            m.abandon(p);
-            return;
+        if !p.eat_keyword("NULL") {
+            p.error_custom_no_bump("ожидалось 'NULL' после 'ЕСТЬ' / 'IS'");
         }
-        p.bump();
 
         m.complete(p, NodeKind::SdblIsNullExpr);
     } else if p.at_keyword("BETWEEN") || p.at_keyword("МЕЖДУ") {
         p.bump();
+        let checkpoint = p.error_checkpoint();
 
         additive_expr(p);
 
         if !p.at(T![KwAnd]) {
+            if !p.has_error_since(checkpoint) {
+                p.error_custom_no_bump(
+                    "ожидалось 'И' / 'AND' после нижней границы 'МЕЖДУ' / 'BETWEEN'",
+                );
+            }
             m.complete(p, NodeKind::SdblBetweenExpr);
             return;
         }
@@ -779,8 +789,28 @@ fn predicate_expr(p: &mut Parser) {
     }
 }
 
+/// A word that goes on with a predicate after the operand and its `НЕ`.
+///
+/// The language gives `НЕ` this place only before `В`, `МЕЖДУ` and `ПОДОБНО`. `НЕ ЕСТЬ` and
+/// `НЕ ССЫЛКА` are not among the documented forms, but no operator is missing there.
+fn at_predicate_word(p: &Parser) -> bool {
+    p.at(T![KwIn])
+        || p.at_keyword("BETWEEN")
+        || p.at_keyword("МЕЖДУ")
+        || p.at_keyword("LIKE")
+        || p.at_keyword("ПОДОБНО")
+        || p.at_keyword("IS")
+        || p.at_keyword("ЕСТЬ")
+        || p.at_keyword("REFS")
+        || p.at_keyword("ССЫЛКА")
+}
+
 fn is_cast_function(p: &Parser) -> bool {
     p.at_keyword("CAST") || p.at_keyword("ВЫРАЗИТЬ")
+}
+
+fn report_missing_cast_type(p: &mut Parser) {
+    p.error_custom_no_bump("ожидалось 'КАК' / 'AS' и тип в 'ВЫРАЗИТЬ' / 'CAST'");
 }
 
 fn parse_cast_type(p: &mut Parser) {
@@ -917,6 +947,11 @@ fn column_or_function(p: &mut Parser) {
                         p.bump();
                         parse_cast_type(p);
                     } else {
+                        // Without a `)` ahead the call itself is unfinished, and that is
+                        // reported at this same place.
+                        if is_cast && !p.has_error_since(checkpoint) && p.closing_paren_ahead() {
+                            report_missing_cast_type(p);
+                        }
                         if !p.at(T![Comma]) && !p.at(T![RParen]) {
                             recover_expression_tail(p, checkpoint);
                         }
@@ -953,6 +988,8 @@ fn column_or_function(p: &mut Parser) {
                         recover_expression_tail(p, checkpoint);
                     }
                 }
+            } else if is_cast {
+                report_missing_cast_type(p);
             }
 
             finish_parenthesized(p, checkpoint);
@@ -992,9 +1029,10 @@ fn case_expr(p: &mut Parser) {
     }
 
     let mut has_when = false;
+    let mut last_branch_has_then = true;
     while p.at_keyword("WHEN") || p.at_keyword("КОГДА") {
         has_when = true;
-        when_clause(p);
+        last_branch_has_then = when_clause(p);
     }
 
     if !has_when {
@@ -1004,31 +1042,39 @@ fn case_expr(p: &mut Parser) {
     if p.at_keyword("ELSE") || p.at_keyword("ИНАЧЕ") {
         p.bump();
         expression(p);
+        last_branch_has_then = true;
     }
 
-    if !p.at_keyword("END") && !p.at_keyword("КОНЕЦ") {
-        p.error_custom("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
-    } else {
+    if p.at_keyword("END") || p.at_keyword("КОНЕЦ") {
         p.bump();
+    } else if last_branch_has_then {
+        p.error_custom("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
     }
 
     m.complete(p, NodeKind::SdblCaseExpr);
 }
 
-fn when_clause(p: &mut Parser) {
+/// Returns whether the branch reached its `ТОГДА`. One that did not has been reported where
+/// it broke off, and a missing `КОНЕЦ` there would be a second error at the same place.
+fn when_clause(p: &mut Parser) -> bool {
     let m = p.start();
 
     p.bump();
+    let checkpoint = p.error_checkpoint();
 
     expression(p);
 
     if !p.at_keyword("THEN") && !p.at_keyword("ТОГДА") {
+        if !p.has_error_since(checkpoint) {
+            p.error_custom_no_bump("ожидалось 'ТОГДА' / 'THEN' после условия 'КОГДА' / 'WHEN'");
+        }
         m.complete(p, NodeKind::SdblWhenClause);
-        return;
+        return false;
     }
     p.bump();
 
     expression(p);
 
     m.complete(p, NodeKind::SdblWhenClause);
+    true
 }
