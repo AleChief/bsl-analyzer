@@ -8234,7 +8234,7 @@ impl<'db> InferenceContext<'db> {
 
             Expr::Field { base, field } => {
                 let base_ty = self.infer_expr(ExprId::from_idx(*base));
-                let base_ty = crate::method_resolution::data_object_or_empty(self.db, base_ty)
+                let base_ty = crate::method_resolution::metadata_value_or_empty(self.db, base_ty)
                     .unwrap_or(base_ty);
 
                 let resolver = self.get_resolver();
@@ -9486,7 +9486,7 @@ impl<'db> InferenceContext<'db> {
             }
 
             if let Some(value) =
-                crate::method_resolution::data_object_or_empty(self.db, receiver_ty)
+                crate::method_resolution::metadata_value_or_empty(self.db, receiver_ty)
             {
                 receiver_ty = value;
             }

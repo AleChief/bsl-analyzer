@@ -76,6 +76,28 @@ fn misspelled_field_of_a_document_found_by_number_is_found() {
 }
 
 #[test]
+fn misspelled_method_of_a_data_processor_that_may_be_undefined_is_found() {
+    let found = unresolved_members(
+        r#"Функция НоваяОбработка(Нужна)
+	Если Нужна Тогда
+		Возврат Обработки.ТестоваяОбработка.Создать();
+	КонецЕсли;
+	Возврат Неопределено;
+КонецФункции
+
+Процедура Тест() Экспорт
+	Обработка = НоваяОбработка(Истина);
+	Если Обработка <> Неопределено Тогда
+		Мета = Обработка.Метаданные();
+		Мета = Обработка.МетаданныеОпечатка();
+	КонецЕсли;
+КонецПроцедуры
+"#,
+    );
+    assert_eq!(found, ["МетаданныеОпечатка"]);
+}
+
+#[test]
 fn inference_and_navigation_agree_on_user_method_through_nullable_object() {
     let config =
         PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../bsl-metadata/fixtures/designer"));

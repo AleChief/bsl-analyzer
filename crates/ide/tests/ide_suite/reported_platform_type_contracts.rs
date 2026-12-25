@@ -73,6 +73,20 @@ fn configuration_and_reference_metadata_are_accepted_by_access_right() {
 }
 
 #[test]
+fn write_log_event_accepts_a_reference_as_its_data() {
+    let source = r#"&НаСервере
+Процедура Записать()
+    Ссылка = Справочники.Справочник1.ПустаяСсылка();
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, Ссылка.Метаданные(), Ссылка);
+    WriteLogEvent("Event", EventLogLevel.Error, , Документы.Документ1.ПустаяСсылка());
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, 42, Ссылка);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let diagnostics = reports(&db, file, DiagnosticCode::TypeMismatch);
+    assert_eq!(diagnostics.len(), 1, "only the number given as metadata: {diagnostics:?}");
+}
+
+#[test]
 fn access_right_keeps_non_metadata_arguments_incompatible() {
     let source = "Процедура Проверить()\nПравоДоступа(\"Вывод\", 42);\nAccessRight(\"Output\", \"Metadata\");\nКонецПроцедуры";
     let (db, file) = setup(source);
