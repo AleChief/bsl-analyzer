@@ -31,13 +31,31 @@ impl LoweringContext<'_> {
                     return ExprHir::Missing { range: node.text_range() };
                 };
                 let inner = self.lower_expr(&inner);
+                let members: Vec<(TextRange, String)> = syntax::ast_utils::direct_name_tokens(node)
+                    .map(|token| (token.text_range(), token.text().to_string()))
+                    .collect();
+                if members.is_empty() {
+                    return inner;
+                }
+                // Only a cast proves the one object its value refers to: a column or `ВЫБОР` may
+                // carry the type of a single branch, and `inner.ty` on a cast chain can collapse
+                // a composite attribute to its first branch.
+                let target = match &inner {
+                    ExprHir::FunctionCall {
+                        function: crate::hir::FunctionKind::Cast,
+                        cast_target: Some(base),
+                        member_access,
+                        ty,
+                        ..
+                    } if !ty.is_unknown_or_error() => {
+                        self.scope.proven_cast_member_target(base, member_access)
+                    }
+                    _ => None,
+                };
+                self.record_value_members(target.as_ref(), &members);
                 // `(...).Поле` dereferences the value; the type of the member is not
                 // followed, so it stays unknown rather than the type of the parentheses.
-                if syntax::ast_utils::direct_name_tokens(node).next().is_some() {
-                    inner.with_type(SdblType::Unknown)
-                } else {
-                    inner
-                }
+                inner.with_type(SdblType::Unknown)
             }
             SyntaxKind::SDBL_TUPLE_EXPR => self.lower_tuple_expr(node),
             // A nested query standing as a value, such as an item of an `В` or
@@ -519,7 +537,7 @@ impl LoweringContext<'_> {
                 .collect()
         };
 
-        let member_access: Vec<Name> = {
+        let member_tokens: Vec<(TextRange, String)> = {
             let tokens: Vec<_> =
                 node.children_with_tokens().filter_map(|c| c.into_token()).collect();
 
@@ -529,12 +547,14 @@ impl LoweringContext<'_> {
                 tokens[pos + 1..]
                     .iter()
                     .filter(|t| t.kind().is_name_token())
-                    .map(|t| Name::from(t.text()))
+                    .map(|t| (t.text_range(), t.text().to_string()))
                     .collect()
             } else {
                 Vec::new()
             }
         };
+        let member_access: Vec<Name> =
+            member_tokens.iter().map(|(_, text)| Name::from(text.as_str())).collect();
 
         let is_cast = matches!(function, FunctionKind::Cast);
         let target_type = if is_cast { self.resolve_cast_target(node) } else { SdblType::Unknown };
@@ -545,6 +565,7 @@ impl LoweringContext<'_> {
             SdblType::Ref(target) if is_cast => Some(target.clone()),
             _ => None,
         };
+        self.record_value_members(cast_target.as_ref(), &member_tokens);
 
         let ty = if !is_cast {
             self.infer_function_return_type(&function, &args)
@@ -628,21 +649,21 @@ impl LoweringContext<'_> {
         }
     }
 
-    fn resolve_cast_target(&self, node: &syntax::SyntaxNode) -> SdblType {
+    fn resolve_cast_target(&mut self, node: &syntax::SyntaxNode) -> SdblType {
         let Some(type_node) = node.children().find(|c| c.kind() == syntax::SyntaxKind::SDBL_TYPE)
         else {
             return SdblType::Unknown;
         };
 
-        let mut name_parts: Vec<String> = Vec::new();
+        let mut name_parts: Vec<(TextRange, String)> = Vec::new();
         let mut decimals: Vec<u32> = Vec::new();
         let mut in_parens = false;
 
         for child in type_node.children_with_tokens() {
             let Some(token) = child.into_token() else { continue };
             match token.kind() {
-                syntax::SyntaxKind::IDENT if !in_parens => {
-                    name_parts.push(token.text().to_string());
+                kind if kind.is_name_token() && !in_parens => {
+                    name_parts.push((token.text_range(), token.text().to_string()));
                 }
                 syntax::SyntaxKind::L_PAREN => in_parens = true,
                 syntax::SyntaxKind::R_PAREN => in_parens = false,
@@ -660,16 +681,66 @@ impl LoweringContext<'_> {
         }
 
         if name_parts.len() == 1 {
-            return classify_primitive_cast_target(&name_parts[0], &decimals);
+            return classify_primitive_cast_target(&name_parts[0].1, &decimals);
         }
 
         if name_parts.len() == 2 {
-            if let Ok(mdo_type) = name_parts[0].parse::<bsl_metadata::MdoType>() {
-                return SdblType::reference(mdo_type, &name_parts[1]);
+            if let Ok(mdo_type) = name_parts[0].1.parse::<bsl_metadata::MdoType>() {
+                let (object_range, object_name) = &name_parts[1];
+                self.record_expression_metadata_object_ref(mdo_type, object_name, *object_range);
+                return SdblType::reference(mdo_type, object_name);
             }
         }
 
         SdblType::Unknown
+    }
+
+    /// Records the names read after the value of a call or of parentheses. `target` is the object
+    /// the value is cast to; without one the first name is an issue, not a silent omission.
+    fn record_value_members(
+        &mut self,
+        target: Option<&crate::types::MdoRef>,
+        members: &[(TextRange, String)],
+    ) {
+        if self.graph_only {
+            return;
+        }
+        let (references, issues) = self.scope.metadata_cast_member_references(target, members);
+        self.source_map.record_metadata_columns(references, issues);
+    }
+
+    /// Records the enumeration value `ЗНАЧЕНИЕ` names, or an issue when it is not established.
+    fn record_enum_value(&mut self, enum_name: &str, value_name: &str, range: TextRange) {
+        use crate::metadata_reference::{
+            MetadataReference, MetadataReferenceIssue, MetadataReferenceIssueKind,
+        };
+
+        if self.graph_only {
+            return;
+        }
+        let owner_kind = bsl_metadata::MdoType::Enum;
+        let declared = self
+            .resolver
+            .and_then(|r| r.resolve_metadata_object(owner_kind, enum_name))
+            .and_then(|object| object.find_enum_value(value_name).map(|value| value.name.clone()));
+        let Some(name) = declared else {
+            let reason = MetadataReferenceIssueKind::Unresolved;
+            self.source_map.record_metadata_columns(
+                Vec::new(),
+                vec![MetadataReferenceIssue { range, reason }],
+            );
+            return;
+        };
+        self.source_map.record_metadata_reference(MetadataReference {
+            range,
+            owner_kind,
+            owner_name: enum_name.to_string(),
+            members: vec![bsl_metadata::declaration_identity::DeclarationSegment {
+                kind: "EnumValue".into(),
+                name,
+            }],
+            is_expression_object_ref: false,
+        });
     }
 
     fn lower_parameter(&mut self, node: &syntax::SyntaxNode) -> ExprHir {
@@ -725,11 +796,17 @@ impl LoweringContext<'_> {
                 );
             }
 
+            let is_plain_value_path =
+                ident_ranges.len() == 3 && plain_value_column_ref(node).as_ref() == Some(&col_ref);
+
             if let Some((range, text)) = ident_ranges.get(1) {
                 self.source_map.add_token(
                     crate::source_map::TokenInfo::new(*range, syntax::SyntaxKind::IDENT, text),
                     crate::source_map::TokenCategory::TableName,
                 );
+                if is_plain_value_path {
+                    self.record_expression_metadata_object_ref(mdo_type, text, *range);
+                }
             }
 
             if let Some((range, text)) = ident_ranges.get(2) {
@@ -766,6 +843,10 @@ impl LoweringContext<'_> {
                 } else {
                     true
                 };
+
+                if is_plain_value_path && mdo_type == bsl_metadata::MdoType::Enum && !is_empty_ref {
+                    self.record_enum_value(object_name, value_name, *range);
+                }
 
                 // An enumeration that lists no values at all is not proof that it has none, so only a
                 // non-empty list can show a value to be absent; a catalog or chart is proven by
@@ -877,6 +958,33 @@ fn classify_primitive_cast_target(name: &str, decimals: &[u32]) -> SdblType {
         "БУЛЕВО" | "BOOLEAN" => SdblType::Boolean,
         _ => SdblType::Unknown,
     }
+}
+
+/// Returns the argument `SDBL_COLUMN_REF` of `VALUE(...)`/`ЗНАЧЕНИЕ(...)` only when the
+/// entire argument (modulo enclosing parentheses) is that plain dotted path.
+fn plain_value_column_ref(call: &syntax::SyntaxNode) -> Option<syntax::SyntaxNode> {
+    use syntax::SyntaxKind;
+
+    let mut inside_parens = false;
+    for child in call.children_with_tokens() {
+        let Some(token) = child.into_token() else { continue };
+        match token.kind() {
+            SyntaxKind::L_PAREN if !inside_parens => inside_parens = true,
+            SyntaxKind::R_PAREN if inside_parens => break,
+            kind if inside_parens && !kind.is_trivia() => return None,
+            _ => {}
+        }
+    }
+
+    let mut children = call.children();
+    let arg = children.next()?;
+    if children.next().is_some() {
+        return None;
+    }
+
+    let unwrapped = crate::lower::from_clause::unwrap_operand(&arg);
+    (unwrapped.kind() == SyntaxKind::SDBL_COLUMN_REF && unwrapped.children().next().is_none())
+        .then_some(unwrapped)
 }
 
 /// Диапазон составного имени — от первого имени до последнего.

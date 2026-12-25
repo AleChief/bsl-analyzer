@@ -18,45 +18,197 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
+  changes:
+    # Fast PR path classifier so Windows jobs skip when a pull request only touches
+    # OS-independent semantic/parser/platform-data crates. Non-PR events (push to
+    # develop, workflow_dispatch) and any API failure fail-open and run every job.
+    name: Detect affected platforms
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      windows_mcp: ${{ steps.filter.outputs.windows_mcp }}
+      windows_analyzer: ${{ steps.filter.outputs.windows_analyzer }}
+      windows_core: ${{ steps.filter.outputs.windows_core }}
+    steps:
+      - name: Classify changed paths
+        id: filter
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, subprocess
+
+          def emit(mcp, analyzer, core):
+              print(f"windows_mcp={'true' if mcp else 'false'}")
+              print(f"windows_analyzer={'true' if analyzer else 'false'}")
+              print(f"windows_core={'true' if core else 'false'}")
+
+          if os.environ.get("EVENT_NAME") != "pull_request" or not os.environ.get("PR_NUMBER"):
+              emit(True, True, True)
+              raise SystemExit(0)
+
+          try:
+              out = subprocess.check_output(
+                  [
+                      "gh", "api", "--paginate",
+                      f"repos/{os.environ['REPO']}/pulls/{os.environ['PR_NUMBER']}/files",
+                      "--jq", ".[].filename",
+                  ],
+                  text=True,
+              )
+              files = [line.strip() for line in out.splitlines() if line.strip()]
+          except Exception:
+              emit(True, True, True)
+              raise SystemExit(0)
+
+          if not files:
+              emit(True, True, True)
+              raise SystemExit(0)
+
+          SHARED_ALL = (
+              "Cargo.toml",
+              "Cargo.lock",
+              ".github/workflows/ci.yml",
+              "rust-toolchain",
+              ".cargo/",
+          )
+          MCP_PREFIXES = (
+              "crates/mcp-server/",
+              "crates/bsl-search/",
+              "crates/test-utils/",
+              "crates/ide-host-core/",
+              "crates/project-model/",
+              "crates/vfs-notify/",
+              "crates/vfs/",
+              "crates/paths/",
+              "crates/stdx/",
+              "crates/bsl-metadata/",
+              "crates/bsl-conventions/",
+          )
+          ANALYZER_PREFIXES = (
+              "scripts/clippy-windows.sh",
+              "crates/bsl-analyzer/",
+              "crates/mcp-server/",
+              "crates/bsl-search/",
+              "crates/ide-host-core/",
+              "crates/project-model/",
+              "crates/vfs-notify/",
+              "crates/vfs/",
+              "crates/paths/",
+              "crates/stdx/",
+              "crates/bsl-metadata/",
+              "crates/bsl-config/",
+              "crates/bsl-launcher/",
+              "crates/vcs/",
+          )
+          CORE_PREFIXES = (
+              "crates/bsl-check-executor/",
+              "crates/project-model/",
+              "crates/ide-host-core/",
+              "crates/stdx/",
+              "crates/vcs/",
+              "crates/vfs-notify/",
+              "crates/vfs/",
+              "crates/paths/",
+              "crates/base-db/",
+              "crates/hir-def/",
+              "crates/ide-db/",
+              "crates/ide/",
+              "crates/ide-diagnostics/",
+              "crates/bsl-metadata/",
+          )
+
+          mcp = analyzer = core = False
+          for path in files:
+              if any(path == p or path.startswith(p) for p in SHARED_ALL):
+                  mcp = analyzer = core = True
+                  break
+              if path.endswith(".md") or path.startswith("crates/ide-diagnostics/docs/"):
+                  continue
+              if any(path.startswith(p) for p in MCP_PREFIXES):
+                  mcp = True
+              if any(path.startswith(p) for p in ANALYZER_PREFIXES):
+                  analyzer = True
+              if any(path.startswith(p) for p in CORE_PREFIXES):
+                  core = True
+
+          emit(mcp, analyzer, core)
+          PY
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v7
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends mold
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          disable_annotations: true
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
       - run: cargo fmt --all -- --check
       - run: python3 scripts/test-ci-test-output.py
       - run: cargo clippy --all-targets --all-features
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   check:
     # Every leg runs its share of `cargo test --workspace` under the same feature
     # unification, so the legs together run exactly what one full run would: the
-    # `--skip`s of `unit-a` are the library filters of `unit-b`, and the integration
-    # target masks cover every name once.
+    # `--skip`s of `unit-a` are the disjoint union of the library filters of `unit-b`
+    # and `unit-c`, and the integration target masks cover every name once.
     name: Check (${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' && 'READ_WRITE' || 'READ_ONLY' }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - shard: unit-a
-            select: "--lib --bins -- --skip state::overlay_ --skip state::bootstrap:: --skip state::embed:: --skip state::sync::"
+            select: "--lib --bins -- --skip state::overlay_ --skip state::bootstrap:: --skip state::embed:: --skip state::sync:: --skip graph:: --skip diagnostics_state:: --skip broker::"
           - shard: unit-b
             select: "--lib --bins -- state::overlay_ state::bootstrap:: state::embed:: state::sync::"
-          - shard: tests-a-g
-            select: "--test '[a-g]*'"
-          - shard: tests-h-r
-            select: "--test '[h-r]*'"
-          - shard: tests-s-z
-            select: "--test '[!a-r]*' --examples"
+          - shard: unit-c
+            select: "--lib --bins -- graph:: diagnostics_state:: broker::"
+          - shard: tests-a-b
+            select: "--test '[a-b]*'"
+          - shard: tests-c-g
+            select: "--test '[c-g]*'"
+          - shard: tests-h-p
+            select: "--test '[h-p]*'"
+          - shard: tests-q-z
+            select: "--test '[!a-p]*' --examples"
     steps:
       - uses: actions/checkout@v7
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends mold
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          disable_annotations: true
       - uses: Swatinem/rust-cache@v2
         with:
           # The legs share this job's cache key; the unit-a leg builds every library
@@ -361,9 +513,10 @@ jobs:
           list_tests --exact test_utils --workspace --lib -- "${test_utils_names[@]}"
           list_tests mcp_server --workspace --lib -- workspace_cache_ vector_lifecycle
           list_tests bsl_search --workspace --lib -- lifecycle
+          list_tests platform_help --workspace --lib
           list_tests bsl_analyzer_app --workspace --bin bsl-analyzer-app -- workspace_cache_scope_ cli::logging
       - name: Named integration regressions exist
-        if: matrix.shard == 'tests-s-z'
+        if: matrix.shard == 'tests-a-b' || matrix.shard == 'tests-h-p' || matrix.shard == 'tests-q-z'
         shell: bash
         run: |
           set -euo pipefail
@@ -411,57 +564,51 @@ jobs:
             done
             return "$missing"
           }
-          list_tests source_set_cli --workspace --test source_set_cli -- workspace_cache_scope_
-          list_tests vector_journal_cli --workspace --test vector_journal_cli
-
-  corpus-contract:
-    # The platform help corpus is not in the repository (#312) and CI does not
-    # fetch it. The built-in interface facts serve every run, so the tests marked
-    # `corpus_contract` (which assert on the texts of the pinned corpus and refuse
-    # to run on the facts) stay ignored here; they run on a machine that holds the
-    # corpus. What this job pins is the text path of the help loader, on synthetic
-    # fixtures (`tests/fixtures/help/corpus.json`, invented descriptions,
-    # parameter descriptions and examples) and the built-in facts: each call must
-    # execute at least one test, so an ignored or filtered-out suite fails the job.
-    name: Corpus contract
-    runs-on: ubuntu-latest
-    env:
-      RUSTFLAGS: "-D warnings"
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/develop' }}
-      - name: Help loader text path and built-in facts
-        timeout-minutes: 60
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_nonempty() {
-            output=$(cargo test "$@" 2>&1) || { printf '%s\n' "$output"; return 1; }
-            printf '%s\n' "$output"
-            grep -Eq 'test result: ok\. [1-9][0-9]* passed' <<<"$output"
-          }
-          run_nonempty -p bsl-platform --test help_snapshot_decoder
-          run_nonempty -p bsl-platform --test help_library_default
-          run_nonempty -p bsl-platform --test bundled_facts
-          run_nonempty -p platform-help
-          run_nonempty -p ide --test platform_help_fixture
-          run_nonempty -p bsl-analyzer --test platform_help_process
+          case "${{ matrix.shard }}" in
+            tests-a-b)
+              # Built-in platform help facts: pin that the suite ran runnable tests.
+              list_tests bundled_facts --workspace --test bundled_facts
+              ;;
+            tests-h-p)
+              # Platform help text path and built-in facts on synthetic fixtures.
+              list_tests help_snapshot_decoder --workspace --test help_snapshot_decoder
+              list_tests help_library_default --workspace --test help_library_default
+              list_tests platform_help_fixture --workspace --test platform_help_fixture
+              list_tests platform_help_process --workspace --test platform_help_process
+              ;;
+            tests-q-z)
+              list_tests source_set_cli --workspace --test source_set_cli -- workspace_cache_scope_
+              list_tests vector_journal_cli --workspace --test vector_journal_cli
+              ;;
+          esac
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   # The Windows jobs are split by the packages they select: each `-p` set unifies
   # features its own way and rebuilds the tree, so one job builds one tree once.
   windows-mcp-contract:
     name: Windows MCP drift contract
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_mcp == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          disable_annotations: true
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' }}
       - name: Drift contract and workspace lease regressions
         shell: bash
         run: |
@@ -721,62 +868,33 @@ jobs:
             production_source::tests::production_source_ends_a_gated_variant_or_arm_at_its_comma
             production_source::tests::production_source_keeps_the_tail_of_a_gated_statement_with_generic_arguments
           )
-          run_tests --exact -p mcp-server --lib -- "${mcp_server_names[@]}"
-          run_tests --exact -p bsl-search --lib -- "${bsl_search_names[@]}"
-          run_tests --exact -p test-utils --lib -- "${test_utils_names[@]}"
-      - name: Vector lifecycle and fenced search construction
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_tests() {
-            # run_tests [--exact] <cargo test selection>... [-- <filter>...]
-            # One cargo invocation for every filter. A filter that ran no passing test
-            # fails the step, so a renamed or moved test cannot silently drop out, unless
-            # the selection still lists it as an `ignore`d test; with no filter the
-            # selection must run at least one test. Output streams, so a
-            # step the runner cancels still shows the command that hung.
-            local exact=() selection=() filters=() log status passed disabled= listed=0 match filter missing=0
-            if [ "${1-}" = --exact ]; then exact=(--exact); shift; fi
-            while [ "$#" -gt 0 ] && [ "$1" != -- ]; do selection+=("$1"); shift; done
-            if [ "$#" -gt 0 ]; then shift; filters=("$@"); fi
-            log=$(mktemp)
-            printf '>>> cargo test %s\n' "${selection[*]} -- ${exact[*]} ${filters[*]}"
-            cargo test "${selection[@]}" -- "${exact[@]}" "${filters[@]}" 2>&1 | tee "$log" && status=0 || status=$?
-            printf '<<< cargo test %s: exit %s\n' "${selection[*]}" "$status"
-            if [ "$status" -ne 0 ]; then
-              return "$status"
-            fi
-            passed=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$log" | sed 's/ - should panic$//')
-            if [ "${#filters[@]}" -eq 0 ] && [ -z "$passed" ]; then
-              echo "::error::cargo test ${selection[*]} ran no test"
-              return 1
-            fi
-            for filter in "${filters[@]}"; do
-              if [ "${#exact[@]}" -gt 0 ]; then match=-Fxq; else match=-Fq; fi
-              if grep "$match" -- "$filter" <<<"$passed"; then continue; fi
-              # A test disabled with `ignore` runs nothing; it only has to stay in the target.
-              if [ "$listed" -eq 0 ]; then
-                disabled=$(cargo test --color never "${selection[@]}" -- --list --ignored "${exact[@]}" "${filters[@]}" 2>&1 | sed -n 's/: test$//p') || disabled=
-                listed=1
-              fi
-              if grep "$match" -- "$filter" <<<"$disabled"; then
-                echo "::notice::$filter: отключён (ignore), запуск не требуется"
-              else
-                echo "::error::$filter ran no test"; missing=1
-              fi
-            done
-            return "$missing"
-          }
-          run_tests -p bsl-search --lib -- lifecycle
-          run_tests -p bsl-search -- engine::tests::workspace_constructor_publish_fence engine::tests::embedding_publish_fence
+          # Keep one `-p` package set across both calls so feature unification stays
+          # identical and `bsl-platform` / shared deps compile once instead of per crate.
+          contract_pkgs=(-p mcp-server -p bsl-search -p test-utils)
+          run_tests --exact "${contract_pkgs[@]}" --lib -- "${mcp_server_names[@]}" "${bsl_search_names[@]}" "${test_utils_names[@]}"
+          run_tests "${contract_pkgs[@]}" --lib -- vector_lifecycle_ indexing_pass_lifecycle_ lifecycle_artifact_ a_backslash_spelled_key_resets_the_store_on_the_next_open engine::tests::workspace_constructor_publish_fence engine::tests::embedding_publish_fence
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-mcp:
     name: Windows MCP transports + secure broker
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_mcp == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          disable_annotations: true
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
@@ -832,6 +950,8 @@ jobs:
           }
           mcp_server_filters=(
             workspace_cache_
+            drift_classify::tests::
+            watch_targets_and_scope_record_edt_sibling_project_manifest_changes
             check_executor_windows_tests
             vector_lifecycle
             saved_path_refresh_
@@ -846,6 +966,29 @@ jobs:
             broker::transport::
             broker::daemon::shared_tests::
             broker::daemon::idle_boundary_tests::
+            broker::proxy::windows_lifetime_tests::
+            broker::proxy::windows_spawn::
+            stale_lease_on_an_absent_volume_is_kept
+            workspace_lease::tests::observed_foreign_owner_is_permanent
+            workspace_lease::tests::publish_fence_latches_supersession
+            workspace_lease::tests::observed_owner_race_cannot_reclaim
+            workspace_lease::tests::transient_unclaimed_is_not_superseded
+            workspace_lease::tests::non_witness_states_remain_reclaimable
+            state::bootstrap::tests::startup_constructor_fence_distinguishes_retry_terminal_and_error
+            state::bootstrap::tests::startup_metadata_fence_stops_after_takeover
+            state::bootstrap::tests::startup_ingest_fence_does_not_repeat_preparation
+            state::bootstrap::tests::superseded_bootstrap_stops_mutating
+            state::sync::tests::superseded_daemon_cannot_mutate_shared_search
+            graph::state::tests::superseded_graph_never_adopts_or_reloads
+            graph::state::tests::superseded_late_publish_is_fenced
+            graph::build::tests::superseded_fused_writer_stops_mutating
+            graph::build::tests::superseded_build_is_discarded_after_owner_release
+            graph::state::tests::a_superseded_owner_lets_the_file_go_once_its_reads_finish
+            graph::state::tests::superseded_status_truth_table
+            graph_actions_fail_when_superseded_snapshot_is_gone
+            state::overlay_retry::tests::observed_supersession_never_resumes
+            state::embed::tests::embedding_fence_distinguishes_retry_from_supersession
+            state::tests::terminal_supersession_is_not_transient_nonownership
           )
           run_tests -p mcp-server --lib -- "${mcp_server_filters[@]}"
       - name: MCP transports, broker and baselines
@@ -891,85 +1034,30 @@ jobs:
             done
             return "$missing"
           }
-          run_tests -p mcp-server --test diagnostics_baseline
-          run_tests -p mcp-server --test http
-          run_tests -p mcp-server --test broker
+          run_tests -p mcp-server --test diagnostics_baseline --test http --test broker --test name_dictionary
           run_tests -p mcp-server --test broker -- superseded_backend_lifecycle
-          run_tests -p mcp-server --test name_dictionary
-      - name: Superseded owner lifecycle across MCP targets
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_tests() {
-            # run_tests [--exact] <cargo test selection>... [-- <filter>...]
-            # One cargo invocation for every filter. A filter that ran no passing test
-            # fails the step, so a renamed or moved test cannot silently drop out, unless
-            # the selection still lists it as an `ignore`d test; with no filter the
-            # selection must run at least one test. Output streams, so a
-            # step the runner cancels still shows the command that hung.
-            local exact=() selection=() filters=() log status passed disabled= listed=0 match filter missing=0
-            if [ "${1-}" = --exact ]; then exact=(--exact); shift; fi
-            while [ "$#" -gt 0 ] && [ "$1" != -- ]; do selection+=("$1"); shift; done
-            if [ "$#" -gt 0 ]; then shift; filters=("$@"); fi
-            log=$(mktemp)
-            printf '>>> cargo test %s\n' "${selection[*]} -- ${exact[*]} ${filters[*]}"
-            cargo test "${selection[@]}" -- "${exact[@]}" "${filters[@]}" 2>&1 | tee "$log" && status=0 || status=$?
-            printf '<<< cargo test %s: exit %s\n' "${selection[*]}" "$status"
-            if [ "$status" -ne 0 ]; then
-              return "$status"
-            fi
-            passed=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$log" | sed 's/ - should panic$//')
-            if [ "${#filters[@]}" -eq 0 ] && [ -z "$passed" ]; then
-              echo "::error::cargo test ${selection[*]} ran no test"
-              return 1
-            fi
-            for filter in "${filters[@]}"; do
-              if [ "${#exact[@]}" -gt 0 ]; then match=-Fxq; else match=-Fq; fi
-              if grep "$match" -- "$filter" <<<"$passed"; then continue; fi
-              # A test disabled with `ignore` runs nothing; it only has to stay in the target.
-              if [ "$listed" -eq 0 ]; then
-                disabled=$(cargo test --color never "${selection[@]}" -- --list --ignored "${exact[@]}" "${filters[@]}" 2>&1 | sed -n 's/: test$//p') || disabled=
-                listed=1
-              fi
-              if grep "$match" -- "$filter" <<<"$disabled"; then
-                echo "::notice::$filter: отключён (ignore), запуск не требуется"
-              else
-                echo "::error::$filter ran no test"; missing=1
-              fi
-            done
-            return "$missing"
-          }
-          superseded_filters=(
-            workspace_lease::tests::observed_foreign_owner_is_permanent
-            workspace_lease::tests::publish_fence_latches_supersession
-            workspace_lease::tests::observed_owner_race_cannot_reclaim
-            workspace_lease::tests::transient_unclaimed_is_not_superseded
-            workspace_lease::tests::non_witness_states_remain_reclaimable
-            state::bootstrap::tests::startup_constructor_fence_distinguishes_retry_terminal_and_error
-            state::bootstrap::tests::startup_metadata_fence_stops_after_takeover
-            state::bootstrap::tests::startup_ingest_fence_does_not_repeat_preparation
-            state::bootstrap::tests::superseded_bootstrap_stops_mutating
-            state::sync::tests::superseded_daemon_cannot_mutate_shared_search
-            graph::state::tests::superseded_graph_never_adopts_or_reloads
-            graph::state::tests::superseded_late_publish_is_fenced
-            graph::build::tests::superseded_fused_writer_stops_mutating
-            graph::build::tests::superseded_build_is_discarded_after_owner_release
-            graph::state::tests::a_superseded_owner_lets_the_file_go_once_its_reads_finish
-            graph::state::tests::superseded_status_truth_table
-            graph_actions_fail_when_superseded_snapshot_is_gone
-            state::overlay_retry::tests::observed_supersession_never_resumes
-            state::embed::tests::embedding_fence_distinguishes_retry_from_supersession
-            state::tests::terminal_supersession_is_not_transient_nonownership
-          )
-          run_tests -p mcp-server -- "${superseded_filters[@]}"
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-analyzer:
     name: Windows analyzer CLI + shared LSP
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_analyzer == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          disable_annotations: true
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
@@ -1026,11 +1114,9 @@ jobs:
             done
             return "$missing"
           }
-          run_tests -p bsl-analyzer --test diagnostics_config_cli
-          run_tests -p bsl-analyzer --test diagnostic_rules_protocol
+          run_tests -p bsl-analyzer --test diagnostics_config_cli --test diagnostic_rules_protocol
           run_tests -p bsl-analyzer --test source_set_cli -- diagnostics_rules_ workspace_cache_scope_windows_source_delete_default_and_explicit
-          run_tests -p bsl-analyzer --bin bsl-analyzer-app -- workspace_cache_scope_ cli::mcp cli::logging cli::lsp cli::mcp::tests::
-          run_tests -p bsl-analyzer -- diagnostics_baseline_create diagnostics_baseline_update partitioned_baseline_transaction selective_baseline_transaction
+          run_tests -p bsl-analyzer --bin bsl-analyzer-app -- workspace_cache_scope_ cli::mcp cli::logging cli::lsp cli::mcp::tests:: diagnostics_baseline_create diagnostics_baseline_update
       - name: Shared LSP and MCP owner and editor lifecycle
         shell: bash
         run: |
@@ -1077,26 +1163,46 @@ jobs:
           lib_filters=(
             panic_watch::
             shared_admission_
+            root_layout_signature_tracks_raw_explicit_edt_extension_before_src_normalization
             mem_docs::tests::
             diagnostics_keep_wire_version_and_reject_results_from_before_an_edit
             diagnostics_cancelled_by_writer_requeue_only_current_open_version
             g1_origin_guard_
+            own_staging_preserves_destination_creation_time_before_checkpoint_and_replace
+            resolve_subsystem_for_file_matches_merged_visible_configuration
+            watch_only_config_deduplicates_stored_src_and_respects_source_root_casing
+            partitioned_baseline_transaction
+            selective_baseline_transaction
           )
-          run_tests -p bsl-analyzer --test shared_workspace_backend
-          run_tests -p bsl-analyzer --test shared_workspace_backpressure
+          run_tests -p bsl-analyzer --test shared_workspace_backend --test shared_workspace_backpressure
           run_tests -p bsl-analyzer --lib -- "${lib_filters[@]}"
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-core:
     name: Windows core crates
+    needs: [changes]
+    if: ${{ needs.changes.outputs.windows_core == 'true' }}
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: "sccache"
+      SCCACHE_GHA_ENABLED: "on"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          disable_annotations: true
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/develop' }}
-      - name: Native check executor tests without 1C
+          cache-on-failure: ${{ github.ref == 'refs/heads/develop' }}
+      - name: Windows core, path security, host and executor tests
         shell: bash
         run: |
           set -euo pipefail
@@ -1139,140 +1245,55 @@ jobs:
             done
             return "$missing"
           }
-          run_tests --locked -p bsl-check-executor
-      - name: Diagnostic occurrences, parameter rewrites and configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_tests() {
-            # run_tests [--exact] <cargo test selection>... [-- <filter>...]
-            # One cargo invocation for every filter. A filter that ran no passing test
-            # fails the step, so a renamed or moved test cannot silently drop out, unless
-            # the selection still lists it as an `ignore`d test; with no filter the
-            # selection must run at least one test. Output streams, so a
-            # step the runner cancels still shows the command that hung.
-            local exact=() selection=() filters=() log status passed disabled= listed=0 match filter missing=0
-            if [ "${1-}" = --exact ]; then exact=(--exact); shift; fi
-            while [ "$#" -gt 0 ] && [ "$1" != -- ]; do selection+=("$1"); shift; done
-            if [ "$#" -gt 0 ]; then shift; filters=("$@"); fi
-            log=$(mktemp)
-            printf '>>> cargo test %s\n' "${selection[*]} -- ${exact[*]} ${filters[*]}"
-            cargo test "${selection[@]}" -- "${exact[@]}" "${filters[@]}" 2>&1 | tee "$log" && status=0 || status=$?
-            printf '<<< cargo test %s: exit %s\n' "${selection[*]}" "$status"
-            if [ "$status" -ne 0 ]; then
-              return "$status"
-            fi
-            passed=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$log" | sed 's/ - should panic$//')
-            if [ "${#filters[@]}" -eq 0 ] && [ -z "$passed" ]; then
-              echo "::error::cargo test ${selection[*]} ran no test"
-              return 1
-            fi
-            for filter in "${filters[@]}"; do
-              if [ "${#exact[@]}" -gt 0 ]; then match=-Fxq; else match=-Fq; fi
-              if grep "$match" -- "$filter" <<<"$passed"; then continue; fi
-              # A test disabled with `ignore` runs nothing; it only has to stay in the target.
-              if [ "$listed" -eq 0 ]; then
-                disabled=$(cargo test --color never "${selection[@]}" -- --list --ignored "${exact[@]}" "${filters[@]}" 2>&1 | sed -n 's/: test$//p') || disabled=
-                listed=1
-              fi
-              if grep "$match" -- "$filter" <<<"$disabled"; then
-                echo "::notice::$filter: отключён (ignore), запуск не требуется"
-              else
-                echo "::error::$filter ran no test"; missing=1
-              fi
-            done
-            return "$missing"
-          }
-          run_tests -p ide-diagnostics --lib -- handlers::typo::tests:: single_pass::tests:: handlers::rewrite_method_parameter::tests:: config::tests::
-      - name: Selective baseline path security
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_tests() {
-            # run_tests [--exact] <cargo test selection>... [-- <filter>...]
-            # One cargo invocation for every filter. A filter that ran no passing test
-            # fails the step, so a renamed or moved test cannot silently drop out, unless
-            # the selection still lists it as an `ignore`d test; with no filter the
-            # selection must run at least one test. Output streams, so a
-            # step the runner cancels still shows the command that hung.
-            local exact=() selection=() filters=() log status passed disabled= listed=0 match filter missing=0
-            if [ "${1-}" = --exact ]; then exact=(--exact); shift; fi
-            while [ "$#" -gt 0 ] && [ "$1" != -- ]; do selection+=("$1"); shift; done
-            if [ "$#" -gt 0 ]; then shift; filters=("$@"); fi
-            log=$(mktemp)
-            printf '>>> cargo test %s\n' "${selection[*]} -- ${exact[*]} ${filters[*]}"
-            cargo test "${selection[@]}" -- "${exact[@]}" "${filters[@]}" 2>&1 | tee "$log" && status=0 || status=$?
-            printf '<<< cargo test %s: exit %s\n' "${selection[*]}" "$status"
-            if [ "$status" -ne 0 ]; then
-              return "$status"
-            fi
-            passed=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$log" | sed 's/ - should panic$//')
-            if [ "${#filters[@]}" -eq 0 ] && [ -z "$passed" ]; then
-              echo "::error::cargo test ${selection[*]} ran no test"
-              return 1
-            fi
-            for filter in "${filters[@]}"; do
-              if [ "${#exact[@]}" -gt 0 ]; then match=-Fxq; else match=-Fq; fi
-              if grep "$match" -- "$filter" <<<"$passed"; then continue; fi
-              # A test disabled with `ignore` runs nothing; it only has to stay in the target.
-              if [ "$listed" -eq 0 ]; then
-                disabled=$(cargo test --color never "${selection[@]}" -- --list --ignored "${exact[@]}" "${filters[@]}" 2>&1 | sed -n 's/: test$//p') || disabled=
-                listed=1
-              fi
-              if grep "$match" -- "$filter" <<<"$disabled"; then
-                echo "::notice::$filter: отключён (ignore), запуск не требуется"
-              else
-                echo "::error::$filter ran no test"; missing=1
-              fi
-            done
-            return "$missing"
-          }
-          run_tests -p project-model -- partitioned_baseline_path_security
-          run_tests -p ide -- selective_loader_rejects_unsafe_enabled_paths_and_links
-      - name: Shared workspace host
-        shell: bash
-        run: |
-          set -euo pipefail
-          run_tests() {
-            # run_tests [--exact] <cargo test selection>... [-- <filter>...]
-            # One cargo invocation for every filter. A filter that ran no passing test
-            # fails the step, so a renamed or moved test cannot silently drop out, unless
-            # the selection still lists it as an `ignore`d test; with no filter the
-            # selection must run at least one test. Output streams, so a
-            # step the runner cancels still shows the command that hung.
-            local exact=() selection=() filters=() log status passed disabled= listed=0 match filter missing=0
-            if [ "${1-}" = --exact ]; then exact=(--exact); shift; fi
-            while [ "$#" -gt 0 ] && [ "$1" != -- ]; do selection+=("$1"); shift; done
-            if [ "$#" -gt 0 ]; then shift; filters=("$@"); fi
-            log=$(mktemp)
-            printf '>>> cargo test %s\n' "${selection[*]} -- ${exact[*]} ${filters[*]}"
-            cargo test "${selection[@]}" -- "${exact[@]}" "${filters[@]}" 2>&1 | tee "$log" && status=0 || status=$?
-            printf '<<< cargo test %s: exit %s\n' "${selection[*]}" "$status"
-            if [ "$status" -ne 0 ]; then
-              return "$status"
-            fi
-            passed=$(sed -n 's/^test \(.*\) \.\.\. ok$/\1/p' "$log" | sed 's/ - should panic$//')
-            if [ "${#filters[@]}" -eq 0 ] && [ -z "$passed" ]; then
-              echo "::error::cargo test ${selection[*]} ran no test"
-              return 1
-            fi
-            for filter in "${filters[@]}"; do
-              if [ "${#exact[@]}" -gt 0 ]; then match=-Fxq; else match=-Fq; fi
-              if grep "$match" -- "$filter" <<<"$passed"; then continue; fi
-              # A test disabled with `ignore` runs nothing; it only has to stay in the target.
-              if [ "$listed" -eq 0 ]; then
-                disabled=$(cargo test --color never "${selection[@]}" -- --list --ignored "${exact[@]}" "${filters[@]}" 2>&1 | sed -n 's/: test$//p') || disabled=
-                listed=1
-              fi
-              if grep "$match" -- "$filter" <<<"$disabled"; then
-                echo "::notice::$filter: отключён (ignore), запуск не требуется"
-              else
-                echo "::error::$filter ran no test"; missing=1
-              fi
-            done
-            return "$missing"
-          }
-          run_tests -p ide-host-core --lib -- workspace:: editor_view_builds_configuration_from_owner_inputs_and_refreshes_xml
+          # One unified `-p` list across both invocations so `bsl-platform` and shared
+          # crates compile once instead of six times under diverging feature sets.
+          core_pkgs=(
+            -p bsl-check-executor
+            -p ide-diagnostics
+            -p project-model
+            -p ide
+            -p ide-host-core
+            -p stdx
+            -p vcs
+            -p vfs-notify
+            -p base-db
+            -p hir-def
+            -p ide-db
+          )
+          core_lib_filters=(
+            native_check::
+            wire_api::
+            handlers::typo::tests::
+            single_pass::tests::
+            handlers::rewrite_method_parameter::tests::
+            config::tests::
+            partitioned_baseline_path_security
+            edt_sibling_watch_paths_preserve_on_disk_casing
+            edt_externals_support_declared_container_sibling_and_standalone_layouts
+            selective_loader_rejects_unsafe_enabled_paths_and_links
+            workspace::
+            worktree::tests::
+            editor_view_builds_configuration_from_owner_inputs_and_refreshes_xml
+            # Compiled only on Windows, so no Linux leg runs them.
+            native_report_matches_canonical_windows_files_without_a_suffix_fallback
+            extended_unc_prefix_is_preserved_without_reinterpreting_its_components
+            a_verbatim_lookup_finds_a_plainly_spelled_key
+            intern_configuration_path_is_case_insensitive_on_windows
+            intern_configuration_path_strips_extended_prefix_on_windows
+            ordinary_fingerprint_matches_mixed_native_separators
+            patterns_ignore_case_on_windows
+            a_reader_that_met_a_pause_after_its_open_holds_nothing_against_an_exclusive_writer
+            a_listing_and_a_stat_do_not_collide_with_an_exclusive_writer_but_a_read_does
+            a_verbatim_file_path_is_still_inside_the_workdir
+            an_excluded_v8_import_directory_can_be_deleted_and_recreated_on_windows
+            every_windows_spelling_of_a_root_is_stripped
+          )
+          run_tests --locked "${core_pkgs[@]}" --bin bsl-native-check
+          run_tests --locked "${core_pkgs[@]}" --lib -- "${core_lib_filters[@]}"
+      - name: Report sccache stats
+        if: always()
+        continue-on-error: true
+        run: sccache --show-stats
 
   windows-build:
     name: Windows build artifacts
@@ -1310,6 +1331,8 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
@@ -1328,6 +1351,8 @@ jobs:
             command: cargo test -p bsl-analyzer --release --test selective_baseline_scale large_selective_v1_migration_streams_skipped_entries_with_bounded_rss -- --ignored --exact
     steps:
       - uses: actions/checkout@v7
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

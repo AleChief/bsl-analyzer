@@ -68,8 +68,8 @@ symbol-info = { path = "crates/symbol-info" }
 
 # `salsa_unstable` (already a salsa default feature) gates `Database::memory_usage`,
 # used by `RootDatabaseImpl::memory_report` for per-ingredient memory diagnostics.
-salsa = { version = "0.28", features = ["rayon", "macros", "salsa_unstable"] }
-salsa-macros = "0.28"
+salsa = { version = "0.29", features = ["rayon", "macros", "salsa_unstable"] }
+salsa-macros = "0.29"
 
 lsp-types = "0.95"
 lsp-server = "0.7"
@@ -138,7 +138,7 @@ walkdir = "2.4"
 ignore = "0.4"
 globset = "0.4"
 spellbook = "0.4"
-notify = "6.1"
+notify = "9.0"
 camino = "1.1"
 rust-stemmers = "1.2"
 
@@ -166,15 +166,24 @@ debug = 0
 [profile.dev.package."*"]
 opt-level = 3
 
+# `bsl-platform` constructs and hashes thousands of platform type/method maps on every
+# process start (`bsl-analyzer-app` CLI/LSP tests spawn it hundreds of times); `stdx`
+# provides the `fold_lower` hot loop used across every indexed name.
+[profile.dev.package.bsl-platform]
+opt-level = 2
+
+[profile.dev.package.stdx]
+opt-level = 2
+
 # The retired-material gate hashes every tracked file of `ide-diagnostics` over hundreds of
 # window lengths; unoptimised it is the longest test of the workspace.
 [profile.dev.package.retired-material-gate]
 opt-level = 3
 
-# Salsa fork (v0.28.0 + fix): an LRU-evicted fixpoint memo re-verified in a later
+# Salsa fork (v0.29.0 + fix): an LRU-evicted fixpoint memo re-verified in a later
 # revision must re-execute instead of being mistaken for a poisoned cycle head
 # (bogus Cancelled::PropagatedPanic that poisons the module until the next write).
-# Not fixed upstream as of 0.28.2; branch rebases the one-commit fix onto the tag.
+# Not fixed upstream as of 0.29.0; branch rebases the one-commit fix onto the tag.
 [patch.crates-io]
-salsa = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.28" }
-salsa-macros = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.28" }
+salsa = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.29" }
+salsa-macros = { git = "https://github.com/itrous/salsa.git", branch = "fix/evicted-cycle-head-false-panic-v0.29" }

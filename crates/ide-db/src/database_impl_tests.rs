@@ -4410,6 +4410,7 @@ fn workspace_call_graph_via_index_matches_salsa_fold() {
              Справочники.Контрагенты.НетТакого();\n\
              Справочники.Номенклатура.СоздатьЭлемент();\n\
              Справочники.Номенклатура.НайтиПоКоду();\n\
+             Вид = Перечисления.ВидыНоменклатуры.Товар;\n\
              Оп1 = Новый ОписаниеОповещения(\"ЛокальныйОбработчик\", ЭтотОбъект);\n\
              Оп2 = Новый ОписаниеОповещения(\"Считать\", Сервер);\n\
              Оп3 = Новый ОписаниеОповещения(\"Приватная\", Сервер);\n\
@@ -4502,6 +4503,11 @@ fn workspace_call_graph_via_index_matches_salsa_fold() {
         has(&|e| e.kind == EdgeKind::ManagerAccess
             && matches!(e.target, ResolvedTarget::Mdo { .. })),
         "platform find / absent manager method → Mdo + ManagerAccess"
+    );
+    assert!(
+        has(&|e| e.kind == EdgeKind::ManagerAccess
+            && matches!(&e.target, ResolvedTarget::Mdo { mdo_type, .. } if *mdo_type == MdoType::Enum)),
+        "enum value read without a call → Mdo + ManagerAccess"
     );
     // String-dispatched callbacks: assert their exact destinations so a missing
     // ЭтотОбъект pair cannot be hidden by another same-module callback.
@@ -9351,6 +9357,36 @@ fn resolve_defined_type_across_roots_lets_an_extension_replace_the_base() {
     assert!(
         db.resolve_defined_type_across_roots("НетТакого").is_none(),
         "an absent defined type resolves to None",
+    );
+
+    // An adopted EDT DefinedType omitting <type> inherits the base's known type
+    // across both `resolve_defined_type_across_roots` and `resolve_defined_type_for_file`.
+    db.set_file_text(base_shared, &defined_type_xml("Цена", "xs:boolean"));
+    db.set_file_text(
+        ext_shared,
+        r#"<m:DefinedType xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000011"><name>Цена</name><objectBelonging>Adopted</objectBelonging></m:DefinedType>"#,
+    );
+    assert_eq!(
+        db.resolve_defined_type_across_roots("Цена"),
+        Some(bsl_metadata::AttributeType::Boolean),
+    );
+    assert_eq!(
+        db.resolve_defined_type_for_file(ext_shared, "Цена"),
+        Some(bsl_metadata::AttributeType::Boolean),
+    );
+
+    // An explicit empty Designer <Type/> (or EDT <type/>) overrides the base with Unknown.
+    db.set_file_text(
+        ext_shared,
+        &defined_type_xml("Цена", "xs:string").replace("<Type>xs:string</Type>", ""),
+    );
+    assert_eq!(
+        db.resolve_defined_type_for_file(ext_shared, "Цена"),
+        Some(bsl_metadata::AttributeType::Unknown),
+    );
+    assert_eq!(
+        db.resolve_defined_type_across_roots("Цена"),
+        Some(bsl_metadata::AttributeType::Unknown),
     );
 }
 

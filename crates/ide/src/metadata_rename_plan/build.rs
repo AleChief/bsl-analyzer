@@ -271,6 +271,7 @@ pub fn prepare_metadata_rename_plan(
                                 }
                             }
                         }
+                        XmlReferenceAnchor::ChildSubsystem { .. } => {}
                         XmlReferenceAnchor::FormValue(attribute) => {
                             let names = reference
                                 .members
@@ -387,6 +388,10 @@ fn destination_name_conflicts(
         Ok(identity) => return Ok(identity != plan.target),
         Err(MetadataIdentityError::MissingDeclaration) => {}
         Err(reason) => return Err(reason),
+    }
+    if destination.members.last().is_some_and(|member| member.kind == "EnumValue") {
+        return Ok(stdx::case::eq_ignore_case(&plan.new_name, "ПустаяСсылка")
+            || stdx::case::eq_ignore_case(&plan.new_name, "EmptyRef"));
     }
     if !destination.members.last().is_some_and(|member| {
         matches!(member.kind.as_str(), "Attribute" | "Dimension" | "Resource" | "TabularSection")
@@ -535,6 +540,7 @@ fn xml_queries(
             });
         }
         let mut target_ranges = Vec::new();
+        let mut changed_target_ranges = Vec::new();
         let mut container_ranges = Vec::new();
         for reference in package.source_map.metadata_references() {
             let path = MetadataSymbolPath {
@@ -555,11 +561,21 @@ fn xml_queries(
                 continue;
             }
             if let Ok(identity) = db.metadata_identity(file_id, &path) {
-                if &identity == container_identity {
+                if !reference.is_expression_object_ref && &identity == container_identity {
                     container_ranges.push(reference.range);
                 }
                 if identity == plan.target {
                     target_ranges.push(reference.range);
+                    if !query
+                        .text
+                        .get(
+                            usize::from(reference.range.start())
+                                ..usize::from(reference.range.end()),
+                        )
+                        .is_some_and(|old| stdx::case::eq_ignore_case(old, new_name))
+                    {
+                        changed_target_ranges.push(reference.range);
+                    }
                 }
             } else {
                 plan.problems.push(MetadataPlanProblem::Xml {
@@ -571,6 +587,7 @@ fn xml_queries(
         let policy = crate::metadata_rename::query_output::metadata_query_output_policy(
             &package,
             &target_ranges,
+            &changed_target_ranges,
             &container_ranges,
             plan.path.members.is_empty(),
         );

@@ -20,9 +20,9 @@ pub mod test_support;
 mod tree;
 
 pub use probe::{
-    find_child_ci, find_child_stem_exact, find_child_stem_exact_in, find_listed_child_stem_exact,
-    find_stored_child_ci_in, find_stored_child_ci_with_names, resolve_chain_ci,
-    resolve_stored_chain_ci_in,
+    find_child_ci, find_child_ci_in, find_child_stem_exact, find_child_stem_exact_in,
+    find_listed_child_stem_exact, find_stored_child_ci_in, find_stored_child_ci_with_names,
+    resolve_chain_ci, resolve_stored_chain_ci_in,
 };
 pub use tree::{DirTree, EntryKind, PathSetTree, RealFs, TreeEntry};
 
@@ -58,6 +58,8 @@ pub enum ConventionalName {
     // Service XML / EDT files.
     ConfigurationXml,
     ConfigurationMdo,
+    /// The platform's own manifest of a Designer dump, next to `Configuration.xml`.
+    ConfigDumpInfoXml,
     PredefinedXml,
     RightsXml,
     RightsRights,
@@ -80,6 +82,9 @@ pub enum ConventionalName {
     /// The vendor support map under the configuration's `Ext` (Designer) or `Configuration` (EDT).
     ParentConfigurationsBin,
     ConfigurationDistr,
+    /// EDT project metadata directory (`DT-INF`) and manifest (`PROJECT.PMF`).
+    DtInf,
+    ProjectPmf,
 }
 
 impl ConventionalName {
@@ -105,6 +110,7 @@ impl ConventionalName {
         ConventionalName::Commands,
         ConventionalName::ConfigurationXml,
         ConventionalName::ConfigurationMdo,
+        ConventionalName::ConfigDumpInfoXml,
         ConventionalName::PredefinedXml,
         ConventionalName::RightsXml,
         ConventionalName::RightsRights,
@@ -122,6 +128,8 @@ impl ConventionalName {
         ConventionalName::FormBin,
         ConventionalName::ParentConfigurationsBin,
         ConventionalName::ConfigurationDistr,
+        ConventionalName::DtInf,
+        ConventionalName::ProjectPmf,
     ];
 
     /// The canonical spelling the configurator writes. Constructing a path or
@@ -150,6 +158,7 @@ impl ConventionalName {
             ConventionalName::Commands => "Commands",
             ConventionalName::ConfigurationXml => "Configuration.xml",
             ConventionalName::ConfigurationMdo => "Configuration.mdo",
+            ConventionalName::ConfigDumpInfoXml => "ConfigDumpInfo.xml",
             ConventionalName::PredefinedXml => "Predefined.xml",
             ConventionalName::RightsXml => "Rights.xml",
             ConventionalName::RightsRights => "Rights.rights",
@@ -167,6 +176,8 @@ impl ConventionalName {
             ConventionalName::FormBin => "Form.bin",
             ConventionalName::ParentConfigurationsBin => "ParentConfigurations.bin",
             ConventionalName::ConfigurationDistr => "Configuration.distr",
+            ConventionalName::DtInf => "DT-INF",
+            ConventionalName::ProjectPmf => "PROJECT.PMF",
         }
     }
 
@@ -231,96 +242,6 @@ pub fn str_has_extension(name: &str, extension: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case(extension))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use expect_test::expect;
-
-    #[test]
-    fn every_spelling_of_a_conventional_name_collapses_into_its_entry() {
-        for &name in ConventionalName::ALL {
-            let canonical = name.canonical();
-            assert_eq!(conventional_of(canonical), Some(name), "{canonical}");
-            assert_eq!(conventional_of(&canonical.to_ascii_uppercase()), Some(name));
-            assert_eq!(conventional_of(&canonical.to_ascii_lowercase()), Some(name));
-        }
-    }
-
-    #[test]
-    fn an_object_name_is_not_conventional() {
-        for name in ["Товары", "Alpha", "ExtModule", "ModuleX", "MyConfig"] {
-            assert_eq!(conventional_of(name), None, "{name}");
-        }
-    }
-
-    /// The dictionary is data other checks are built from, so its composition
-    /// is pinned independently: an accidental removal or rename shows up as a
-    /// snapshot diff here even though the gate and the table tests would have
-    /// silently followed the change.
-    #[test]
-    fn the_dictionary_composition_is_pinned() {
-        let listing =
-            ConventionalName::ALL.iter().map(|c| c.canonical()).collect::<Vec<_>>().join("\n");
-        expect![[r#"
-            Module.bsl
-            ObjectModule.bsl
-            ManagerModule.bsl
-            FormModule.bsl
-            CommandModule.bsl
-            RecordSetModule.bsl
-            ValueManagerModule.bsl
-            SessionModule.bsl
-            ExternalConnectionModule.bsl
-            ManagedApplicationModule.bsl
-            OrdinaryApplicationModule.bsl
-            ApplicationModule.bsl
-            Module.bin
-            Ext
-            Configuration
-            Form
-            Forms
-            BaseForm
-            Commands
-            Configuration.xml
-            Configuration.mdo
-            Predefined.xml
-            Rights.xml
-            Rights.rights
-            Form.xml
-            Form.form
-            Form.oform
-            Template.xml
-            Template.dcs
-            Template.mxlx
-            Content.xml
-            CommandInterface.xml
-            CommandInterface.cmi
-            Template.bin
-            Form.json
-            Form.bin
-            ParentConfigurations.bin
-            Configuration.distr"#]]
-        .assert_eq(&listing);
-    }
-
-    #[test]
-    fn extension_checks_ignore_ascii_case_only() {
-        use std::path::Path;
-        assert!(has_extension(Path::new("a/Module.BSL"), BSL_EXTENSION));
-        assert!(has_extension(Path::new("a/Meta.XML"), XML_EXTENSION));
-        assert!(!has_extension(Path::new("a/Module.bs"), BSL_EXTENSION));
-        assert!(!has_extension(Path::new("a/Module"), BSL_EXTENSION));
-        assert!(str_has_extension("Meta.XML", XML_EXTENSION));
-        assert!(!str_has_extension("Meta", XML_EXTENSION));
-    }
-
-    #[test]
-    fn a_stem_maps_to_its_file_name_entry() {
-        assert_eq!(ConventionalName::ObjectModule.canonical_stem(), "ObjectModule");
-        assert_eq!(ConventionalName::Ext.canonical_stem(), "Ext");
-    }
-}
-
 /// How one path component of a CONSTRUCTED candidate matches a real component.
 /// The caller decides per position — deriving the mode from the spelling would
 /// swallow an object legally named `Ext`.
@@ -380,4 +301,97 @@ pub fn path_ends_with_config_module(path: &str, name: ConventionalName) -> bool 
             conventional_of(prev),
             Some(ConventionalName::Ext | ConventionalName::Configuration)
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use expect_test::expect;
+
+    #[test]
+    fn every_spelling_of_a_conventional_name_collapses_into_its_entry() {
+        for &name in ConventionalName::ALL {
+            let canonical = name.canonical();
+            assert_eq!(conventional_of(canonical), Some(name), "{canonical}");
+            assert_eq!(conventional_of(&canonical.to_ascii_uppercase()), Some(name));
+            assert_eq!(conventional_of(&canonical.to_ascii_lowercase()), Some(name));
+        }
+    }
+
+    #[test]
+    fn an_object_name_is_not_conventional() {
+        for name in ["Товары", "Alpha", "ExtModule", "ModuleX", "MyConfig"] {
+            assert_eq!(conventional_of(name), None, "{name}");
+        }
+    }
+
+    /// The dictionary is data other checks are built from, so its composition
+    /// is pinned independently: an accidental removal or rename shows up as a
+    /// snapshot diff here even though the gate and the table tests would have
+    /// silently followed the change.
+    #[test]
+    fn the_dictionary_composition_is_pinned() {
+        let listing =
+            ConventionalName::ALL.iter().map(|c| c.canonical()).collect::<Vec<_>>().join("\n");
+        expect![[r#"
+            Module.bsl
+            ObjectModule.bsl
+            ManagerModule.bsl
+            FormModule.bsl
+            CommandModule.bsl
+            RecordSetModule.bsl
+            ValueManagerModule.bsl
+            SessionModule.bsl
+            ExternalConnectionModule.bsl
+            ManagedApplicationModule.bsl
+            OrdinaryApplicationModule.bsl
+            ApplicationModule.bsl
+            Module.bin
+            Ext
+            Configuration
+            Form
+            Forms
+            BaseForm
+            Commands
+            Configuration.xml
+            Configuration.mdo
+            ConfigDumpInfo.xml
+            Predefined.xml
+            Rights.xml
+            Rights.rights
+            Form.xml
+            Form.form
+            Form.oform
+            Template.xml
+            Template.dcs
+            Template.mxlx
+            Content.xml
+            CommandInterface.xml
+            CommandInterface.cmi
+            Template.bin
+            Form.json
+            Form.bin
+            ParentConfigurations.bin
+            Configuration.distr
+            DT-INF
+            PROJECT.PMF"#]]
+        .assert_eq(&listing);
+    }
+
+    #[test]
+    fn extension_checks_ignore_ascii_case_only() {
+        use std::path::Path;
+        assert!(has_extension(Path::new("a/Module.BSL"), BSL_EXTENSION));
+        assert!(has_extension(Path::new("a/Meta.XML"), XML_EXTENSION));
+        assert!(!has_extension(Path::new("a/Module.bs"), BSL_EXTENSION));
+        assert!(!has_extension(Path::new("a/Module"), BSL_EXTENSION));
+        assert!(str_has_extension("Meta.XML", XML_EXTENSION));
+        assert!(!str_has_extension("Meta", XML_EXTENSION));
+    }
+
+    #[test]
+    fn a_stem_maps_to_its_file_name_entry() {
+        assert_eq!(ConventionalName::ObjectModule.canonical_stem(), "ObjectModule");
+        assert_eq!(ConventionalName::Ext.canonical_stem(), "Ext");
+    }
 }

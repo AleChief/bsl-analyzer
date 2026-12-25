@@ -92,6 +92,9 @@ pub(super) fn append_read_properties(
             properties.write_mode.as_deref().unwrap_or("unknown")
         );
     }
+    if kind == MdoType::Document {
+        let _ = writeln!(out, "- Posting: {}", properties.posting.as_deref().unwrap_or("unknown"));
+    }
     if kind == MdoType::ChartOfCharacteristicTypes {
         let _ = writeln!(
             out,
@@ -188,6 +191,9 @@ pub(super) fn properties_reasons(properties: &ObjectReadProperties, kind: MdoTyp
         if properties.write_mode.is_none() {
             missing("write_mode");
         }
+    }
+    if kind == MdoType::Document && properties.posting.is_none() {
+        missing("posting");
     }
     if kind == MdoType::ChartOfCharacteristicTypes && properties.characteristic_value_type.is_none()
     {
@@ -464,6 +470,75 @@ pub(super) fn scheduled_job_response(job: &bsl_metadata::ScheduledJob) -> CallTo
         json!({"name":job.name(),"handler":handler,"schedule":job.schedule(),"use":job.enabled()}),
         reasons,
     )
+}
+
+pub(super) fn common_module_response(
+    composed: &bsl_metadata::ComposedCommonModule,
+    roots: &[String],
+) -> CallToolResult {
+    let module = &composed.module;
+    let flags = module.declared_flags();
+    let mut text = format!(
+        "# {}.{}\n\n",
+        MdoType::CommonModule.russian_name(),
+        escape_markdown(module.name())
+    );
+    let mut object = json!({"name":module.name(),"mdo_type":MdoType::CommonModule,"extended_configuration_object":module.extends_uuid()});
+    let mut reasons = Vec::new();
+    if composed.resolution_incomplete {
+        reasons.push(json!({"code":"source_resolution_incomplete","path":"/source_roots"}));
+    }
+    if composed.unresolved_adoption {
+        reasons.push(
+            json!({"code":"unresolved_adoption","path":"/object/extended_configuration_object"}),
+        );
+    }
+    let mut property = |field: &str, title: &str, value: Value| {
+        let shown = match &value {
+            Value::Null => {
+                reasons
+                    .push(json!({"code":"property_unavailable","path":format!("/object/{field}")}));
+                "unknown".to_owned()
+            }
+            Value::String(name) => name.clone(),
+            other => other.to_string(),
+        };
+        let _ = writeln!(text, "- {title}: {shown}");
+        object[field] = value;
+    };
+    for (field, title, value) in [
+        ("server", "Server", flags.server),
+        ("server_call", "ServerCall", flags.server_call),
+        (
+            "client_managed_application",
+            "ClientManagedApplication",
+            flags.client_managed_application,
+        ),
+        (
+            "client_ordinary_application",
+            "ClientOrdinaryApplication",
+            flags.client_ordinary_application,
+        ),
+        ("external_connection", "ExternalConnection", flags.external_connection),
+        ("global", "Global", flags.global),
+        ("privileged", "Privileged", flags.privileged),
+    ] {
+        property(field, title, json!(value));
+    }
+    let reuse = module.return_values_reuse();
+    property(
+        "return_values_reuse",
+        "ReturnValuesReuse",
+        if reuse == bsl_metadata::ReturnValueReuse::Unknown { Value::Null } else { json!(reuse) },
+    );
+    if composed.resolution_incomplete {
+        text.push_str("\nЭффективный объект не подтверждён (partial); показаны известные свойства выбранных источников.\n");
+    }
+    let mut result = source_card(text, object, reasons);
+    if let Some(body) = result.structured_content.as_mut() {
+        body["source_roots"] = json!(roots);
+    }
+    result
 }
 
 pub(super) fn subsystem_response(subsystem: &bsl_metadata::Subsystem) -> CallToolResult {
@@ -846,6 +921,44 @@ mod tests {
     }
 
     #[test]
+    fn document_card_reports_posting_and_other_cards_do_not_mention_it() {
+        let xml = |kind: &str, posting: &str| {
+            format!(
+                r#"<MetaDataObject><{kind} uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name><Synonym/>{posting}</Properties></{kind}></MetaDataObject>"#
+            )
+        };
+        let missing = json!({
+            "code": "property_unavailable",
+            "path": "/object/read_properties/posting",
+        });
+        for (posting, expected) in [
+            ("<Posting>Allow</Posting>", Some("Allow")),
+            ("<Posting>Deny</Posting>", Some("Deny")),
+            ("<Posting>   </Posting>", None),
+            ("<Posting>Future</Posting>", None),
+            ("", None),
+        ] {
+            let object =
+                bsl_metadata::xml_parser::parse_document_xml(&xml("Document", posting)).unwrap();
+            let response = source_metadata_object_response(&object).unwrap();
+            let text = &response.content[0].as_text().unwrap().text;
+            assert!(
+                text.contains(&format!("- Posting: {}\n", expected.unwrap_or("unknown"))),
+                "{text}"
+            );
+            let body = response.structured_content.unwrap();
+            let properties = &body["object"]["read_properties"];
+            assert_eq!(properties.get("posting").and_then(Value::as_str), expected);
+            let reasons = body["completeness"]["reasons"].as_array().unwrap();
+            assert_eq!(reasons.contains(&missing), expected.is_none(), "{reasons:?}");
+        }
+
+        let catalog = bsl_metadata::xml_parser::parse_catalog_xml(&xml("Catalog", "")).unwrap();
+        let response = source_metadata_object_response(&catalog).unwrap();
+        assert!(!serde_json::to_string(&response).unwrap().to_lowercase().contains("posting"));
+    }
+
+    #[test]
     fn source_card_budget_omits_details_explicitly_and_preserves_valid_json() {
         let mut object = bsl_metadata::MetadataObject::new(MdoType::Catalog, "Catalog");
         for index in 0..100 {
@@ -994,4 +1107,10 @@ mod tests {
 mod characteristic_type_tests;
 
 #[cfg(test)]
+mod common_module_tests;
+
+#[cfg(test)]
 mod subsystem_contract_tests;
+
+#[cfg(test)]
+mod unicode_name_case_tests;
