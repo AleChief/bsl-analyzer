@@ -74,7 +74,22 @@ impl DiagnosticsState {
                 .semantic_dependency_roots()
                 .iter()
                 .any(|root| path.starts_with(root) || canonical.starts_with(root));
-        let project_input = path
+        let is_workspace_sibling_manifest = |p: &Path| {
+            if !bsl_metadata::source_layout::is_edt_project_manifest_path(p) {
+                return false;
+            }
+            let Some(allowed) = project.edt_sibling_search_parent() else {
+                return false;
+            };
+            let Some(sibling_parent) = p.parent().and_then(Path::parent).and_then(Path::parent)
+            else {
+                return false;
+            };
+            let canonical_sp = crate::change_hub::resolve_as_far_as_it_goes(sibling_parent);
+            allowed == sibling_parent
+                || crate::change_hub::resolve_as_far_as_it_goes(allowed) == canonical_sp
+        };
+        let project_input = (path
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(project_model::is_project_input_file_name)
@@ -86,7 +101,10 @@ impl DiagnosticsState {
                             || crate::change_hub::resolve_as_far_as_it_goes(dir)
                                 == canonical.parent().unwrap_or(Path::new(""))
                     })
-            });
+            }))
+            || ((is_workspace_sibling_manifest(path) || is_workspace_sibling_manifest(canonical))
+                && !project.is_source_excluded(path)
+                && !project.is_source_excluded(canonical));
         project_input
             || (!frozen
                 && in_source_root
@@ -322,25 +340,28 @@ impl DiagnosticsState {
         enum DiskState {
             Readable(String, u64),
             Deleted,
-            Unreadable(Option<u64>),
+            Unreadable { fp: Option<u64>, protected: bool },
         }
         let disk = match stdx::read_gate::read_unless_paused_aliased(&path, &walked) {
-            Ok(Some(bytes)) => match base_db::decode_disk_bytes(&bytes) {
-                Some(text) => {
-                    let hash = blake3::hash(&bytes);
-                    let fp = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap());
-                    DiskState::Readable(text, fp)
+            Ok(Some(bytes)) => {
+                let fp = crate::graph::scan::fingerprint_of_read(&path, &bytes);
+                match base_db::decode_disk_bytes(&bytes) {
+                    Some(text) => DiskState::Readable(text, fp),
+                    None => DiskState::Unreadable {
+                        fp: Some(fp),
+                        protected: bsl_metadata::source_layout::is_protected_module_bytes(&bytes),
+                    },
                 }
-                None => DiskState::Unreadable(Some(fingerprint_bytes(&bytes))),
-            },
+            }
             Ok(None) => return WorkspaceRead::Busy,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => DiskState::Deleted,
             // Keep the drift baseline aligned with the regular stat path even when the
             // bytes cannot be opened. `file_fingerprint` uses the same unreadable marker
             // derived from (mtime, length) as a workspace scan.
-            Err(_) => {
-                DiskState::Unreadable(crate::graph::scan::file_fingerprint_aliased(&path, &walked))
-            }
+            Err(_) => DiskState::Unreadable {
+                fp: crate::graph::scan::file_fingerprint_aliased(&path, &walked),
+                protected: false,
+            },
         };
 
         // A source-config edit changes the meaning of membership even before its reload is
@@ -412,7 +433,7 @@ impl DiagnosticsState {
             let baseline_changed = match &disk {
                 DiskState::Readable(_, fp) => old_fp != Some(*fp) || was_admitted_hole,
                 DiskState::Deleted => true,
-                DiskState::Unreadable(fp) => {
+                DiskState::Unreadable { fp, .. } => {
                     !was_admitted_hole || fp.is_some_and(|fp| old_fp != Some(fp))
                 }
             };
@@ -447,7 +468,7 @@ impl DiagnosticsState {
                     stats.remove(&key);
                     SourceBatchChange::Remove { file_id }
                 }
-                DiskState::Unreadable(fp) => {
+                DiskState::Unreadable { fp, protected } => {
                     by_path.remove(&key);
                     holes.insert(key.clone(), super::resident::HoleOrigin::Admitted);
                     if let Some(fp) = fp {
@@ -456,7 +477,11 @@ impl DiagnosticsState {
                     SourceBatchChange::Upsert {
                         file_id,
                         path: vfs::VfsPath::new(path.clone()),
-                        source: Some(BatchTextSource::Unreadable),
+                        source: Some(if protected {
+                            BatchTextSource::ProtectedBinary
+                        } else {
+                            BatchTextSource::Unreadable
+                        }),
                     }
                 }
             };
@@ -762,6 +787,7 @@ impl DiagnosticsState {
                 baseline_epoch,
                 status,
                 metadata_recheck_pending,
+                build_disowned_paths,
                 ..
             } = &mut *inner
             else {
@@ -774,12 +800,16 @@ impl DiagnosticsState {
             if only.is_none() {
                 *lock_recover(&self.last_hole_retry) = Some(Instant::now());
             }
-            let (healed, vanished, metadata_refreshed) =
+            let (healed, vanished, reclassified, metadata_refreshed) =
                 super::resident::retry_resident_holes(resident, config_is_current, only);
-            if healed.is_empty() && vanished.is_empty() {
+            if healed.is_empty() && vanished.is_empty() && reclassified.is_empty() {
                 // Read and found nothing changed: an attempt all the same, and the pacing it
                 // earns is the whole point — an unreadable file is the steady state.
                 return true;
+            }
+            for (key, fp) in &reclassified {
+                stats.insert(key.clone(), *fp);
+                build_disowned_paths.remove(key);
             }
             // Healing changed the bytes this file serves, so its baseline entry moves
             // with it — to the fingerprint taken BEFORE the read, the one describing
@@ -793,12 +823,14 @@ impl DiagnosticsState {
                         stats.remove(key);
                     }
                 }
+                build_disowned_paths.remove(key);
             }
             // Gone: the key goes UNCONDITIONALLY. Re-stating it here would restore an
             // entry for a file just taken out of service — and a recreation matching
             // it would count as neither added nor modified, never coming back.
             for key in &vanished {
                 stats.remove(key);
+                build_disowned_paths.remove(key);
             }
             // The heal may have refreshed metadata over a root that is still missing
             // entries behind another hole; ask the next complete walk to refresh again
@@ -897,9 +929,12 @@ impl DiagnosticsState {
                 && scan.verdict.clean()
                 && !scan.dependency_incomplete;
         if !metadata_recheck {
-            if lock_inner(&self.inner).metadata_recheck_pending {
+            let mut inner = lock_inner(&self.inner);
+            clear_build_reconcile(&mut inner, scan);
+            if inner.metadata_recheck_pending {
                 self.force_scan.store(true, Ordering::SeqCst);
             }
+            drop(inner);
             self.drift_deferred.store(false, Ordering::SeqCst);
             return false;
         }
@@ -1050,7 +1085,11 @@ impl DiagnosticsState {
         // what the hub dropped, and the entries cover what the scan's cache is too old to
         // see — this path does not force a fresh walk, so a cache younger than the drift
         // interval answers with a snapshot taken before these very entries.
-        if batch.rescan_required {
+        let build_reconcile = {
+            let inner = lock_inner(&self.inner);
+            !inner.build_disowned_paths.is_empty() || inner.metadata_recheck_pending
+        };
+        if batch.rescan_required || build_reconcile {
             let reconciled = self.poll_drift_via_scan(root);
             if lock_inner(&self.inner).reload == ReloadState::Running {
                 hub.acknowledge(&batch);
@@ -1100,20 +1139,79 @@ impl DiagnosticsState {
             self.kick_full_reload();
             return true;
         }
-        let (baseline, source_roots, source_exclusions) = {
+        let (baseline, source_roots, source_exclusions, resident_project) = {
             let inner = lock_inner(&self.inner);
-            let (roots, exclusions) = inner
+            let (roots, exclusions, project) = inner
                 .resident
                 .as_ref()
                 .map(|resident| {
                     (
                         resident.project().source_roots(),
                         resident.project().source_exclusions().clone(),
+                        Some(resident.project().clone()),
                     )
                 })
                 .unwrap_or_default();
-            (inner.stats.clone(), roots, exclusions)
+            (inner.stats.clone(), roots, exclusions, project)
         };
+        let allowed_manifest_parent = resident_project
+            .as_ref()
+            .and_then(|p| p.edt_sibling_search_parent().map(Path::to_path_buf));
+        let is_workspace_sibling_manifest = |p: &Path| {
+            let Some(allowed) = allowed_manifest_parent.as_deref() else {
+                return false;
+            };
+            if !bsl_metadata::source_layout::is_edt_project_manifest_path(p) {
+                return false;
+            }
+            let Some(sibling_parent) = p.parent().and_then(Path::parent).and_then(Path::parent)
+            else {
+                return false;
+            };
+            let canonical_sp = crate::change_hub::resolve_as_far_as_it_goes(sibling_parent);
+            allowed == sibling_parent
+                || crate::change_hub::resolve_as_far_as_it_goes(allowed) == canonical_sp
+        };
+        let sibling_manifest_changed = entries.iter().any(|entry| {
+            (is_workspace_sibling_manifest(&entry.canonical)
+                || is_workspace_sibling_manifest(&entry.raw))
+                && !source_exclusions.is_excluded_resolved(&entry.canonical)
+                && !source_exclusions.is_excluded_resolved(&entry.raw)
+        });
+        let is_external_root_direct_xml = |p: &Path| {
+            resident_project
+                .as_ref()
+                .is_some_and(|project| project.is_external_root_competing_xml(p))
+        };
+        let descriptor_touched = entries.iter().any(|entry| {
+            (bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.canonical)
+                || bsl_metadata::source_layout::is_configuration_descriptor_path(&entry.raw)
+                || bsl_metadata::external_object::is_edt_external_descriptor_path(&entry.canonical)
+                || bsl_metadata::external_object::is_edt_external_descriptor_path(&entry.raw)
+                || is_external_root_direct_xml(&entry.canonical)
+                || is_external_root_direct_xml(&entry.raw))
+                && !source_exclusions.is_excluded_resolved(&entry.canonical)
+                && !source_exclusions.is_excluded_resolved(&entry.raw)
+        });
+        let descriptor_topology_changed = descriptor_touched
+            && resident_project.as_ref().is_some_and(|project| {
+                let mut loaded_exts: Vec<PathBuf> =
+                    project.extension_paths().iter().map(|(_, p)| p.clone()).collect();
+                loaded_exts.sort();
+                loaded_exts.dedup();
+                let loaded_externals = project.external_roots_with_kind();
+                project.rediscover_topology().is_some_and(
+                    |(live_cfg, live_exts, live_externals)| {
+                        live_cfg.as_deref() != project.configuration_path()
+                            || live_exts != loaded_exts
+                            || live_externals != loaded_externals
+                    },
+                )
+            });
+        if sibling_manifest_changed || descriptor_topology_changed {
+            self.kick_full_reload();
+            return true;
+        }
         // The analyzer config files fingerprinted by `config_files_fingerprint` — canonicalised
         // to match the drained key spelling. Only a file at THIS exact location is config
         // drift; an identically-named file elsewhere in the tree is not (parity with the
@@ -1263,7 +1361,13 @@ impl DiagnosticsState {
                 return false;
             }
             let Inner {
-                resident: Some(resident), stats, generation, status, baseline_epoch, ..
+                resident: Some(resident),
+                stats,
+                generation,
+                status,
+                baseline_epoch,
+                build_disowned_paths,
+                ..
             } = &mut *inner
             else {
                 return false;
@@ -1293,8 +1397,10 @@ impl DiagnosticsState {
                     }
                     for (key, fp) in new_fp {
                         stats.insert(key.clone(), *fp);
+                        build_disowned_paths.remove(key);
                     }
                     for (key, fingerprint) in read_past_scan {
+                        build_disowned_paths.remove(&key);
                         match fingerprint {
                             Some(fp) => {
                                 stats.insert(key, fp);
@@ -1306,6 +1412,7 @@ impl DiagnosticsState {
                     }
                     for key in removed_keys {
                         stats.remove(key);
+                        build_disowned_paths.remove(key);
                     }
                     *baseline_epoch += 1;
                     if moved {
@@ -1387,6 +1494,7 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete;
             let (residual, config_moved) = scan_drift(&inner, scan);
             if residual.is_empty() && !config_moved && !recheck_metadata {
+                clear_build_reconcile(&mut inner, scan);
                 return false;
             }
             // The baseline moved after this snapshot was taken, so the two describe
@@ -1421,6 +1529,7 @@ impl DiagnosticsState {
                 status,
                 baseline_epoch,
                 metadata_recheck_pending,
+                build_disowned_paths,
                 metadata_targets,
                 ..
             } = &mut *inner
@@ -1481,13 +1590,31 @@ impl DiagnosticsState {
                             .into_iter()
                             .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
                             .collect();
-                        if !changed_paths.is_empty()
+                        let substrate_changed = !changed_paths.is_empty()
                             && ide_host_core::refresh_metadata_substrate(
                                 &mut resident.db,
                                 &resident.vfs,
                                 &changed_paths,
-                            )
-                        {
+                            );
+                        let prev_env = resident.db.database().env_options();
+                        let prev_compat = resident.db.database().compatibility_mode();
+                        let prev_oas = resident.config.ordinary_app_support;
+                        let prev_vendor = resident.db.database().vendor_support();
+                        ide_host_core::apply_configuration_xml_settings_to_db(
+                            resident.db.database_mut(),
+                            Some(&resident.project),
+                        );
+                        resident.config.ordinary_app_support =
+                            ide_host_core::effective_ordinary_app_support(&resident.project);
+                        ide_host_core::apply_vendor_support_to_db(
+                            resident.db.database_mut(),
+                            Some(&resident.project),
+                        );
+                        let settings_changed = resident.db.database().env_options() != prev_env
+                            || resident.db.database().compatibility_mode() != prev_compat
+                            || resident.config.ordinary_app_support != prev_oas
+                            || resident.db.database().vendor_support() != prev_vendor;
+                        if substrate_changed || settings_changed {
                             resident.db.publish_change(Vec::new(), changed_paths, true);
                             moved = true;
                         }
@@ -1504,6 +1631,7 @@ impl DiagnosticsState {
                     let mut baseline_moved = if scan.verdict.clean() && !defer_metadata {
                         *stats =
                             scan.stats.iter().map(|s| (s.path.clone(), s.fingerprint())).collect();
+                        build_disowned_paths.clear();
                         true
                     } else {
                         let applied_xml: Vec<&str> = if defer_metadata {
@@ -1511,12 +1639,23 @@ impl DiagnosticsState {
                         } else {
                             xml_paths.iter().filter_map(|p| p.to_str()).collect()
                         };
-                        let applied = applied_xml
+                        let applied_keys: Vec<&str> = applied_xml
                             .iter()
                             .copied()
                             .chain(added_bsl.iter().map(String::as_str))
-                            .chain(modified_bsl.iter().map(String::as_str));
-                        rebase_over_incomplete_scan(stats, applied, &new_fp)
+                            .chain(modified_bsl.iter().map(String::as_str))
+                            .collect();
+                        let moved_incomplete = rebase_over_incomplete_scan(
+                            stats,
+                            applied_keys.iter().copied(),
+                            &new_fp,
+                        );
+                        for key in applied_keys {
+                            if new_fp.contains_key(key) {
+                                build_disowned_paths.remove(key);
+                            }
+                        }
+                        moved_incomplete
                     };
                     let removed_xml: Vec<&str> = if defer_metadata {
                         Vec::new()
@@ -1529,8 +1668,10 @@ impl DiagnosticsState {
                     };
                     for key in removed_bsl.iter().map(String::as_str).chain(removed_xml) {
                         baseline_moved |= stats.remove(key).is_some();
+                        build_disowned_paths.remove(key);
                     }
                     for (key, fingerprint) in read_past_scan {
+                        build_disowned_paths.remove(&key);
                         match fingerprint {
                             Some(fp) => {
                                 baseline_moved |= stats.insert(key, fp) != Some(fp);
@@ -1932,6 +2073,7 @@ impl DiagnosticsState {
                 && !scan.dependency_incomplete
         };
         if changes.is_empty() && !config_changed && !metadata_recheck {
+            clear_build_reconcile(&mut lock_inner(&self.inner), &scan);
             return;
         }
 
@@ -1942,13 +2084,17 @@ impl DiagnosticsState {
         //    above. Drain once more: the paths it now delivers were merely late, not missed.
         delivered.extend(self.drain_delivered_paths(&hub, &root));
 
+        // Snapshot build-disowned paths before step 4 clears them so step 5 distinguishes
+        // build reconciliation debt from genuinely undelivered hub events.
+        let build_disowned = lock_inner(&self.inner).build_disowned_paths.clone();
+
         // 4. Apply the residual drift (the just-delivered paths now match and are skipped).
         self.apply_scan_drift(&changes, config_changed, &scan);
 
         // 5. Degrade only if a FILE change (bsl/xml) was genuinely undelivered. Config drift
         //    is already fully rebuilt above and is expected to reach the reconciler in nested
         //    layouts (the config file sits above the watched root), so it is not a miss.
-        let missed = has_undelivered_drift(&changes, &delivered);
+        let missed = has_undelivered_drift(&changes, &delivered, &build_disowned, &scan.stats);
         if missed {
             tracing::warn!(
                 "diagnostics reconciler found drift the change hub did not deliver; \
@@ -2106,11 +2252,6 @@ impl DiagnosticsState {
     }
 }
 
-fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-    let hash = blake3::hash(bytes);
-    u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("BLAKE3 digest has eight bytes"))
-}
-
 /// What a tick's drains handed over, in the two shapes the hub can name it: exact paths,
 /// and directories whose disappearance stands for descendants no drain can enumerate.
 ///
@@ -2176,9 +2317,23 @@ impl DeliveredPaths {
 /// appearance or an edit may not: the entry that reported the directory gone says nothing
 /// about what showed up there afterwards, and treating it as delivery would silently forgive
 /// a watcher that stopped seeing that subtree.
-fn has_undelivered_drift(changes: &WorkspaceDiff, delivered: &DeliveredPaths) -> bool {
+fn has_undelivered_drift(
+    changes: &WorkspaceDiff,
+    delivered: &DeliveredPaths,
+    build_disowned: &HashMap<String, u64>,
+    scan_stats: &[FileStat],
+) -> bool {
+    let scan_fp: HashMap<&str, u64> =
+        scan_stats.iter().map(|stat| (stat.path.as_str(), stat.fingerprint())).collect();
+    let explained_modification = |path: &str| -> bool {
+        build_disowned
+            .get(path)
+            .is_some_and(|&expected_fp| scan_fp.get(path).copied() == Some(expected_fp))
+    };
+
     changes.removed.iter().any(|p| !delivered.covers_removal(p))
-        || changes.added.iter().chain(&changes.modified).any(|p| !delivered.covers(p))
+        || changes.added.iter().any(|p| !delivered.covers(p))
+        || changes.modified.iter().any(|p| !delivered.covers(p) && !explained_modification(p))
 }
 
 pub(super) struct OwnedScan {
@@ -2333,12 +2488,22 @@ pub(super) fn compute_freshness(
                         && r.dependency_fingerprint.is_none())
             })
             || inner.metadata_recheck_pending
+            || !inner.build_disowned_paths.is_empty()
             || scan.is_some_and(|s| {
                 (lite_fresh_read && !s.verdict.clean()) || s.dependency_incomplete
             })
             || lite_fresh_read && scan.is_none(),
         reload: inner.reload.label(),
         topology: inner.topology,
+    }
+}
+
+fn clear_build_reconcile(inner: &mut Inner, scan: &OwnedScan) {
+    if scan.verdict.clean()
+        && !scan.dependency_incomplete
+        && scan.baseline_epoch == inner.baseline_epoch
+    {
+        inner.build_disowned_paths.clear();
     }
 }
 
@@ -3412,6 +3577,8 @@ mod tests {
         let module = module_path(root, "Сервер");
         // Exactly two bytes either way, so only the CONTENT differs.
         fs::write(&module, UNREADABLE).unwrap();
+        // Old enough for the walk to trust its remembered hash of these bytes.
+        restore_mtime(&module, mtime_of(&module) - Duration::from_secs(60));
 
         let mut state = DiagnosticsState::for_workspace(root.to_path_buf());
         state.drift_interval = Duration::from_millis(0);
@@ -4963,7 +5130,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[]),
                 "the removal of a dotted directory accounts for the files under it",
             );
         }
@@ -4981,7 +5148,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                !has_undelivered_drift(&gone, &delivered),
+                !has_undelivered_drift(&gone, &delivered, &HashMap::new(), &[]),
                 "the vanished directory accounts for its descendants disappearing",
             );
 
@@ -4991,7 +5158,7 @@ mod tests {
                 modified: vec![],
             };
             assert!(
-                has_undelivered_drift(&reborn, &delivered),
+                has_undelivered_drift(&reborn, &delivered, &HashMap::new(), &[]),
                 "but not for a file that appeared there afterwards",
             );
         }
@@ -7075,5 +7242,428 @@ mod tests {
         };
         stdx::read_gate::unregister(root);
         assert!(!freshness.stale);
+    }
+
+    #[test]
+    fn edt_sibling_project_manifest_change_triggers_diagnostics_topology_reload() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            root.join("erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("erp_cfe_patch/DT-INF")).unwrap();
+        std::fs::create_dir_all(root.join("erp_cfe_patch/src/Configuration")).unwrap();
+        let pmf = root.join("erp_cfe_patch/DT-INF/PROJECT.PMF");
+        std::fs::write(&pmf, "Base-Project: erp_cf\n").unwrap();
+        std::fs::write(
+            root.join("erp_cfe_patch/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Fix</name><objectBelonging>Adopted</objectBelonging></mdclass:Configuration>"#,
+        )
+        .unwrap();
+
+        let proj = project_model::Project::new(root).unwrap();
+        assert_eq!(proj.extension_paths().len(), 1);
+        let hub = crate::change_hub::WorkspaceChangeHub::start_targets(
+            crate::change_hub::watch_targets_for(root, &proj.source_roots()),
+        );
+        let state = DiagnosticsState::for_workspace(root.to_path_buf()).with_change_hub(hub);
+        state.ensure_loading();
+        wait_ready(&state);
+        assert_eq!(state.workspace_project().unwrap().extension_paths().len(), 1);
+
+        std::fs::write(&pmf, "Base-Project: other\n").unwrap();
+        assert!(state.apply_drained_entries(&[crate::change_hub::ChangeEntry {
+            canonical: pmf.canonicalize().unwrap(),
+            raw: pmf.clone(),
+            kind: crate::change_hub::ChangeKind::MaybeChanged,
+            seq: 1,
+        }]));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if state.workspace_project().is_ok_and(|project| project.extension_paths().is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            state.workspace_project().unwrap().extension_paths().len(),
+            0,
+            "editing sibling PROJECT.PMF must reload diagnostics with updated extension topology"
+        );
+
+        // An external PROJECT.PMF outside the workspace must NOT be admitted as project input.
+        let outside_dir = stdx::test_temp::tempdir().unwrap();
+        let outside_pmf = outside_dir.path().join("other/DT-INF/PROJECT.PMF");
+        std::fs::create_dir_all(outside_pmf.parent().unwrap()).unwrap();
+        std::fs::write(&outside_pmf, "Base-Project: erp_cf\n").unwrap();
+        let outside_canon = std::fs::canonicalize(&outside_pmf).unwrap();
+        assert!(
+            !state.changed_path_admitted(root, &outside_pmf, &outside_canon, false),
+            "out-of-workspace PROJECT.PMF must not be admitted as project input"
+        );
+
+        // Editing an already-loaded extension's Configuration.mdo to drop objectBelonging=Adopted
+        // changes auto-discovered topology and must reload the resident without touching PMF.
+        std::fs::write(root.join("bsl-analyzer.toml"), "[source]\nroot = \"erp_cf\"\n").unwrap();
+        std::fs::write(&pmf, "Base-Project: erp_cf\n").unwrap();
+        let state2 = DiagnosticsState::for_workspace(root.to_path_buf());
+        state2.ensure_loading();
+        wait_ready(&state2);
+        assert_eq!(state2.workspace_project().unwrap().extension_paths().len(), 1);
+        let ext_mdo = root.join("erp_cfe_patch/src/Configuration/Configuration.mdo");
+        std::fs::write(
+            &ext_mdo,
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>Fix</name></m:Configuration>"#,
+        )
+        .unwrap();
+        assert!(state2.apply_drained_entries(&[crate::change_hub::ChangeEntry {
+            canonical: ext_mdo.canonicalize().unwrap(),
+            raw: ext_mdo.clone(),
+            kind: crate::change_hub::ChangeKind::MaybeChanged,
+            seq: 1,
+        }]));
+        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline2 {
+            if state2.workspace_project().is_ok_and(|p| p.extension_paths().is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            state2.workspace_project().unwrap().extension_paths().len(),
+            0,
+            "dropping Adopted from an active sibling Configuration.mdo must trigger full reload"
+        );
+
+        // When base is nested (`projects/erp_cf`), an unrelated root-level `other/DT-INF/PROJECT.PMF`
+        // is NOT admitted as a sibling manifest for this project.
+        let nested_dir = stdx::test_temp::tempdir().unwrap();
+        let nroot = nested_dir.path();
+        std::fs::create_dir_all(nroot.join("projects/erp_cf/src/Configuration")).unwrap();
+        std::fs::write(
+            nroot.join("projects/erp_cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>ERP</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let other_pmf = nroot.join("other/DT-INF/PROJECT.PMF");
+        std::fs::create_dir_all(other_pmf.parent().unwrap()).unwrap();
+        std::fs::write(&other_pmf, "Base-Project: erp_cf\n").unwrap();
+        std::fs::write(nroot.join("bsl-analyzer.toml"), "[source]\nroot = \"projects/erp_cf\"\n")
+            .unwrap();
+        let state3 = DiagnosticsState::for_workspace(nroot.to_path_buf());
+        state3.ensure_loading();
+        wait_ready(&state3);
+        let other_canon = std::fs::canonicalize(&other_pmf).unwrap();
+        assert!(
+            !state3.changed_path_admitted(nroot, &other_pmf, &other_canon, false),
+            "root-level PROJECT.PMF outside nested projects/ search parent must not be admitted"
+        );
+
+        // notify_changed_path during read_gate::pause on an anonymous workspace (no base config)
+        // must NOT block on rediscover_configuration_path under lock_inner.
+        let pause_dir = stdx::test_temp::tempdir().unwrap();
+        let proot = pause_dir.path();
+        let bsl_file = proot.join("A.bsl");
+        std::fs::write(&bsl_file, "Процедура Т() КонецПроцедуры").unwrap();
+        let state_p = DiagnosticsState::for_workspace(proot.to_path_buf());
+        state_p.ensure_loading();
+        wait_ready(&state_p);
+        stdx::read_gate::register(proot);
+        stdx::read_gate::pause(proot, Duration::from_secs(5)).unwrap();
+        std::fs::create_dir_all(proot.join("Configuration")).unwrap();
+        std::fs::write(
+            proot.join("Configuration/Configuration.mdo"),
+            r#"<m:Configuration xmlns:m="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>C</name></m:Configuration>"#,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        state_p.notify_changed_path(&bsl_file);
+        let elapsed = started.elapsed();
+        stdx::read_gate::resume(proot).unwrap();
+        stdx::read_gate::unregister(proot);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "notify_changed_path during read_gate pause must not block on disk I/O (took {elapsed:?})"
+        );
+
+        // Incremental saved-path refresh turning a readable EDT CommonModule body into
+        // a V8 protected binary must publish `DiskFileState::ProtectedBinary`, not `Unreadable`.
+        let v8_dir = stdx::test_temp::tempdir().unwrap();
+        let v8_root = v8_dir.path();
+        fs::create_dir_all(v8_root.join("Configuration")).unwrap();
+        fs::write(
+            v8_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let cm_dir = v8_root.join("CommonModules/Секрет");
+        fs::create_dir_all(&cm_dir).unwrap();
+        fs::write(
+            cm_dir.join("Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        let body_path = cm_dir.join("Module.bsl");
+        fs::write(&body_path, "").unwrap();
+        let state_v8 = DiagnosticsState::for_workspace(v8_root.to_path_buf());
+        state_v8.ensure_loading();
+        wait_ready(&state_v8);
+        fs::write(&body_path, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        let crate::workspace_handle::WorkspaceRead::Ready(snap) =
+            state_v8.refresh_saved_path(&body_path)
+        else {
+            panic!("refresh_saved_path must publish snapshot for protected EDT module");
+        };
+        assert_eq!(
+            snap.catalog
+                .iter()
+                .find(|f| f.path == body_path.canonicalize().unwrap())
+                .unwrap()
+                .state,
+            ide_host_core::DiskFileState::ProtectedBinary
+        );
+        // Transitioning an ALREADY-UNREADABLE protected file to corrupt `[0xff]` via ordinary
+        // drift (`apply_drained_resident`) must reclassify it to `DiskFileState::Unreadable`.
+        fs::write(&body_path, [0xff]).unwrap();
+        let canonical_body = body_path.canonicalize().unwrap();
+        let key = canonical_body.to_string_lossy().into_owned();
+        let fp = crate::graph::scan::fingerprint_of_bytes(&[0xff]);
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), fp)]),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            lock_inner(&state_v8.inner)
+                .resident
+                .as_ref()
+                .unwrap()
+                .db
+                .snapshot()
+                .catalog
+                .iter()
+                .find(|f| f.path == canonical_body)
+                .unwrap()
+                .state,
+            ide_host_core::DiskFileState::Unreadable,
+            "apply_drained_resident must reclassify ProtectedBinary -> Unreadable on admitted hole"
+        );
+        // Back to ProtectedBinary via `retry_holes_in` must publish a matching generation.
+        fs::write(&body_path, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        assert!(state_v8.retry_holes_in(Some(&key)));
+        assert_eq!(
+            state_v8.workspace_generation().unwrap(),
+            state_v8.workspace_snapshot().unwrap().generation,
+            "retry_holes_in reclassification must publish matching workspace_generation"
+        );
+        // Binary bytes written between scan (`fp(b"//ok")`) and apply must record the applied
+        // binary fingerprint in `read_past_scan`, so a subsequent write back to `//ok` heals.
+        let ok_fp = crate::graph::scan::fingerprint_of_bytes(b"//ok");
+        fs::write(&body_path, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), ok_fp)]),
+            &HashMap::new(),
+        );
+        fs::write(&body_path, "//ok").unwrap();
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), ok_fp)]),
+            &HashMap::new(),
+        );
+        assert!(
+            matches!(
+                lock_inner(&state_v8.inner)
+                    .resident
+                    .as_ref()
+                    .unwrap()
+                    .db
+                    .snapshot()
+                    .catalog
+                    .iter()
+                    .find(|f| f.path == canonical_body)
+                    .unwrap()
+                    .state,
+                ide_host_core::DiskFileState::Readable { .. }
+            ),
+            "read_past_scan for binary bytes must let subsequent heal with original scan fp apply"
+        );
+        // Healing a protected body back to readable text via `apply_drained_resident` must
+        // rebuild the listing reverse index so `common_module_for_file_id` resolves again.
+        let body_id = state_v8
+            .workspace_snapshot()
+            .unwrap()
+            .catalog
+            .iter()
+            .find(|f| f.path == canonical_body)
+            .unwrap()
+            .file_id;
+        fs::write(&body_path, "//ok").unwrap();
+        let ok_fp = crate::graph::scan::fingerprint_of_bytes(b"//ok");
+        state_v8.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&key),
+            &[],
+            &[],
+            &HashMap::from([(key.clone(), ok_fp)]),
+            &HashMap::new(),
+        );
+        assert!(
+            lock_inner(&state_v8.inner)
+                .resident
+                .as_ref()
+                .unwrap()
+                .db
+                .common_module_for_file_id(body_id)
+                .is_some(),
+            "healing a hole via apply_drained_resident must refresh common_module_for_file_id"
+        );
+
+        // Pending hole `[0xff]` overwritten with V8 magic gets admitted as `ProtectedBinary`.
+        let pend_dir = stdx::test_temp::tempdir().unwrap();
+        let pend_root = pend_dir.path();
+        fs::create_dir_all(pend_root.join("Configuration")).unwrap();
+        fs::write(
+            pend_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let pend_cm = pend_root.join("CommonModules/Секрет");
+        fs::create_dir_all(&pend_cm).unwrap();
+        fs::write(
+            pend_cm.join("Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        let state_pend = DiagnosticsState::for_workspace(pend_root.to_path_buf());
+        state_pend.ensure_loading();
+        wait_ready(&state_pend);
+        let pend_body = pend_cm.join("Module.bsl");
+        fs::write(&pend_body, [0xff]).unwrap();
+        let pend_canon = pend_body.canonicalize().unwrap();
+        let pend_key = pend_canon.to_string_lossy().into_owned();
+        state_pend.apply_drained_resident(
+            &[],
+            std::slice::from_ref(&pend_key),
+            &[],
+            &[],
+            &[],
+            &HashMap::from([(pend_key.clone(), crate::graph::scan::fingerprint_of_bytes(&[0xff]))]),
+            &HashMap::new(),
+        );
+        fs::write(&pend_body, bsl_metadata::source_layout::V8_CONTAINER_MAGIC).unwrap();
+        state_pend.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&pend_key),
+            &[],
+            &[],
+            &HashMap::from([(
+                pend_key.clone(),
+                crate::graph::scan::fingerprint_of_bytes(
+                    &bsl_metadata::source_layout::V8_CONTAINER_MAGIC,
+                ),
+            )]),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            state_pend
+                .workspace_snapshot()
+                .unwrap()
+                .catalog
+                .iter()
+                .find(|f| f.path == pend_canon)
+                .expect("pending hole transitioning to V8 must be admitted")
+                .state,
+            ide_host_core::DiskFileState::ProtectedBinary
+        );
+        {
+            use bsl_metadata::traits::Module;
+            let inner = lock_inner(&state_pend.inner);
+            let db = &inner.resident.as_ref().unwrap().db;
+            let id = db.snapshot().catalog.iter().find(|f| f.path == pend_canon).unwrap().file_id;
+            assert!(
+                db.resolve_common_module_for_file(id, "Секрет").unwrap().is_protected(),
+                "Pending -> ProtectedBinary transition must refresh CommonModule body binding"
+            );
+        }
+
+        // Pending hole `[0xff]` healed directly to readable BSL text via `apply_drained_resident`
+        // must refresh metadata listing so `common_module_for_file_id` resolves the owner.
+        let heal_dir = stdx::test_temp::tempdir().unwrap();
+        let heal_root = heal_dir.path();
+        fs::create_dir_all(heal_root.join("Configuration")).unwrap();
+        fs::write(
+            heal_root.join("Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>P</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        let heal_cm = heal_root.join("CommonModules/Секрет");
+        fs::create_dir_all(&heal_cm).unwrap();
+        fs::write(
+            heal_cm.join("Секрет.mdo"),
+            r#"<mdclass:CommonModule xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000099"><name>Секрет</name><server>true</server></mdclass:CommonModule>"#,
+        )
+        .unwrap();
+        let state_heal = DiagnosticsState::for_workspace(heal_root.to_path_buf());
+        state_heal.ensure_loading();
+        wait_ready(&state_heal);
+        let heal_body = heal_cm.join("Module.bsl");
+        fs::write(&heal_body, [0xff]).unwrap();
+        let heal_canon = heal_body.canonicalize().unwrap();
+        let heal_key = heal_canon.to_string_lossy().into_owned();
+        state_heal.apply_drained_resident(
+            &[],
+            std::slice::from_ref(&heal_key),
+            &[],
+            &[],
+            &[],
+            &HashMap::from([(heal_key.clone(), crate::graph::scan::fingerprint_of_bytes(&[0xff]))]),
+            &HashMap::new(),
+        );
+        fs::write(&heal_body, "//ok").unwrap();
+        state_heal.apply_drained_resident(
+            &[],
+            &[],
+            std::slice::from_ref(&heal_key),
+            &[],
+            &[],
+            &HashMap::from([(heal_key.clone(), crate::graph::scan::fingerprint_of_bytes(b"//ok"))]),
+            &HashMap::new(),
+        );
+        let heal_fid = state_heal
+            .workspace_snapshot()
+            .unwrap()
+            .catalog
+            .iter()
+            .find(|f| f.path == heal_canon)
+            .unwrap()
+            .file_id;
+        assert!(
+            lock_inner(&state_heal.inner)
+                .resident
+                .as_ref()
+                .unwrap()
+                .db
+                .common_module_for_file_id(heal_fid)
+                .is_some(),
+            "healing Pending hole to readable BSL via apply_drained_resident must refresh common_module_for_file_id"
+        );
     }
 }

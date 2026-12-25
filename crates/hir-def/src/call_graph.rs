@@ -441,6 +441,9 @@ pub enum CallTarget {
         manager_type: ManagerType,
         object_name: Name,
         method_name: Option<Name>,
+        /// Normalized collection root spelling for bare references (`method_name: None`),
+        /// kept so ordinary-form owner shadowing matches the exact name written in source.
+        collection_name: Option<NormName>,
     },
     ThisObjectMethod {
         method_name: Name,
@@ -934,6 +937,7 @@ pub fn extract_call_summary(
         item_tree,
         module_bodies,
         form_event_handlers,
+        None,
         &mut || {},
     )
 }
@@ -942,6 +946,7 @@ pub(crate) fn extract_call_summary_with_cancellation(
     item_tree: &ItemTree,
     module_bodies: &ModuleBodies,
     form_event_handlers: &[bsl_metadata::FormEventHandler],
+    module_metadata: Option<&crate::ModuleMetadata>,
     cancel: &mut dyn FnMut(),
 ) -> ModuleCallSummary {
     // Method enumeration is the cheap, body-free part — share it with the graph
@@ -976,6 +981,29 @@ pub(crate) fn extract_call_summary_with_cancellation(
     let mut notify_projection_incomplete = false;
     let mut binds_computed_callback = false;
 
+    let module_var_scopes = module_bodies.module_var_scopes();
+    let (module_manager_scopes, form_manager_scopes) =
+        merge_implicit_manager_shadows(module_var_scopes, &methods, module_bodies, module_metadata);
+    let is_form_module =
+        module_metadata.is_some_and(|m| m.module_type == bsl_metadata::ModuleType::FormModule);
+    let no_context_methods: FxHashSet<MethodKey> = if is_form_module {
+        item_tree
+            .methods()
+            .filter(|m| {
+                m.annotations().iter().any(|ann| {
+                    matches!(
+                        ann.kind,
+                        crate::item_tree::AnnotationKind::AtServerNoContext
+                            | crate::item_tree::AnnotationKind::AtClientAtServerNoContext
+                    )
+                })
+            })
+            .map(|m| m.key())
+            .collect()
+    } else {
+        FxHashSet::default()
+    };
+
     // Bodies come in item order, which is deterministic.
     for (local_id, lower_result) in module_bodies.iter_lower_results() {
         extract_from_body(
@@ -983,6 +1011,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             lower_result.source_map(),
             CallerId::Method(local_id),
             &local_method_ids,
+            module_bodies.method_env_scope(local_id),
+            module_var_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -998,6 +1028,20 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut binds_computed_callback,
             cancel,
         );
+        let no_context = no_context_methods.contains(&local_id);
+        let manager_scopes = match &form_manager_scopes {
+            Some(form_scopes) if !no_context => form_scopes,
+            _ => module_manager_scopes.as_ref(),
+        };
+        collect_bare_manager_refs(
+            lower_result.body(),
+            lower_result.source_map(),
+            CallerId::Method(local_id),
+            module_bodies.method_env_scope(local_id),
+            manager_scopes,
+            no_context,
+            &mut call_edges,
+        );
     }
 
     if let Some(module_code) = module_bodies.module_code_result() {
@@ -1006,6 +1050,8 @@ pub(crate) fn extract_call_summary_with_cancellation(
             module_code.source_map(),
             CallerId::ModuleCode,
             &local_method_ids,
+            crate::common_module_ref::EnvScope::all(),
+            module_var_scopes,
             &mut call_edges,
             &mut notify_candidates,
             &mut notify_signature_handlers,
@@ -1020,6 +1066,16 @@ pub(crate) fn extract_call_summary_with_cancellation(
             &mut notify_projection_incomplete,
             &mut binds_computed_callback,
             cancel,
+        );
+        let manager_scopes = form_manager_scopes.as_ref().unwrap_or(module_manager_scopes.as_ref());
+        collect_bare_manager_refs(
+            module_code.body(),
+            module_code.source_map(),
+            CallerId::ModuleCode,
+            crate::common_module_ref::EnvScope::all(),
+            manager_scopes,
+            false,
+            &mut call_edges,
         );
     }
 
@@ -1195,6 +1251,8 @@ fn extract_from_body(
     source_map: crate::body::SourceMapAt<'_>,
     caller: CallerId,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
+    method_env: crate::common_module_ref::EnvScope,
+    module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
     call_edges: &mut Vec<CallEdge>,
     notify_candidates: &mut Vec<NotifyConstructorCandidate>,
     notify_signature_handlers: &mut Vec<Name>,
@@ -1215,7 +1273,11 @@ fn extract_from_body(
     if body.is_lowering_incomplete() {
         *binds_computed_callback = true;
     }
-    let common_bindings = crate::common_module_ref::common_module_var_bindings(body);
+    let common_bindings = crate::common_module_ref::CommonModuleBindings::for_body(
+        body,
+        method_env,
+        module_var_scopes,
+    );
     let mut alias_resolver = None;
     let mut resolver_initialized = false;
     let mut dynamic_candidates = Vec::new();
@@ -2873,6 +2935,204 @@ fn extract_set_action_reg(
     Some(SetActionReg { caller, handler_name: Name::new(&handler_name), range })
 }
 
+pub(crate) fn for_each_mdo_member_name(
+    mdo: &bsl_metadata::MetadataObject,
+    include_independent_separators: bool,
+    mut record: impl FnMut(&str),
+) {
+    for attr in &mdo.attributes {
+        record(&attr.name);
+        if let Some(en) = attr.name_en.as_deref().filter(|s| !s.is_empty()) {
+            record(en);
+        }
+    }
+    for ts in &mdo.tabular_sections {
+        record(ts.name());
+        if let Some(en) = ts.name_en().filter(|s| !s.is_empty()) {
+            record(en);
+        }
+    }
+    for ca in &mdo.common_attributes {
+        record(&ca.name);
+    }
+    if include_independent_separators {
+        for sep in &mdo.independent_separators {
+            record(&sep.name);
+        }
+    }
+}
+
+pub(crate) fn for_each_register_member_name(
+    register: &bsl_metadata::Register,
+    mut record: impl FnMut(&str),
+) {
+    // Non-balance dimensions and resources of a correspondence accounting register are
+    // projected only as `<Name>Дт`/`<Name>Кт` (`Dr`/`Cr`), never under the bare name.
+    let split_sides = register.mdo_type() == bsl_metadata::MdoType::AccountingRegister
+        && register.correspondence() == Some(true);
+    for dim in register.dimensions() {
+        if !(split_sides && dim.balance() == Some(false)) {
+            record(dim.name());
+        }
+    }
+    for res in register.resources() {
+        if !(split_sides && res.balance() == Some(false)) {
+            record(res.name());
+            if let Some(en) = res.name_en().filter(|s| !s.is_empty()) {
+                record(en);
+            }
+        }
+    }
+    for attr in register.attributes() {
+        record(attr.name());
+        if let Some(en) = attr.name_en().filter(|s| !s.is_empty()) {
+            record(en);
+        }
+    }
+    for ca in register.common_attributes() {
+        record(&ca.name);
+    }
+}
+
+type VarScopeMap = FxHashMap<NormName, crate::common_module_ref::EnvScope>;
+
+/// Module-level variable scopes extended with manager-collection names owned by the
+/// module's own surface (local methods in their `#Если` scope, and implicit members of
+/// `ObjectModule`, `ValueManagerModule`, `RecordSetModule`). For a `FormModule`, returns
+/// a separate second map carrying `form.attributes` so methods annotated `*БезКонтекста`
+/// (which have no form context) use only the first map.
+///
+/// Borrows `module_var_scopes` with zero allocation when no member shares a collection name.
+fn merge_implicit_manager_shadows<'a>(
+    module_var_scopes: &'a VarScopeMap,
+    local_methods: &[MethodSummary],
+    module_bodies: &ModuleBodies,
+    module_metadata: Option<&crate::ModuleMetadata>,
+) -> (std::borrow::Cow<'a, VarScopeMap>, Option<VarScopeMap>) {
+    use crate::common_module_ref::EnvScope;
+
+    let mut module_scopes = std::borrow::Cow::Borrowed(module_var_scopes);
+    let record_into = |map: &mut FxHashMap<NormName, EnvScope>, name: &str, env: EnvScope| {
+        map.entry(NormName::intern(name)).and_modify(|e| *e = e.union(env)).or_insert(env);
+    };
+    let mut record = |name: &str, env: EnvScope| {
+        if ManagerType::from_name(name).is_some() {
+            record_into(module_scopes.to_mut(), name, env);
+        }
+    };
+    for method in local_methods {
+        record(method.name.as_str(), module_bodies.method_env_scope(method.local_id));
+    }
+    let Some(meta) = module_metadata else {
+        return (module_scopes, None);
+    };
+    let mut form_scopes: Option<FxHashMap<NormName, EnvScope>> = None;
+    match meta.module_type {
+        bsl_metadata::ModuleType::FormModule => {
+            if let Some(form) = &meta.form {
+                for attr in &form.attributes {
+                    if ManagerType::from_name(&attr.name).is_some() {
+                        let map = form_scopes.get_or_insert_with(|| module_scopes.as_ref().clone());
+                        record_into(map, &attr.name, EnvScope::all());
+                    }
+                }
+            }
+        }
+        bsl_metadata::ModuleType::ObjectModule => {
+            if let Some(mdo) = &meta.mdo {
+                for_each_mdo_member_name(mdo, true, |name| record(name, EnvScope::all()));
+            }
+        }
+        bsl_metadata::ModuleType::ValueManagerModule => {
+            if let Some(mdo) = &meta.mdo {
+                for ca in &mdo.common_attributes {
+                    record(&ca.name, EnvScope::all());
+                }
+                for sep in &mdo.independent_separators {
+                    record(&sep.name, EnvScope::all());
+                }
+            }
+        }
+        bsl_metadata::ModuleType::RecordSetModule => {
+            if let Some(register) = &meta.register {
+                for_each_register_member_name(register, |name| record(name, EnvScope::all()));
+            }
+        }
+        _ => {}
+    }
+    (module_scopes, form_scopes)
+}
+
+/// References to a metadata object through its manager that call no manager method:
+/// `Менеджер = Справочники.X`, `Перечисления.X.Значение`.
+///
+/// A called chain is skipped: `Справочники.X.Метод()` already has its edge from
+/// [`field_callee_to_edge`], and in `Справочники.ТипВсеСсылки()` the segment after the
+/// collection is a method, not an object. So is a collection name the module or the body
+/// binds itself: `Документы.Основание` on a parameter or form/object attribute reads that
+/// value's own property. A binding in a `#Если` branch that never compiles together with
+/// the reference is not such.
+fn collect_bare_manager_refs(
+    body: &Body,
+    source_map: crate::body::SourceMapAt<'_>,
+    caller: CallerId,
+    method_env: crate::common_module_ref::EnvScope,
+    module_var_scopes: &FxHashMap<NormName, crate::common_module_ref::EnvScope>,
+    no_context: bool,
+    call_edges: &mut Vec<CallEdge>,
+) {
+    let mut refs = Vec::new();
+    for (expr_id, expr) in body.exprs_iter() {
+        let Expr::Field { base, field } = expr else { continue };
+        if field.is_missing() {
+            continue;
+        }
+        let Expr::Path(collection) = body.expr_idx(*base) else { continue };
+        if let Some(manager_type) = ManagerType::from_name(collection.as_str()) {
+            refs.push((expr_id, collection, manager_type, field));
+        }
+    }
+    if refs.is_empty() {
+        return;
+    }
+
+    let mut called = FxHashSet::default();
+    for (_, expr) in body.exprs_iter() {
+        let Expr::Call { callee, .. } = expr else { continue };
+        called.insert(*callee);
+        if let Expr::Field { base, .. } = body.expr_idx(*callee) {
+            called.insert(*base);
+        }
+    }
+    refs.retain(|(expr_id, ..)| !called.contains(&expr_id.to_idx()));
+    if refs.is_empty() {
+        return;
+    }
+    let shadowed = crate::common_module_ref::shadowed_reads(
+        body,
+        method_env,
+        module_var_scopes,
+        refs.iter().map(|&(expr_id, collection, ..)| (expr_id, collection)),
+    );
+
+    for (expr_id, collection, manager_type, object_name) in refs {
+        if shadowed.contains(&expr_id) {
+            continue;
+        }
+        call_edges.push(CallEdge {
+            caller,
+            target: CallTarget::ManagerAccess {
+                manager_type,
+                object_name: object_name.clone(),
+                method_name: None,
+                collection_name: (!no_context).then(|| NormName::intern(collection.as_str())),
+            },
+            kind: EdgeKind::ManagerAccess,
+            range: source_map.expr_range(expr_id).unwrap_or(TextRange::empty(0.into())),
+        });
+    }
+}
+
 fn field_callee_to_edge(
     body: &Body,
     caller: CallerId,
@@ -2880,7 +3140,7 @@ fn field_callee_to_edge(
     field: &Name,
     range: TextRange,
     local_method_ids: &FxHashMap<NormName, MethodKey>,
-    common_bindings: &FxHashMap<String, Name>,
+    common_bindings: &crate::common_module_ref::CommonModuleBindings,
 ) -> Option<CallEdge> {
     match body.expr_idx(field_base) {
         Expr::Path(module_name) => {
@@ -2901,8 +3161,7 @@ fn field_callee_to_edge(
             } else {
                 // A receiver bound to `ОбщегоНазначения.ОбщийМодуль("Имя")` is the named
                 // common module, not the (meaningless) variable name it is held in.
-                let resolved_module =
-                    common_bindings.get(&module_name_lower).unwrap_or(module_name);
+                let resolved_module = common_bindings.resolve(field_base).unwrap_or(module_name);
                 Some(CallEdge {
                     caller,
                     target: CallTarget::QualifiedModule {
@@ -2935,6 +3194,7 @@ fn field_callee_to_edge(
                             manager_type,
                             object_name: inner_field.clone(),
                             method_name: Some(field.clone()),
+                            collection_name: None,
                         }
                     } else {
                         CallTarget::Unresolved
@@ -3058,6 +3318,7 @@ mod tests {
                         manager_type: ManagerType::Catalogs,
                         object_name: Name::new("Контрагенты"),
                         method_name: Some(Name::new("НайтиПоИНН")),
+                        collection_name: None,
                     },
                     EdgeKind::DirectQualifiedModule,
                     30,
@@ -3075,6 +3336,7 @@ mod tests {
                         manager_type: ManagerType::Catalogs,
                         object_name: Name::new("Контрагенты"),
                         method_name: None,
+                        collection_name: None,
                     },
                     EdgeKind::DirectQualifiedModule,
                     50,
@@ -3175,6 +3437,7 @@ mod tests {
                         manager_type: ManagerType::Catalogs,
                         object_name: Name::new("Контрагенты"),
                         method_name: Some(Name::new("НайтиПоИНН")),
+                        collection_name: None,
                     },
                     EdgeKind::DirectQualifiedModule,
                     0,
@@ -3507,7 +3770,7 @@ mod tests {
         let parse = parser::parse(code);
         let item_tree = ItemTree::from_parse(&parse);
         let module_bodies = ModuleBodies::from_parse(&parse);
-        extract_call_summary_with_cancellation(&item_tree, &module_bodies, handlers, cancel)
+        extract_call_summary_with_cancellation(&item_tree, &module_bodies, handlers, None, cancel)
     }
 
     #[test]
@@ -3597,6 +3860,407 @@ mod tests {
             ),
             "receiver bound to ОбщийМодуль(\"РаботаСФайлами\") must resolve to that module, got {:?}",
             edge.target
+        );
+    }
+
+    #[test]
+    fn common_module_via_english_accessor_resolves_to_named_module() {
+        for owner in ["Common", "CommonClient", "CommonUse", "CommonUseClient"] {
+            let summary = parse_and_extract(&format!(
+                "Procedure Caller()\n    Files = {owner}.CommonModule(\"FileOperations\");\n    Files.Save();\nEndProcedure\n",
+            ));
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "FileOperations" && method_name.as_str() == "Save"
+                )),
+                "{owner}: the receiver must be the named module, not the variable: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn shadowed_english_owner_does_not_fabricate_module_edge() {
+        for src in [
+            "Procedure Caller()\n    Common = CommonClient.CommonModule(\"Warehouse\");\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
+            "Var Common;\nProcedure Run()\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\nCommon = Warehouse;\n",
+            "#If Server Then\nVar CommonUse;\n#EndIf\nProcedure Run()\n#If Server Then\n    M = CommonUse.CommonModule(\"Utilities\");\n    M.Save();\n#EndIf\nEndProcedure\n#If Server Then\nCommonUse = Warehouse;\n#EndIf\n",
+            "Procedure Run()\n    Common[0] = 1;\n    M = Common.CommonModule(\"Utilities\");\n    M.Save();\nEndProcedure\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                !summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "Utilities" && method_name.as_str() == "Save"
+                )),
+                "unexpected Utilities.Save edge for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_module_var_in_disjoint_env_does_not_shadow_owner() {
+        for src in [
+            "#Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Nested `#Если` inside the `then` branch of a module-level `#Если`.
+            "#Если Клиент Тогда\n\
+             #Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если ВебКлиент Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Partial owner shadow in `ThinClient` must not kill a `Server`-only read.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем ОбщегоНазначения;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n\
+             #Если ТонкийКлиент Тогда\n\
+             ОбщегоНазначения = Склад;\n\
+             #КонецЕсли\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+                )),
+                "disjoint conditional module var must not shadow owner for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn module_var_lhs_binds_only_after_definite_assignment() {
+        for src in [
+            "Перем М;\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+            "Перем М;\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод(ПолучитьДанные());\n\
+             КонецПроцедуры\n",
+            "Перем М;\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем М;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "Перем М;\n\
+             Асинх Процедура Тест(Знач Ожидание)\n\
+                 М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+                 Х = Ждать Ожидание;\n\
+             КонецПроцедуры\n",
+            // Two separate `#Если Сервер` blocks when `Перем М` is only declared for `ТонкийКлиент`.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем М;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+                 М.Метод();\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // Local variable passes `ТипЗнч(М)` AFTER the call.
+            "Процедура Тест()\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+                 М.Метод();\n\
+                 Вид = ТипЗнч(М);\n\
+             КонецПроцедуры\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+                )),
+                "expected ПривилегМодуль.Метод for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+
+        for src in [
+            "Var M;\n\
+             Procedure Run()\n\
+                 M.Save();\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+             EndProcedure\n\
+             M = Common.CommonModule(\"Files\");\n\
+             Run();\n",
+            "Var M;\n\
+             Function GetSink()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return New Array;\n\
+             EndFunction\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 GetSink().Add(M.Save());\n\
+             EndProcedure\n",
+            "Var M Export;\n\
+             Procedure Run()\n\
+                 Other = Common.CommonModule(\"Files\");\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ThisObject.M = Other;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var M;\n\
+             Procedure Run(P, Other)\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 P = Other;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var M;\n\
+             Function SwitchModule()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return 0;\n\
+             EndFunction\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 X = 1\n\
+             #If ThinClient Then\n\
+                     + 0\n\
+             #Else\n\
+                     + SwitchModule()\n\
+             #EndIf\n\
+                     + 1;\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            "Var A\u{03A3};\n\
+             Procedure Run()\n\
+                 a\u{03C3}.Save();\n\
+                 a\u{03C3} = Common.CommonModule(\"Audit\");\n\
+             EndProcedure\n\
+             A\u{03A3} = Common.CommonModule(\"Files\");\n\
+             Run();\n",
+            // Local variable mutated via by-ref argument must not resolve to the old module.
+            "Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            // `Eval` executes in caller's local scope and can mutate `M` via by-ref call.
+            "Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 X = Eval(\"ReplaceModule(M)\");\n\
+                 M.Save();\n\
+             EndProcedure\n",
+            // Conditional module var mutated by-ref in a disjoint `#If` branch.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+             #If Server Then\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // Conditional module var mutated by-ref inside the disjoint `#If` branch itself.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure ReplaceModule(P)\n\
+                 P = Common.CommonModule(\"Files\");\n\
+             EndProcedure\n\
+             Procedure Run()\n\
+             #If Server Then\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 ReplaceModule(M);\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // `(Await M).Save()` on a local variable must not resolve `M` as a module receiver.
+            "Procedure SetPending(P, Val Pending)\n\
+                 P = Pending;\n\
+             EndProcedure\n\
+             Async Procedure Run(Val Pending)\n\
+                 M = CommonClient.CommonModule(\"Audit\");\n\
+                 SetPending(M, Pending);\n\
+                 X = (Await M).Save();\n\
+             EndProcedure\n",
+            // Conditional module var conditionally assigned before a disjoint `#If` read.
+            "#If ThinClient Then\n\
+             Var M;\n\
+             #EndIf\n\
+             Procedure Run(Flag)\n\
+                 If Flag Then\n\
+                     M = Common.CommonModule(\"Audit\");\n\
+                 EndIf;\n\
+             #If Server Then\n\
+                 M.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // LHS index call runs before RHS receiver in 1C assignment evaluation order.
+            "Var M;\n\
+             Function SwitchIndex()\n\
+                 M = Common.CommonModule(\"Files\");\n\
+                 Return 0;\n\
+             EndFunction\n\
+             Function GetData()\n\
+                 Return 1;\n\
+             EndFunction\n\
+             Procedure Run(A)\n\
+                 M = Common.CommonModule(\"Audit\");\n\
+                 A[SwitchIndex()] = M.Save(GetData());\n\
+             EndProcedure\n",
+            // `Await` suspends the async method; another method can overwrite `Var M`.
+            "Var M;\n\
+             Async Procedure Run(Val Pending)\n\
+                 If True Then\n\
+                     M = CommonClient.CommonModule(\"Audit\");\n\
+                     X = Await Pending;\n\
+                     M.Save();\n\
+                 EndIf;\n\
+             EndProcedure\n\
+             Procedure Start(Val Pending)\n\
+                 Run(Pending);\n\
+                 M = CommonClient.CommonModule(\"Files\");\n\
+             EndProcedure\n",
+        ] {
+            let summary = parse_and_extract(src);
+            assert!(
+                !summary.call_edges.iter().any(|e| matches!(
+                    &e.target,
+                    CallTarget::QualifiedModule { module_name, method_name }
+                        if module_name.as_str() == "Audit" && method_name.as_str() == "Save"
+                )),
+                "unexpected Audit.Save edge for:\n{src}\nedges: {:?}",
+                summary.call_edges
+            );
+        }
+    }
+
+    #[test]
+    fn preproc_branch_binding_covers_separate_and_exhaustive_blocks_without_leaking() {
+        let leak = parse_and_extract(
+            "Procedure Run()\n\
+             #If Server Then\n\
+                 Files = Common.CommonModule(\"Audit\");\n\
+                 Files.Log();\n\
+             #Else\n\
+                 Files.Save();\n\
+             #EndIf\n\
+             EndProcedure\n",
+        );
+        assert!(
+            leak.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Audit" && method_name.as_str() == "Log"
+            )),
+            "server branch should bind Files.Log to Audit.Log: {:?}",
+            leak.call_edges
+        );
+        assert!(
+            leak.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Files" && method_name.as_str() == "Save"
+            )),
+            "else branch must keep direct Files.Save call: {:?}",
+            leak.call_edges
+        );
+
+        let separate = parse_and_extract(
+            "Procedure Run()\n\
+             #If Server Then\n\
+                 Files = Common.CommonModule(\"Audit\");\n\
+             #EndIf\n\
+             #If Server Then\n\
+                 Files.Log();\n\
+             #EndIf\n\
+             EndProcedure\n",
+        );
+        assert!(
+            separate.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Audit" && method_name.as_str() == "Log"
+            )),
+            "matching separate #If blocks must preserve Audit.Log: {:?}",
+            separate.call_edges
+        );
+
+        let exhaustive = parse_and_extract(
+            "Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = ОбщегоНазначения.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #Иначе\n\
+                 М = ОбщегоНазначенияКлиент.ОбщийМодуль(\"ПривилегМодуль\");\n\
+             #КонецЕсли\n\
+                 М.Метод();\n\
+             КонецПроцедуры\n",
+        );
+        assert!(
+            exhaustive.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "ПривилегМодуль" && method_name.as_str() == "Метод"
+            )),
+            "exhaustive #Если/#Иначе must bind post-directive call: {:?}",
+            exhaustive.call_edges
+        );
+    }
+
+    #[test]
+    fn unicode_sigma_parameter_excludes_binding_consistently() {
+        let summary = parse_and_extract(
+            "Процедура Тест(a\u{03C3})\n    A\u{03A3} = ОбщегоНазначения.ОбщийМодуль(\"Аудит\");\n    a\u{03C3}.Очистить();\nКонецПроцедуры\n",
+        );
+        assert!(
+            !summary.call_edges.iter().any(|e| matches!(
+                &e.target,
+                CallTarget::QualifiedModule { module_name, method_name }
+                    if module_name.as_str() == "Аудит" && method_name.as_str() == "Очистить"
+            )),
+            "parameter matching by NormName must exclude binding: {:?}",
+            summary.call_edges
         );
     }
 
@@ -4627,6 +5291,7 @@ EndProcedure
                 manager_type: ManagerType::Documents,
                 object_name,
                 method_name: Some(method),
+                ..
             } if object_name.as_str() == "ПриходнаяНакладная"
                 && method.as_str() == "СоздатьЭлемент"
         ));
@@ -4650,7 +5315,12 @@ EndProcedure
             let found = summary.call_edges.iter().any(|e| {
                 matches!(
                     &e.target,
-                    CallTarget::ManagerAccess { manager_type: got, object_name, method_name: Some(method) }
+                    CallTarget::ManagerAccess {
+                        manager_type: got,
+                        object_name,
+                        method_name: Some(method),
+                        ..
+                    }
                         if *got == manager_type
                             && object_name.as_str() == "Объект1"
                             && method.as_str() == "Метод"
@@ -4662,6 +5332,409 @@ EndProcedure
                 summary.call_edges
             );
         }
+    }
+
+    /// Text of every reference to a manager's object that calls no manager method.
+    fn bare_manager_refs(code: &str) -> Vec<&str> {
+        parse_and_extract(code)
+            .call_edges
+            .iter()
+            .filter(|e| {
+                e.kind == EdgeKind::ManagerAccess
+                    && matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })
+            })
+            .map(|e| &code[e.range])
+            .collect()
+    }
+
+    #[test]
+    fn bare_manager_reference_yields_an_access_edge() {
+        let code = r#"
+Функция МенеджерСклада() Экспорт
+    Менеджер = Справочники.Склады;
+    Возврат Менеджер;
+КонецФункции
+
+Функция ОбычныйПриоритет() Экспорт
+    Возврат Перечисления.Приоритеты.Обычный;
+КонецФункции
+
+Функция ПриоритетТекстом() Экспорт
+    Возврат Enums.Priorities.Normal.Metadata().Name;
+КонецФункции
+
+Приоритет = Перечисления.Приоритеты.Высокий;
+"#;
+        assert_eq!(
+            bare_manager_refs(code),
+            [
+                "Справочники.Склады",
+                "Перечисления.Приоритеты",
+                "Enums.Priorities",
+                "Перечисления.Приоритеты",
+            ]
+        );
+
+        let summary = parse_and_extract(code);
+        assert_eq!(
+            summary.call_edges[0].target,
+            CallTarget::ManagerAccess {
+                manager_type: ManagerType::Catalogs,
+                object_name: Name::new("Склады"),
+                method_name: None,
+                collection_name: Some(NormName::intern("Справочники")),
+            }
+        );
+        assert_eq!(summary.call_edges.last().unwrap().caller, CallerId::ModuleCode);
+    }
+
+    #[test]
+    fn called_manager_method_yields_no_second_access_edge() {
+        let code = r#"
+Процедура Тест()
+    Склад = Справочники.Склады.НайтиПоКоду("1").Родитель;
+    Типы = Справочники.ТипВсеСсылки();
+КонецПроцедуры
+"#;
+        assert!(bare_manager_refs(code).is_empty());
+        let manager_edges = parse_and_extract(code)
+            .call_edges
+            .iter()
+            .filter(|e| matches!(&e.target, CallTarget::ManagerAccess { .. }))
+            .count();
+        assert_eq!(manager_edges, 1);
+    }
+
+    #[test]
+    fn shadowed_or_nested_collection_name_yields_no_access_edge() {
+        let code = r#"
+Перем ОТЧЕТЫ;
+
+Процедура Тест(документы)
+    Перем задачи;
+    Константы = Новый Структура("Ставка", 1);
+    А = Документы.Основание;
+    Б = Задачи.Первая;
+    В = Константы.Ставка;
+    Для Каждого Обработки Из Документы Цикл
+        Г = Обработки.Имя;
+    КонецЦикла;
+    Д = Отчеты.Сводный;
+    Е = Метаданные.Справочники.Склады;
+    Ж = Параметры.Справочники.Склады;
+    ПланыОбмена[0] = 1;
+    И = ПланыОбмена.Филиалы;
+КонецПроцедуры
+
+К = Отчеты.Сводный;
+"#;
+        assert_eq!(bare_manager_refs(code), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn shadow_in_disjoint_preproc_branch_keeps_the_access_edge() {
+        for code in [
+            // Sibling branches of one directive.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #Иначе\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Для Каждого Документы Из Список Цикл\n\
+                 КонецЦикла;\n\
+             #ИначеЕсли Сервер Тогда\n\
+                 Если Документы.Заказ = Неопределено Тогда\n\
+                 КонецЕсли;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            // A condition outside the modelled environments still separates its own branches.
+            "Procedure Test()\n\
+             #If Windows Then\n\
+                 Документы = New Array;\n\
+             #Else\n\
+                 M = Документы.Заказ;\n\
+             #EndIf\n\
+             EndProcedure\n",
+            // A module variable against a branch, a whole method and module code.
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             Процедура Тест()\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+             М = Документы.Заказ;\n\
+             #КонецЕсли\n",
+        ] {
+            assert_eq!(bare_manager_refs(code), ["Документы.Заказ"], "for:\n{code}");
+        }
+    }
+
+    #[test]
+    fn shadow_in_overlapping_preproc_branch_yields_no_access_edge() {
+        for code in [
+            // Outside the directive the name is the variable in some environments.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #КонецЕсли\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n",
+            // The file-mode thick client compiles `Клиент` and `Сервер` code together.
+            "Процедура Тест()\n\
+             #Если Клиент Тогда\n\
+                 Документы = Новый Массив;\n\
+             #КонецЕсли\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Перем Документы;\n\
+             #КонецЕсли\n\
+             Процедура Тест()\n\
+                 М = Документы.Заказ;\n\
+             КонецПроцедуры\n",
+        ] {
+            assert!(bare_manager_refs(code).is_empty(), "for:\n{code}");
+        }
+    }
+
+    #[test]
+    fn incomplete_and_dead_branch_manager_refs_yield_no_access_edge() {
+        for code in [
+            // Trailing dot mid-edit produces `Name::missing()`, not a metadata object.
+            "Процедура Тест()\n    А = Справочники.;\nКонецПроцедуры\n",
+            // Dead preprocessor branch must not drop parameter shadowing.
+            "Процедура Тест(Документы)\n\
+             #Если Сервер И Не Сервер Тогда\n\
+                 Х = Документы.Основание;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n",
+            "#Если ТонкийКлиент Тогда\n\
+             Процедура Тест(Документы)\n\
+             #Если Сервер Тогда\n\
+                 М = Документы.Заказ;\n\
+             #КонецЕсли\n\
+             КонецПроцедуры\n\
+             #КонецЕсли\n",
+        ] {
+            assert!(bare_manager_refs(code).is_empty(), "for:\n{code}");
+        }
+    }
+
+    #[test]
+    fn form_and_object_attributes_shadow_bare_manager_refs() {
+        let code =
+            "Процедура Тест()\n    Х = Перечисления.ВидыТочекМаршрута.Действие;\nКонецПроцедуры\n";
+        let parse = parser::parse(code);
+        let item_tree = ItemTree::from_parse(&parse);
+        let module_bodies = ModuleBodies::from_parse(&parse);
+
+        let mut form = bsl_metadata::Form::new(
+            "ФормаЭлемента".into(),
+            bsl_metadata::FormType::Managed,
+            Default::default(),
+        );
+        form.attributes.push(bsl_metadata::FormAttribute::new(
+            "Перечисления",
+            bsl_metadata::AttributeType::Unknown,
+        ));
+        let form_meta = crate::ModuleMetadata {
+            form: Some(std::sync::Arc::new(form)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::FormModule)
+        };
+        let summary = extract_call_summary_with_cancellation(
+            &item_tree,
+            &module_bodies,
+            &[],
+            Some(&form_meta),
+            &mut || {},
+        );
+        assert!(
+            !summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "form attribute must shadow bare manager ref: {:?}",
+            summary.call_edges
+        );
+
+        let mut mdo = bsl_metadata::MetadataObject::new(bsl_metadata::MdoType::Catalog, "Товары");
+        mdo.attributes.push(bsl_metadata::Attribute {
+            name: "Перечисления".into(),
+            name_en: None,
+            attr_type: bsl_metadata::AttributeType::Unknown,
+        });
+        let obj_meta = crate::ModuleMetadata {
+            mdo: Some(std::sync::Arc::new(mdo.clone())),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::ObjectModule)
+        };
+        let obj_summary = extract_call_summary_with_cancellation(
+            &item_tree,
+            &module_bodies,
+            &[],
+            Some(&obj_meta),
+            &mut || {},
+        );
+        assert!(
+            !obj_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "object attribute must shadow bare manager ref in ObjectModule"
+        );
+
+        // In ManagerModule, the object's own attributes are NOT bare members.
+        let mgr_meta = crate::ModuleMetadata {
+            mdo: Some(std::sync::Arc::new(mdo)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::ManagerModule)
+        };
+        let mgr_summary = extract_call_summary_with_cancellation(
+            &item_tree,
+            &module_bodies,
+            &[],
+            Some(&mgr_meta),
+            &mut || {},
+        );
+        assert!(
+            mgr_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "object attribute must NOT shadow bare manager ref in ManagerModule"
+        );
+
+        // No-context form methods cannot see form attributes, even when preceded by
+        // an extension interception annotation, so the global manager link stays.
+        let no_ctx_code = "\
+&После(\"Базовый\")
+&НаСервереБезКонтекста
+Процедура БезКонтекста()
+    Х = Перечисления.ВидыТочекМаршрута.Действие;
+КонецПроцедуры
+
+&НаКлиентеНаСервереБезКонтекста
+Процедура КлиентСерверБезКонтекста()
+    Х = Перечисления.ВидыТочекМаршрута.Действие;
+КонецПроцедуры
+";
+        let no_ctx_parse = parser::parse(no_ctx_code);
+        let no_ctx_summary = extract_call_summary_with_cancellation(
+            &ItemTree::from_parse(&no_ctx_parse),
+            &ModuleBodies::from_parse(&no_ctx_parse),
+            &[],
+            Some(&form_meta),
+            &mut || {},
+        );
+        let no_ctx_count = no_ctx_summary
+            .call_edges
+            .iter()
+            .filter(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. }))
+            .count();
+        assert_eq!(no_ctx_count, 2, "no-context form methods must keep global manager links");
+
+        // Constant ValueManagerModule: common_attributes (visible separators) shadow globals.
+        let val_code = "Процедура Тест()\n    Х = Документы.Код;\nКонецПроцедуры\n";
+        let val_parse = parser::parse(val_code);
+        let val_tree = ItemTree::from_parse(&val_parse);
+        let val_bodies = ModuleBodies::from_parse(&val_parse);
+        let mut const_mdo = bsl_metadata::MetadataObject::new(bsl_metadata::MdoType::Constant, "К");
+        const_mdo.common_attributes.push(bsl_metadata::common_attribute::CommonAttributeField {
+            name: "Документы".into(),
+            attr_type: bsl_metadata::AttributeType::Unknown,
+            separator: true,
+        });
+        let val_meta = crate::ModuleMetadata {
+            mdo: Some(std::sync::Arc::new(const_mdo)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::ValueManagerModule)
+        };
+        let val_summary = extract_call_summary_with_cancellation(
+            &val_tree,
+            &val_bodies,
+            &[],
+            Some(&val_meta),
+            &mut || {},
+        );
+        assert!(
+            !val_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "visible separator in ValueManagerModule must shadow bare manager ref"
+        );
+
+        // RecordSetModule: register dimensions/attributes/resources/common_attributes shadow globals.
+        let reg = bsl_metadata::Register::builder()
+            .name("Регистр1")
+            .mdo_type(bsl_metadata::MdoType::InformationRegister)
+            .dimensions(vec![bsl_metadata::Dimension::builder().name("Документы").build()])
+            .build();
+        let reg_meta = crate::ModuleMetadata {
+            register: Some(std::sync::Arc::new(reg)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::RecordSetModule)
+        };
+        let reg_summary = extract_call_summary_with_cancellation(
+            &val_tree,
+            &val_bodies,
+            &[],
+            Some(&reg_meta),
+            &mut || {},
+        );
+        assert!(
+            !reg_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "register dimension in RecordSetModule must shadow bare manager ref"
+        );
+
+        // AccountingRegister with correspondence: non-balance dimensions only exist as Дт/Кт,
+        // so the bare collection name is NOT shadowed.
+        let acc_reg = bsl_metadata::Register::builder()
+            .name("Хозрасчетный")
+            .mdo_type(bsl_metadata::MdoType::AccountingRegister)
+            .correspondence(Some(true))
+            .dimensions(vec![bsl_metadata::Dimension::builder()
+                .name("Документы")
+                .balance(Some(false))
+                .build()])
+            .build();
+        let acc_meta = crate::ModuleMetadata {
+            register: Some(std::sync::Arc::new(acc_reg)),
+            ..crate::ModuleMetadata::unknown(bsl_metadata::ModuleType::RecordSetModule)
+        };
+        let acc_summary = extract_call_summary_with_cancellation(
+            &val_tree,
+            &val_bodies,
+            &[],
+            Some(&acc_meta),
+            &mut || {},
+        );
+        assert!(
+            acc_summary
+                .call_edges
+                .iter()
+                .any(|e| matches!(&e.target, CallTarget::ManagerAccess { method_name: None, .. })),
+            "non-balance dimension of correspondence AccountingRegister must not shadow bare manager ref"
+        );
     }
 
     #[test]

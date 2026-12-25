@@ -1989,6 +1989,8 @@ impl GraphState {
         if relevant.iter().any(|e| {
             e.kind == ChangeKind::SubtreeRemoved
                 || entry_is_config_file(e)
+                || self.is_workspace_config_path(&e.raw)
+                || self.is_workspace_config_path(&e.canonical)
                 || bsl_metadata::source_layout::is_configuration_descriptor_path(&e.raw)
                 || bsl_metadata::source_layout::is_configuration_descriptor_path(&e.canonical)
         }) {
@@ -2027,7 +2029,9 @@ impl GraphState {
                 return;
             };
             match stdx::read_gate::read_aliased(&entry.canonical, &entry.raw) {
-                Ok(bytes) => updates.push((key, Some(*blake3::hash(&bytes).as_bytes()))),
+                Ok(bytes) => {
+                    updates.push((key, Some(super::scan::hash_of_read(&entry.canonical, &bytes))))
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     updates.push((key, None));
                 }

@@ -125,6 +125,31 @@ mod tests {
     }
 
     #[test]
+    fn test_predicate_tails_chain_without_a_parse_error() {
+        let code = r#"
+Процедура Тест()
+    ТекстВалюты = "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т
+        |ГДЕ Т.ПометкаУдаления = ИСТИНА В (ВЫБРАТЬ ПЕРВЫЕ 1 ИСТИНА КАК П ИЗ Справочник.Валюты КАК В1)";
+    ТекстВыбора = "ВЫБРАТЬ ВЫБОР КОГДА Х.Ссылка <> ИСТИНА В (ВЫБРАТЬ ПЕРВЫЕ 1 ИСТИНА КАК П ИЗ Справочник.Валюты КАК В1)
+        |ТОГДА ИСТИНА КОНЕЦ КАК Поле ИЗ Справочник.Валюты КАК Х";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(code, DiagnosticCode::QueryParseError, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_a_really_broken_condition_remainder_is_still_reported() {
+        let code = r#"
+Процедура Тест()
+    Запрос = "ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код = 1 2";
+КонецПроцедуры
+"#;
+        let diagnostics =
+            crate::test_utils::check_diagnostics_for(code, DiagnosticCode::QueryParseError);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[test]
     fn test_incomplete_where() {
         let code = r#"
 Процедура Тест()
@@ -548,5 +573,48 @@ mod tests {
 КонецПроцедуры
 "#;
         check_diagnostics_snapshot_for(code, DiagnosticCode::QueryParseError, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn a_search_for_the_drop_keyword_is_not_a_broken_query() {
+        let code = r#"
+Процедура Тест(ТекстЗапроса)
+    Позиция = СтрНайти(ТекстЗапроса, "УНИЧТОЖИТЬ");
+    Позиция2 = СтрНайти(ТекстЗапроса, "УНИЧТОЖИТЬ // ВТ; конец");
+    Запрос.Текст = "УНИЧТОЖИТЬ ВТ_Заезды ВТ_Выезды";
+    Запрос2.Текст = "УНИЧТОЖИТЬ (ВТ)";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::QueryParseError,
+            expect![[r#"
+            QueryParseError @ 5:42..5:51
+              message: Не разобран остаток текста запроса
+              severity: Warning
+            QueryParseError @ 6:33..6:34
+              message: Ожидалось имя таблицы после 'УНИЧТОЖИТЬ' / 'DROP'
+              severity: Warning
+            QueryParseError @ 6:34..6:37
+              message: Не разобран остаток текста запроса
+              severity: Warning"#]],
+        );
+    }
+
+    #[test]
+    fn a_field_name_holding_a_keyword_does_not_hide_the_error() {
+        let code = r#"
+Процедура Тест()
+    Запрос.Текст = "ВЫБРАТЬ Организация, ИЗ Справочник.Договоры";
+КонецПроцедуры
+"#;
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::QueryParseError,
+            expect![[r#"
+                QueryParseError @ 3:42..3:42
+                  message: Пропущен элемент списка
+                  severity: Warning"#]],
+        );
     }
 }

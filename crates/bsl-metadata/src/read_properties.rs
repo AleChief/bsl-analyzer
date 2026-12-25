@@ -114,6 +114,9 @@ pub struct ObjectReadProperties {
     pub code_allowed_length: Option<String>,
     pub periodicity: Option<String>,
     pub write_mode: Option<String>,
+    /// Only a document has it, so other kinds keep their card without the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posting: Option<String>,
     pub characteristic_value_type: Option<AttributeType>,
     pub exchange_plan_content: Option<Vec<crate::source_content::ExchangePlanItem>>,
     pub exchange_plan_content_complete: bool,
@@ -159,9 +162,10 @@ impl ObjectReadProperties {
             code_allowed_length,
             periodicity,
             write_mode,
+            posting,
             characteristic_value_type
         );
-        if overlay.synonym.is_some() {
+        if overlay.synonym.is_some() || overlay.synonym_complete == Some(false) {
             self.synonym_complete = overlay.synonym_complete;
         }
         if let Some(items) = &overlay.exchange_plan_content {
@@ -223,6 +227,8 @@ impl ObjectReadProperties {
                 if member.synonym.is_some() {
                     base.synonym.clone_from(&member.synonym);
                     base.synonym_complete = member.synonym_complete;
+                } else if member.synonym_complete == Some(false) {
+                    base.synonym_complete = Some(false);
                 }
                 if member.use_mode.is_some() {
                     base.use_mode.clone_from(&member.use_mode);
@@ -276,6 +282,7 @@ impl ObjectReadProperties {
                 &self.code_allowed_length,
                 &self.periodicity,
                 &self.write_mode,
+                &self.posting,
             ]
             .iter()
             .map(|value| value.as_ref().map_or(0, String::capacity))

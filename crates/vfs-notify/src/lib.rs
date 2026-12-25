@@ -12,7 +12,7 @@ use std::{
 use crossbeam_channel::{
     bounded, select, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError,
 };
-use notify::{Config, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKind, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 use paths::{AbsPath, AbsPathBuf, Utf8PathBuf};
 use rustc_hash::{FxHashMap, FxHashSet};
 use stdx::read_gate::{self, Wait};
@@ -120,7 +120,270 @@ type NotifyEvent = notify::Result<notify::Event>;
 /// it, so a dropped watcher must take every record with it.
 struct WatchState {
     watcher: RecommendedWatcher,
-    registered: FxHashMap<PathBuf, RecursiveMode>,
+    registered: std::collections::BTreeMap<PathBuf, RecursiveMode>,
+    /// Canonical target recorded when each path was watched on macOS, so retargeting a
+    /// symlink can still unwatch the previous canonical FSEvents key and events reported
+    /// under one alias spelling can be mapped back to sibling watched spellings.
+    #[cfg(target_os = "macos")]
+    canonical_at_watch: FxHashMap<PathBuf, PathBuf>,
+    /// Ancestor directories watched recursively on macOS after consolidating sibling
+    /// watches to stay within `notify 9`'s `RLIMIT_NOFILE / 12` FSEvents path budget.
+    #[cfg(target_os = "macos")]
+    consolidated_roots: FxHashSet<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+enum WatchRecordResult {
+    Watched(Vec<PathBuf>),
+    BudgetExhausted(Vec<PathBuf>),
+    Gone,
+    Failed,
+}
+
+impl WatchState {
+    fn new(watcher: RecommendedWatcher) -> Self {
+        Self {
+            watcher,
+            registered: std::collections::BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            canonical_at_watch: FxHashMap::default(),
+            #[cfg(target_os = "macos")]
+            consolidated_roots: FxHashSet::default(),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn watch_and_record(&mut self, target: PathBuf, mode: RecursiveMode) {
+        match self.watcher.watch(&target, mode) {
+            Ok(()) => {
+                self.registered.insert(target, mode);
+            }
+            Err(err) => {
+                log_notify_error::<()>(Err(err));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn watch_and_record(
+        &mut self,
+        target: PathBuf,
+        mode: RecursiveMode,
+        has_exclusion_below: impl Fn(&Path) -> bool,
+        log_budget_error: bool,
+    ) -> WatchRecordResult {
+        if mode == RecursiveMode::NonRecursive {
+            if let Ok(canon) = fs::canonicalize(&target) {
+                // `notify 9` keys FSEvents watches by canonical path and replaces
+                // `is_recursive` on re-watch; avoid downgrading a co-canonical recursive
+                // watch via a *different* non-recursive sibling alias (`other != &target`).
+                // Self-downgrade (`other == &target`) must still reach the backend so a
+                // newly narrowed root stops watching excluded subtrees.
+                let already_recursive = self.canonical_at_watch.iter().any(|(other, c)| {
+                    other != &target
+                        && c == &canon
+                        && self.registered.get(other) == Some(&RecursiveMode::Recursive)
+                        && fs::canonicalize(other).ok().as_deref() == Some(canon.as_path())
+                });
+                if already_recursive {
+                    self.canonical_at_watch.insert(target.clone(), canon);
+                    self.registered.insert(target, mode);
+                    return WatchRecordResult::Watched(Vec::new());
+                }
+            }
+        }
+        match self.watcher.watch(&target, mode) {
+            Ok(()) => {
+                if let Ok(canon) = fs::canonicalize(&target) {
+                    self.canonical_at_watch.insert(target.clone(), canon);
+                }
+                self.registered.insert(target, mode);
+                WatchRecordResult::Watched(Vec::new())
+            }
+            Err(err) if matches!(err.kind, notify::ErrorKind::MaxFilesWatch) => {
+                match self.consolidate_macos_watch(&target, mode, has_exclusion_below) {
+                    Ok(displaced) => WatchRecordResult::Watched(displaced),
+                    Err(displaced) => {
+                        if log_budget_error {
+                            log_notify_error::<()>(Err(err));
+                        }
+                        WatchRecordResult::BudgetExhausted(displaced)
+                    }
+                }
+            }
+            Err(err) => {
+                // `notify 9`'s FSEvents backend reports `ErrorKind::PathNotFound` for
+                // `!path.exists()`, which conflates `NotFound` with `PermissionDenied`.
+                // Probe disk directly so only a provably absent path counts as `Gone`.
+                if fs::metadata(&target)
+                    .is_err_and(|io_err| NotifyActor::is_not_found_or_eloop(&io_err))
+                {
+                    WatchRecordResult::Gone
+                } else {
+                    if log_budget_error {
+                        log_notify_error::<()>(Err(err));
+                    }
+                    WatchRecordResult::Failed
+                }
+            }
+        }
+    }
+
+    /// Collapse sibling macOS FSEvents watches under their deepest safe common ancestor
+    /// when `notify 9`'s `fsevents_path_budget` (`RLIMIT_NOFILE / 12`) refuses another
+    /// root. Skips ancestors with hard exclusions below them, only consolidates children
+    /// reached without traversing symlinks and without live sibling aliases (so alias
+    /// spellings are never lost), and returns any lower-level displaced children not
+    /// covered by the eventually watched ancestor.
+    #[cfg(target_os = "macos")]
+    fn consolidate_macos_watch(
+        &mut self,
+        target: &Path,
+        mode: RecursiveMode,
+        has_exclusion_below: impl Fn(&Path) -> bool,
+    ) -> Result<Vec<PathBuf>, Vec<PathBuf>> {
+        let Ok(target_canon) = fs::canonicalize(target) else { return Err(Vec::new()) };
+        let mut candidate = target.parent();
+        let mut removed_children: Vec<PathBuf> = Vec::new();
+        while let Some(ancestor) = candidate {
+            if !ancestor.is_dir() || has_exclusion_below(ancestor) {
+                candidate = ancestor.parent();
+                continue;
+            }
+            let Ok(ancestor_canon) = fs::canonicalize(ancestor) else {
+                candidate = ancestor.parent();
+                continue;
+            };
+            let target_covered_by_ancestor = target
+                .strip_prefix(ancestor)
+                .ok()
+                .is_some_and(|rel| ancestor_canon.join(rel) == target_canon);
+            if target_covered_by_ancestor && self.consolidated_roots.contains(ancestor) {
+                removed_children.retain(|p| {
+                    !p.strip_prefix(ancestor).ok().is_some_and(|rel| {
+                        fs::canonicalize(p).ok().is_some_and(|c| ancestor_canon.join(rel) == c)
+                    })
+                });
+                return Ok(removed_children);
+            }
+            let children: Vec<PathBuf> = self
+                .registered
+                .range::<Path, _>((std::ops::Bound::Included(ancestor), std::ops::Bound::Unbounded))
+                .take_while(|(p, _)| p.starts_with(ancestor))
+                .filter(|(p, _)| {
+                    p.strip_prefix(ancestor).ok().is_some_and(|rel| {
+                        self.canonical_at_watch.get(*p).is_some_and(|c| {
+                            ancestor_canon.join(rel) == *c
+                                && !self
+                                    .canonical_at_watch
+                                    .iter()
+                                    .any(|(other, other_c)| other != *p && other_c == c)
+                        })
+                    })
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            let enough_slots =
+                if target_covered_by_ancestor { !children.is_empty() } else { children.len() >= 2 };
+            if enough_slots {
+                for child in &children {
+                    let _ = self.unwatch_macos_entry(child);
+                    self.registered.remove(child);
+                    self.consolidated_roots.remove(child);
+                    removed_children.push(child.clone());
+                }
+                if self.watcher.watch(ancestor, RecursiveMode::Recursive).is_ok() {
+                    self.canonical_at_watch.insert(ancestor.to_path_buf(), ancestor_canon.clone());
+                    self.registered.insert(ancestor.to_path_buf(), RecursiveMode::Recursive);
+                    self.consolidated_roots.insert(ancestor.to_path_buf());
+                    // Drop any displaced children actually covered by `ancestor`; retain any
+                    // displaced from a lower symlinked ancestor so the caller re-queues them.
+                    removed_children.retain(|p| {
+                        !p.strip_prefix(ancestor).ok().is_some_and(|rel| {
+                            fs::canonicalize(p).ok().is_some_and(|c| ancestor_canon.join(rel) == c)
+                        })
+                    });
+                    if target_covered_by_ancestor {
+                        return Ok(removed_children);
+                    }
+                    // Freed slots by consolidating real-path siblings; retry watching the
+                    // symlink target directly so its alias spelling stays intact.
+                    if self.watcher.watch(target, mode).is_ok() {
+                        self.canonical_at_watch.insert(target.to_path_buf(), target_canon);
+                        self.registered.insert(target.to_path_buf(), mode);
+                        return Ok(removed_children);
+                    }
+                    return Err(removed_children);
+                }
+            }
+            candidate = ancestor.parent();
+        }
+        Err(removed_children)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn unwatch_macos_entry(&mut self, target: &Path) -> notify::Result<()> {
+        let Some(old_canon) = self.canonical_at_watch.remove(target) else {
+            if !self.registered.contains_key(target) {
+                return Ok(());
+            }
+            return self.watcher.unwatch(target);
+        };
+        // Checked BEFORE unwatching: if another live registration shares this
+        // canonical FSEvents key, unwatching `target` (even after deletion, via
+        // `reported_path`) would strip the surviving alias. Re-anchor FSEvents on the
+        // surviving spelling instead, preferring a Recursive peer if one exists.
+        let mut stale_peers = Vec::new();
+        let mut live_survivor: Option<(PathBuf, RecursiveMode)> = None;
+        for (p, canon) in &self.canonical_at_watch {
+            if canon == &old_canon {
+                if fs::canonicalize(p).ok().as_deref() == Some(old_canon.as_path()) {
+                    let mode =
+                        self.registered.get(p).copied().unwrap_or(RecursiveMode::NonRecursive);
+                    if live_survivor.as_ref().is_none_or(|(_, prev)| {
+                        *prev != RecursiveMode::Recursive && mode == RecursiveMode::Recursive
+                    }) {
+                        live_survivor = Some((p.clone(), mode));
+                    }
+                } else {
+                    stale_peers.push(p.clone());
+                }
+            }
+        }
+        if let Some((survivor, mode)) = live_survivor {
+            let _ = self.watcher.watch(&survivor, mode);
+            return Ok(());
+        }
+        for stale in stale_peers {
+            self.canonical_at_watch.remove(&stale);
+            self.registered.remove(&stale);
+        }
+        if fs::symlink_metadata(target).is_ok()
+            && fs::canonicalize(target).ok().as_deref() != Some(old_canon.as_path())
+        {
+            // Avoid calling `unwatch(target)` while `target` resolves elsewhere, and
+            // avoid calling `unwatch(&old_canon)` if `old_canon` itself now resolves
+            // to another live directory (e.g. a symlink replacing the old directory).
+            let old_canon_repointed =
+                fs::canonicalize(&old_canon).is_ok_and(|resolved| resolved != old_canon);
+            if !old_canon_repointed {
+                return self.watcher.unwatch(&old_canon);
+            }
+            return Ok(());
+        }
+        self.watcher.unwatch(target)
+    }
+
+    fn unwatch_and_remove(&mut self, target: &Path) {
+        #[cfg(target_os = "macos")]
+        let result = self.unwatch_macos_entry(target);
+        #[cfg(not(target_os = "macos"))]
+        let result = self.watcher.unwatch(target);
+        log_notify_error(result);
+        self.registered.remove(target);
+        #[cfg(target_os = "macos")]
+        self.consolidated_roots.remove(target);
+    }
 }
 
 struct NotifyActor {
@@ -128,6 +391,19 @@ struct NotifyActor {
     shutdown: Arc<AtomicBool>,
     watched_file_entries: FxHashSet<AbsPathBuf>,
     watched_only_file_entries: FxHashSet<AbsPathBuf>,
+    /// Case-insensitive filename index keyed by parent directory so `is_watched_only_file`
+    /// stays O(1) with zero allocation on miss for ordinary `.bsl` events.
+    watched_only_ci_by_parent: FxHashMap<PathBuf, Vec<String>>,
+    /// Explicitly configured sibling search parent directories watched non-recursively
+    /// for newly created or moved EDT sibling projects.
+    watched_only_dirs: FxHashSet<AbsPathBuf>,
+    /// Exact watch-only manifest paths discovered dynamically for newly appeared
+    /// sibling directories under `watched_only_dirs` so stepwise creation
+    /// (`mkdir ext` → `mkdir DT-INF` → `write PROJECT.PMF`) is observed without
+    /// recursive walks.
+    dynamic_watch_only_entries: RefCell<FxHashSet<AbsPathBuf>>,
+    dynamic_watch_only_ci_by_parent: RefCell<FxHashMap<PathBuf, Vec<String>>>,
+    dynamic_watch_only_dirs: RefCell<FxHashSet<AbsPathBuf>>,
     watched_dir_entries: Vec<loader::Directories>,
     /// Behind a `RefCell` because registration happens from inside the scan, where
     /// the actor is borrowed immutably by the closures reporting progress — and
@@ -151,6 +427,15 @@ struct NotifyActor {
     deferred_invalidations: RefCell<FxHashSet<AbsPathBuf>>,
     /// Source roots registered on this actor's behalf for the active config.
     owned_roots: RefCell<FxHashSet<AbsPathBuf>>,
+    /// Logical watch paths refused on macOS with `ErrorKind::MaxFilesWatch` when no
+    /// local consolidation could free slots. Stored as logical paths (not resolved parent
+    /// directories or old modes) so retry re-evaluates `watch_target` and exclusions fresh.
+    #[cfg(target_os = "macos")]
+    pending_budget_paths: RefCell<FxHashSet<PathBuf>>,
+    #[cfg(target_os = "macos")]
+    budget_retry_delay: std::cell::Cell<Duration>,
+    #[cfg(target_os = "macos")]
+    budget_retry_at: std::cell::Cell<Option<Instant>>,
 }
 
 #[derive(Debug)]
@@ -183,6 +468,12 @@ enum EventPathAction {
     DeleteSubtree,
 }
 
+/// The events the loader asks for. The default set also reports every file and directory
+/// being opened on Linux, so loading a workspace would report itself.
+fn watcher_config() -> Config {
+    Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+}
+
 impl NotifyActor {
     fn new(sender: loader::Sender, shutdown: Arc<AtomicBool>) -> NotifyActor {
         NotifyActor {
@@ -191,12 +482,23 @@ impl NotifyActor {
             watched_dir_entries: Vec::new(),
             watched_file_entries: FxHashSet::default(),
             watched_only_file_entries: FxHashSet::default(),
+            watched_only_ci_by_parent: FxHashMap::default(),
+            watched_only_dirs: FxHashSet::default(),
+            dynamic_watch_only_entries: RefCell::default(),
+            dynamic_watch_only_ci_by_parent: RefCell::default(),
+            dynamic_watch_only_dirs: RefCell::default(),
             watcher: None,
             deferred_events: RefCell::default(),
             deferred_removed_subtrees: RefCell::default(),
             deferred_appeared: RefCell::default(),
             deferred_invalidations: RefCell::default(),
             owned_roots: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            pending_budget_paths: RefCell::default(),
+            #[cfg(target_os = "macos")]
+            budget_retry_delay: std::cell::Cell::new(RESUME_POLL),
+            #[cfg(target_os = "macos")]
+            budget_retry_at: std::cell::Cell::new(None),
         }
     }
 
@@ -204,6 +506,100 @@ impl NotifyActor {
         !self.deferred_events.borrow().is_empty()
             || !self.deferred_removed_subtrees.borrow().is_empty()
             || !self.deferred_invalidations.borrow().is_empty()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn queue_pending_macos_path(&self, path: PathBuf) {
+        self.pending_budget_paths.borrow_mut().insert(path);
+        if self.budget_retry_at.get().is_none() {
+            self.budget_retry_at.set(Some(Instant::now() + self.budget_retry_delay.get()));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn queue_pending_macos_dir(&self, dir: &Path) {
+        for file in self
+            .watched_file_entries
+            .iter()
+            .chain(&self.watched_only_file_entries)
+            .chain(self.dynamic_watch_only_entries.borrow().iter())
+        {
+            let p: &Path = file.as_ref();
+            if p.starts_with(dir) {
+                self.queue_pending_macos_path(p.to_path_buf());
+            }
+        }
+        for wdir in
+            self.watched_only_dirs.iter().chain(self.dynamic_watch_only_dirs.borrow().iter())
+        {
+            let p: &Path = wdir.as_ref();
+            if p.starts_with(dir) {
+                self.queue_pending_macos_path(p.to_path_buf());
+            }
+        }
+        for entry in &self.watched_dir_entries {
+            for inc in &entry.include {
+                let p: &Path = inc.as_ref();
+                if p.starts_with(dir) {
+                    self.queue_pending_macos_path(p.to_path_buf());
+                }
+            }
+        }
+        if self.logical_path_is_requested(dir) {
+            self.queue_pending_macos_path(dir.to_path_buf());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn logical_path_is_requested(&self, path: &Path) -> bool {
+        if self.is_hard_excluded(path) {
+            return false;
+        }
+        let Some(abs) = Utf8PathBuf::from_path_buf(path.to_path_buf())
+            .ok()
+            .and_then(|p| AbsPathBuf::try_from(p).ok())
+        else {
+            return false;
+        };
+        self.watched_file_entries.contains(&abs)
+            || self.watched_only_file_entries.contains(&abs)
+            || self.dynamic_watch_only_entries.borrow().contains(&abs)
+            || self.watched_only_dirs.contains(&abs)
+            || self.dynamic_watch_only_dirs.borrow().contains(&abs)
+            || self.takes_dir(&abs)
+            || !self.include_roots_below(&abs).is_empty()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn retry_pending_macos_watches(&self) {
+        if self.pending_budget_paths.borrow().is_empty() {
+            self.budget_retry_at.set(None);
+            self.budget_retry_delay.set(RESUME_POLL);
+            return;
+        }
+        let mut pending: Vec<PathBuf> = self.pending_budget_paths.borrow_mut().drain().collect();
+        pending.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+        let mut any_recovered = false;
+        for path in pending {
+            if !self.logical_path_is_requested(&path) {
+                continue;
+            }
+            let ok = self.watch_visiting_inner(&path, &mut FxHashSet::default(), false);
+            if ok && !self.pending_budget_paths.borrow().contains(&path) {
+                any_recovered = true;
+            }
+        }
+        if any_recovered {
+            self.send(loader::Message::RescanRequired);
+        }
+        if self.pending_budget_paths.borrow().is_empty() {
+            self.budget_retry_delay.set(RESUME_POLL);
+            self.budget_retry_at.set(None);
+        } else {
+            let next_delay = (self.budget_retry_delay.get() * 2).min(Duration::from_secs(5));
+            self.budget_retry_delay.set(next_delay);
+            self.budget_retry_at.set(Some(Instant::now() + next_delay));
+        }
     }
 
     /// Whether a fresh event path is an ancestor of, or equal to, a still-deferred path, or
@@ -237,9 +633,14 @@ impl NotifyActor {
     }
 
     fn next_event(&self, receiver: &Receiver<Message>) -> Option<Event> {
-        // A timeout exists only while something is deferred: nothing else tells the loader
-        // that a pause ended, and an idle loader must keep blocking rather than tick.
+        // A timeout exists only while something is deferred or awaiting macOS FSEvents
+        // budget backoff: an idle loader keeps blocking rather than ticking.
         let poll = self.deferred_pending().then_some(RESUME_POLL);
+        #[cfg(target_os = "macos")]
+        let poll = self.budget_retry_at.get().map_or(poll, |at| {
+            let rem = at.saturating_duration_since(Instant::now());
+            Some(poll.map_or(rem, |d| d.min(rem)))
+        });
         let Some((_, watcher_receiver)) = &self.watcher else {
             return match poll {
                 None => receiver.recv().ok().map(Event::Message),
@@ -270,9 +671,9 @@ impl NotifyActor {
         let cancelled = || self.shutdown.load(Ordering::Relaxed);
         for entry in &config.load {
             let paths: Vec<&AbsPathBuf> = match entry {
-                loader::Entry::Files(files) | loader::Entry::WatchOnlyFiles(files) => {
-                    files.iter().collect()
-                }
+                loader::Entry::Files(files)
+                | loader::Entry::WatchOnlyFiles(files)
+                | loader::Entry::WatchOnlyDirs(files) => files.iter().collect(),
                 loader::Entry::Directories(dirs) => dirs.include.iter().collect(),
             };
             for path in paths {
@@ -345,17 +746,28 @@ impl NotifyActor {
         while let Some(event) = self.next_event(&inbox) {
             tracing::debug!(?event, "vfs-notify event");
             // Events keep the receiver busy, so an inactivity timeout would never fire under
-            // a continuous stream. Check on elapsed time as well as on Idle.
-            if self.deferred_pending()
-                && (matches!(event, Event::Idle) || last_deferred_check.elapsed() >= RESUME_POLL)
-            {
-                self.flush_deferred();
-                last_deferred_check = Instant::now();
+            // a continuous stream. Check on elapsed time for non-Idle events; Idle runs once
+            // in its match arm below.
+            if !matches!(event, Event::Idle) {
+                if self.deferred_pending() && last_deferred_check.elapsed() >= RESUME_POLL {
+                    self.flush_deferred();
+                    last_deferred_check = Instant::now();
+                }
+                #[cfg(target_os = "macos")]
+                if self.budget_retry_at.get().is_some_and(|at| Instant::now() >= at) {
+                    self.retry_pending_macos_watches();
+                }
             }
             match event {
                 Event::Idle => {
-                    self.flush_deferred();
-                    last_deferred_check = Instant::now();
+                    if self.deferred_pending() {
+                        self.flush_deferred();
+                        last_deferred_check = Instant::now();
+                    }
+                    #[cfg(target_os = "macos")]
+                    if self.budget_retry_at.get().is_some_and(|at| Instant::now() >= at) {
+                        self.retry_pending_macos_watches();
+                    }
                 }
                 Event::Message(msg) => match msg {
                     Message::Config(config) => {
@@ -379,11 +791,10 @@ impl NotifyActor {
                                 move |event| {
                                     _ = watcher_sender.send(event);
                                 },
-                                Config::default(),
+                                watcher_config(),
                             ));
                             self.watcher = watcher.map(|it| {
-                                let state =
-                                    WatchState { watcher: it, registered: FxHashMap::default() };
+                                let state = WatchState::new(it);
                                 (RefCell::new(state), watcher_receiver)
                             });
                         }
@@ -432,6 +843,17 @@ impl NotifyActor {
                         self.watched_dir_entries.clear();
                         self.watched_file_entries.clear();
                         self.watched_only_file_entries.clear();
+                        self.watched_only_dirs.clear();
+                        self.watched_only_ci_by_parent.clear();
+                        self.dynamic_watch_only_entries.borrow_mut().clear();
+                        self.dynamic_watch_only_ci_by_parent.borrow_mut().clear();
+                        self.dynamic_watch_only_dirs.borrow_mut().clear();
+                        #[cfg(target_os = "macos")]
+                        {
+                            self.pending_budget_paths.borrow_mut().clear();
+                            self.budget_retry_delay.set(RESUME_POLL);
+                            self.budget_retry_at.set(None);
+                        }
                         for (i, entry) in config.load.iter().enumerate() {
                             if !config.watch.contains(&i) {
                                 continue;
@@ -441,7 +863,16 @@ impl NotifyActor {
                                     self.watched_file_entries.extend(files.iter().cloned())
                                 }
                                 loader::Entry::WatchOnlyFiles(files) => {
-                                    self.watched_only_file_entries.extend(files.iter().cloned())
+                                    for file in files {
+                                        self.watched_only_file_entries.insert(file.clone());
+                                        insert_ci_parent_index(
+                                            &mut self.watched_only_ci_by_parent,
+                                            file,
+                                        );
+                                    }
+                                }
+                                loader::Entry::WatchOnlyDirs(dirs) => {
+                                    self.watched_only_dirs.extend(dirs.iter().cloned())
                                 }
                                 loader::Entry::Directories(dirs) => {
                                     self.watched_dir_entries.push(dirs.clone())
@@ -590,6 +1021,13 @@ impl NotifyActor {
                             event.kind,
                             EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                         ) {
+                            if matches!(
+                                event.kind,
+                                EventKind::Modify(notify::event::ModifyKind::Name(_))
+                                    | EventKind::Remove(_)
+                            ) {
+                                self.rearm_replaced_symlink_watches(&event.paths);
+                            }
                             let appeared = matches!(
                                 event.kind,
                                 EventKind::Create(_)
@@ -606,9 +1044,54 @@ impl NotifyActor {
         }
     }
 
+    /// On macOS, `notify 9`'s FSEvents backend keys watches by canonical path and reports
+    /// events using the last watched spelling for that canonical directory. When two
+    /// watched spellings (e.g. `real` and `alias -> real`) share one canonical directory,
+    /// fan out each event path across all sibling spellings so exact-file watchers on
+    /// earlier spellings still match.
+    #[cfg(target_os = "macos")]
+    fn expand_macos_canonical_aliases(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+        let Some((state, _)) = &self.watcher else { return paths };
+        let state = state.borrow();
+        if state.canonical_at_watch.len() < 2 {
+            return paths;
+        }
+        let mut expanded = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut extra = Vec::new();
+            for (watched, canon) in &state.canonical_at_watch {
+                let matched = path
+                    .strip_prefix(watched)
+                    .map(|rel| (rel, true))
+                    .or_else(|_| path.strip_prefix(canon).map(|rel| (rel, false)));
+                if let Ok((rel, matched_watched)) = matched {
+                    for (sibling, sibling_canon) in &state.canonical_at_watch {
+                        if sibling_canon == canon && (!matched_watched || sibling != watched) {
+                            let aliased = sibling.join(rel);
+                            if aliased != path && !extra.contains(&aliased) {
+                                extra.push(aliased);
+                            }
+                        }
+                    }
+                }
+            }
+            if !expanded.contains(&path) {
+                expanded.push(path);
+            }
+            for aliased in extra {
+                if !expanded.contains(&aliased) {
+                    expanded.push(aliased);
+                }
+            }
+        }
+        expanded
+    }
+
     /// Turn the paths of one file-system event into loader messages. The single place event
     /// paths are read, so a deferred path re-enters here exactly as a live one does.
     fn process_event_paths(&self, paths: Vec<PathBuf>, appeared: bool) {
+        #[cfg(target_os = "macos")]
+        let paths = self.expand_macos_canonical_aliases(paths);
         if self.deferred_pending() {
             let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
             if refs.iter().any(|path| !read_gate::is_paused(path))
@@ -651,6 +1134,32 @@ impl NotifyActor {
                     // stood there all along must not re-read it.
                     if appeared {
                         self.scan_appeared_dir(&path);
+                        // An empty priority extension directory (`cfe`, `Расширения`) created
+                        // inside an already-watched include root (e.g. flat EDT `root/src/cfe`
+                        // or flat Designer `root/cfe`) emits no file events from `scan_appeared_dir`,
+                        // yet switches extension auto-discovery priority.
+                        let plain: &Path = path.as_ref();
+                        let name = plain.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let is_root_priority_dir = is_priority_container_dir_name(name)
+                            && plain.parent().is_some_and(|parent| {
+                                self.watched_dir_entries
+                                    .iter()
+                                    .any(|d| d.include.iter().any(|inc| inc.as_path() == parent))
+                                    || ((name.eq_ignore_ascii_case("cfe")
+                                        || is_external_container_dir_name(name))
+                                        && parent
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+                                        && parent.parent().is_some_and(|gp| {
+                                            self.watched_dir_entries.iter().any(|d| {
+                                                d.include.iter().any(|inc| inc.as_path() == gp)
+                                            })
+                                        }))
+                            });
+                        if is_root_priority_dir {
+                            watch_only_files.push(path);
+                        }
                     }
                 }
                 EventPathAction::LoadContent => match read_or_defer(&path) {
@@ -688,9 +1197,537 @@ impl NotifyActor {
                         self.deferred_removed_subtrees.borrow_mut().insert(path);
                         continue;
                     }
+                    let name = plain.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    let is_root_priority_dir = matches!(name, "cfe" | "Расширения")
+                        && plain.parent().is_some_and(|parent| {
+                            self.watched_dir_entries
+                                .iter()
+                                .any(|d| d.include.iter().any(|inc| inc.as_path() == parent))
+                                || (name == "cfe"
+                                    && parent
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .is_some_and(|n| n.eq_ignore_ascii_case("src"))
+                                    && parent.parent().is_some_and(|gp| {
+                                        self.watched_dir_entries.iter().any(|d| {
+                                            d.include.iter().any(|inc| inc.as_path() == gp)
+                                        })
+                                    }))
+                        });
+                    if is_root_priority_dir {
+                        watch_only_files.push(path.clone());
+                    }
                     removed_recursive.push(path);
                 }
-                EventPathAction::Ignore => {}
+                EventPathAction::Ignore => {
+                    let plain: &Path = path.as_ref();
+                    if appeared && plain.is_dir() {
+                        if read_gate::is_paused(plain) {
+                            self.deferred_events.borrow_mut().insert(path.clone());
+                            self.deferred_appeared.borrow_mut().insert(path);
+                            continue;
+                        }
+                        let mut matched_exact = false;
+                        let mut to_watch_and_probe: Vec<PathBuf> = Vec::new();
+                        let mut to_add_dynamic: Vec<AbsPathBuf> = Vec::new();
+                        let mut paused_target = false;
+                        for entry in self
+                            .watched_only_file_entries
+                            .iter()
+                            .chain(self.dynamic_watch_only_entries.borrow().iter())
+                        {
+                            let entry_path: &Path = entry.as_ref();
+                            let Some(target_file) =
+                                resolve_entry_under_appeared_dir(entry_path, plain)
+                            else {
+                                continue;
+                            };
+                            if self.is_hard_excluded(plain) || self.is_hard_excluded(&target_file) {
+                                continue;
+                            }
+                            matched_exact = true;
+                            if read_gate::is_paused(&target_file) {
+                                paused_target = true;
+                                continue;
+                            }
+                            if target_file != entry_path {
+                                if let Some(abs) = Utf8PathBuf::from_path_buf(target_file.clone())
+                                    .ok()
+                                    .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                {
+                                    to_add_dynamic.push(abs);
+                                }
+                            }
+                            to_watch_and_probe.push(target_file);
+                        }
+                        if paused_target {
+                            self.deferred_events.borrow_mut().insert(path.clone());
+                            self.deferred_appeared.borrow_mut().insert(path.clone());
+                        }
+                        if !to_add_dynamic.is_empty() {
+                            for abs in to_add_dynamic {
+                                self.insert_dynamic_watch_only(abs);
+                            }
+                        }
+                        // Arm watches FIRST, then probe `is_file()` so there is no TOCTOU
+                        // window between probing an empty directory and arming its watch.
+                        for target_file in to_watch_and_probe {
+                            self.watch(&target_file);
+                            if target_file.is_file() {
+                                if let Some(abs) = Utf8PathBuf::from_path_buf(target_file)
+                                    .ok()
+                                    .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                {
+                                    watch_only_files.push(abs);
+                                }
+                            }
+                        }
+                        // Priority extension directories (`cfe`, `Расширения`, `src/cfe`)
+                        // appearing directly under a `WatchOnlyDirs` parent switch auto-discovery
+                        // mode between sibling `Base-Project` and priority `cfe` folders — even
+                        // when `[source].exclude` names the priority dir (auto_discover_extensions
+                        // checks `root.join(parent).is_dir()` first).
+                        let name = plain.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let parent_is_sibling_search_dir = plain.parent().is_some_and(|parent| {
+                            self.watched_only_dirs.iter().any(|d| d.as_path() == parent)
+                        });
+                        let parent_is_any_watched_only_dir = parent_is_sibling_search_dir
+                            || plain.parent().is_some_and(|parent| {
+                                self.dynamic_watch_only_dirs
+                                    .borrow()
+                                    .iter()
+                                    .any(|d| d.as_path() == parent)
+                            });
+                        if parent_is_any_watched_only_dir {
+                            let is_priority_dir =
+                                parent_is_sibling_search_dir && is_priority_ext_dir_name(name);
+                            let is_external_container_dir = is_external_container_dir_name(name);
+                            if is_priority_dir {
+                                watch_only_files.push(path.clone());
+                            } else if is_external_container_dir {
+                                // Always notify on creation of a conventional external container
+                                // (`epf`, `erf`, `src/epf`, `src/erf`), even when excluded:
+                                // `auto_discover_externals` picks the first existing directory in
+                                // each family before checking exclusions, so an empty excluded
+                                // `src/epf` shadows `epf`. Only arm watches and read children
+                                // when the directory itself is not excluded.
+                                watch_only_files.push(path.clone());
+                                if !self.is_hard_excluded(plain) {
+                                    self.dynamic_watch_only_dirs.borrow_mut().insert(path.clone());
+                                    self.watch(plain);
+                                    if let Ok(entries) = std::fs::read_dir(plain) {
+                                        for entry in entries.flatten() {
+                                            let child = entry.path();
+                                            if !child.is_dir() || self.is_hard_excluded(&child) {
+                                                continue;
+                                            }
+                                            let child_name = child
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("");
+                                            let is_service = child_name.is_empty()
+                                                || child_name.starts_with('.')
+                                                || matches!(
+                                                    child_name,
+                                                    "target" | "node_modules" | "build"
+                                                );
+                                            if is_service {
+                                                continue;
+                                            }
+                                            if let Some(abs_child) =
+                                                Utf8PathBuf::from_path_buf(child.clone())
+                                                    .ok()
+                                                    .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                            {
+                                                self.arm_external_project_dir(
+                                                    &child,
+                                                    &abs_child,
+                                                    &mut watch_only_files,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if name.eq_ignore_ascii_case("src")
+                                && !self.is_hard_excluded(plain)
+                            {
+                                // Watch newly created `<root>/src` non-recursively so a later
+                                // `mkdir <root>/src/cfe`, `src/epf`, `src/erf`, or
+                                // `<root>/src/ExternalDataProcessors` is observed; probe after
+                                // arming to close creation races.
+                                self.dynamic_watch_only_dirs.borrow_mut().insert(path.clone());
+                                self.watch(plain);
+                                let src_cfe = plain.join("cfe");
+                                if let Some(abs_src_cfe) =
+                                    Utf8PathBuf::from_path_buf(src_cfe.clone())
+                                        .ok()
+                                        .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                {
+                                    self.insert_dynamic_watch_only(abs_src_cfe.clone());
+                                    self.watch(&src_cfe);
+                                    if src_cfe.is_dir() {
+                                        watch_only_files.push(abs_src_cfe);
+                                    }
+                                }
+                                for ext_container in ["epf", "erf"] {
+                                    let dir = plain.join(ext_container);
+                                    if dir.is_dir() {
+                                        if let Some(abs_dir) =
+                                            Utf8PathBuf::from_path_buf(dir.clone())
+                                                .ok()
+                                                .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                        {
+                                            watch_only_files.push(abs_dir.clone());
+                                            if !self.is_hard_excluded(&dir) {
+                                                self.dynamic_watch_only_dirs
+                                                    .borrow_mut()
+                                                    .insert(abs_dir);
+                                                self.watch(&dir);
+                                            }
+                                        }
+                                    }
+                                }
+                                self.arm_edt_external_collections_under(
+                                    plain,
+                                    &mut watch_only_files,
+                                );
+                            }
+                        }
+                        // A brand-new child directory created or moved under a priority extension
+                        // container (`cfe`/`Расширения` in `watched_only_dirs`): watch & probe
+                        // its configuration descriptors so adding `cfe/New/Configuration.xml` or
+                        // `cfe/ExtB/src/Configuration/Configuration.mdo` emits WatchOnly live.
+                        let parent_is_priority_container = plain.parent().is_some_and(|parent| {
+                            self.watched_only_dirs.iter().any(|d| d.as_path() == parent)
+                                && parent
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| matches!(n, "cfe" | "Расширения"))
+                        });
+                        if parent_is_priority_container && !self.is_hard_excluded(plain) {
+                            let is_service_dir = name.is_empty()
+                                || name.starts_with('.')
+                                || matches!(name, "target" | "node_modules" | "build");
+                            if !is_service_dir {
+                                let src_dir = bsl_conventions::find_child_ci_in(
+                                    &bsl_conventions::RealFs,
+                                    plain,
+                                    "src",
+                                )
+                                .unwrap_or_else(|| plain.join("src"));
+                                for probe_root in [plain.to_path_buf(), src_dir] {
+                                    let xml = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        &probe_root,
+                                        bsl_conventions::ConventionalName::ConfigurationXml
+                                            .canonical(),
+                                    )
+                                    .unwrap_or_else(|| {
+                                        probe_root.join(
+                                            bsl_conventions::ConventionalName::ConfigurationXml
+                                                .canonical(),
+                                        )
+                                    });
+                                    let cfg = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        &probe_root,
+                                        bsl_conventions::ConventionalName::Configuration
+                                            .canonical(),
+                                    )
+                                    .unwrap_or_else(|| {
+                                        probe_root.join(
+                                            bsl_conventions::ConventionalName::Configuration
+                                                .canonical(),
+                                        )
+                                    });
+                                    let mdo = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        &cfg,
+                                        bsl_conventions::ConventionalName::ConfigurationMdo
+                                            .canonical(),
+                                    )
+                                    .unwrap_or_else(|| {
+                                        cfg.join(
+                                            bsl_conventions::ConventionalName::ConfigurationMdo
+                                                .canonical(),
+                                        )
+                                    });
+                                    for marker in [xml, mdo] {
+                                        if self.is_hard_excluded(&marker) {
+                                            continue;
+                                        }
+                                        if read_gate::is_paused(&marker) {
+                                            self.deferred_events.borrow_mut().insert(path.clone());
+                                            self.deferred_appeared
+                                                .borrow_mut()
+                                                .insert(path.clone());
+                                            continue;
+                                        }
+                                        if let Some(abs) =
+                                            Utf8PathBuf::from_path_buf(marker.clone())
+                                                .ok()
+                                                .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                        {
+                                            self.insert_dynamic_watch_only(abs.clone());
+                                            self.watch(&marker);
+                                            if marker.is_file() {
+                                                watch_only_files.push(abs);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // A brand-new external project directory created or moved under a watched
+                        // external container (`epf`/`erf` in `watched_only_dirs` or
+                        // `dynamic_watch_only_dirs`): watch it and its `src/` + external
+                        // collections so moving `epf/P` with
+                        // `P/src/ExternalDataProcessors/Tool/Tool.mdo` delivers WatchOnly live.
+                        let parent_is_external_container = plain.parent().is_some_and(|parent| {
+                            (self.watched_only_dirs.iter().any(|d| d.as_path() == parent)
+                                || self
+                                    .dynamic_watch_only_dirs
+                                    .borrow()
+                                    .iter()
+                                    .any(|d| d.as_path() == parent))
+                                && parent
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(is_external_container_dir_name)
+                        });
+                        if parent_is_external_container
+                            && !self.is_hard_excluded(plain)
+                            && !name.is_empty()
+                            && !name.starts_with('.')
+                        {
+                            self.arm_external_project_dir(plain, &path, &mut watch_only_files);
+                        }
+                        // A brand-new object directory created or moved under a watched EDT
+                        // external collection (`ExternalDataProcessors`, `ExternalReports`,
+                        // `ВнешниеОбработки`, `ВнешниеОтчеты`): arm a dynamic watch on
+                        // `<Obj>/<Obj>.mdo` FIRST and probe immediately to close the race.
+                        // Metadata object names like `build`/`target` are legal in 1C.
+                        let parent_is_external_collection = plain.parent().is_some_and(|parent| {
+                            (self.watched_only_dirs.iter().any(|d| d.as_path() == parent)
+                                || self
+                                    .dynamic_watch_only_dirs
+                                    .borrow()
+                                    .iter()
+                                    .any(|d| d.as_path() == parent))
+                                && parent
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(is_external_collection_dir_name)
+                        });
+                        if parent_is_external_collection
+                            && !self.is_hard_excluded(plain)
+                            && !name.is_empty()
+                            && !name.starts_with('.')
+                        {
+                            self.arm_edt_external_object_dir(
+                                plain,
+                                name,
+                                &path,
+                                &mut watch_only_files,
+                            );
+                        }
+                        // A brand-new object directory (`epf/P/Tool`) appearing beside an
+                        // existing Designer `<Name>.xml` (`epf/P/Tool.xml`) inside a watched-only
+                        // directory completes a staged Designer external export: emit WatchOnly
+                        // for the sibling `.xml` so topology reloads live.
+                        if parent_is_any_watched_only_dir
+                            && !self.is_hard_excluded(plain)
+                            && !name.is_empty()
+                            && !name.starts_with('.')
+                        {
+                            if let Some(parent) = plain.parent() {
+                                let names = bsl_conventions::DirTree::child_names(
+                                    &bsl_conventions::RealFs,
+                                    parent,
+                                );
+                                if let Some(sibling_xml) =
+                                    bsl_conventions::find_listed_child_stem_exact(
+                                        parent,
+                                        names.iter().map(std::ffi::OsString::as_os_str),
+                                        name,
+                                        bsl_conventions::XML_EXTENSION,
+                                    )
+                                {
+                                    if sibling_xml.is_file() && !self.is_hard_excluded(&sibling_xml)
+                                    {
+                                        if let Some(abs_xml) =
+                                            Utf8PathBuf::from_path_buf(sibling_xml)
+                                                .ok()
+                                                .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                        {
+                                            watch_only_files.push(abs_xml);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // A brand-new EDT external collection directory created under a watched
+                        // project/src directory: watch it non-recursively and probe any object
+                        // subdirectories that already appeared inside it.
+                        if parent_is_any_watched_only_dir
+                            && !parent_is_external_collection
+                            && is_external_collection_dir_name(name)
+                            && !self.is_hard_excluded(plain)
+                        {
+                            self.dynamic_watch_only_dirs.borrow_mut().insert(path.clone());
+                            self.watch(plain);
+                            self.arm_edt_external_collection_children(plain, &mut watch_only_files);
+                        }
+                        // A brand-new sibling directory created or moved under an explicitly
+                        // declared sibling search parent (`Entry::WatchOnlyDirs`): arm the
+                        // watch FIRST, then probe `DT-INF/PROJECT.PMF` so stepwise creation
+                        // (`mkdir ext` → `mkdir DT-INF` → `write PROJECT.PMF`) has no race window.
+                        if !matched_exact
+                            && !parent_is_priority_container
+                            && !parent_is_external_container
+                            && !parent_is_external_collection
+                            && !self.is_hard_excluded(plain)
+                        {
+                            let is_service_dir = name.is_empty()
+                                || name.starts_with('.')
+                                || matches!(name, "target" | "node_modules" | "build");
+                            let probed_pmf = if parent_is_sibling_search_dir {
+                                probe_edt_project_manifest(plain)
+                            } else {
+                                None
+                            };
+                            if parent_is_sibling_search_dir
+                                && (!is_service_dir || probed_pmf.is_some())
+                            {
+                                let pmf = probed_pmf.unwrap_or_else(|| {
+                                    let dt_inf = bsl_conventions::find_child_ci_in(
+                                        &bsl_conventions::RealFs,
+                                        plain,
+                                        bsl_conventions::ConventionalName::DtInf.canonical(),
+                                    )
+                                    .unwrap_or_else(|| {
+                                        plain.join(
+                                            bsl_conventions::ConventionalName::DtInf.canonical(),
+                                        )
+                                    });
+                                    dt_inf.join(
+                                        bsl_conventions::ConventionalName::ProjectPmf.canonical(),
+                                    )
+                                });
+                                if !self.is_hard_excluded(&pmf) {
+                                    if read_gate::is_paused(&pmf) {
+                                        self.deferred_events.borrow_mut().insert(path.clone());
+                                        self.deferred_appeared.borrow_mut().insert(path.clone());
+                                    } else if let Some(abs) =
+                                        Utf8PathBuf::from_path_buf(pmf.clone())
+                                            .ok()
+                                            .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                    {
+                                        self.insert_dynamic_watch_only(abs.clone());
+                                        self.watch(&pmf);
+                                        // Re-probe AFTER arming the watch to close the TOCTOU
+                                        // window if DT-INF/PROJECT.PMF was written during arming.
+                                        let live_pmf =
+                                            probe_edt_project_manifest(plain).unwrap_or(pmf);
+                                        if live_pmf.is_file() {
+                                            if let Some(live_abs) =
+                                                Utf8PathBuf::from_path_buf(live_pmf)
+                                                    .ok()
+                                                    .and_then(|p| AbsPathBuf::try_from(p).ok())
+                                            {
+                                                self.insert_dynamic_watch_only(live_abs.clone());
+                                                watch_only_files.push(live_abs);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if !plain.exists() {
+                        // A removed or renamed-away directory outside watched source roots may
+                        // have contained exact `WatchOnlyFiles` (e.g. renaming `ext/DT-INF` to
+                        // `ext/old`, deleting `ext/DT-INF`, or removing priority `cfe` dir):
+                        // notify the consumer, re-arm the surviving ancestor watch for still-
+                        // configured entries, and prune stale dynamic entries.
+                        let still_configured: Vec<AbsPathBuf> = self
+                            .watched_only_file_entries
+                            .iter()
+                            .filter(|entry| {
+                                let ep: &Path = entry.as_ref();
+                                ep.starts_with(plain)
+                            })
+                            .cloned()
+                            .collect();
+                        let mut kept_dynamic = Vec::new();
+                        let mut pruned_dynamic = Vec::new();
+                        self.dynamic_watch_only_dirs.borrow_mut().retain(|entry| {
+                            let ep: &Path = entry.as_ref();
+                            !ep.starts_with(plain)
+                        });
+                        self.dynamic_watch_only_entries.borrow_mut().retain(|entry| {
+                            let ep: &Path = entry.as_ref();
+                            if ep.starts_with(plain) {
+                                // If only an intermediate subdir (e.g. `fix/DT-INF`) was removed
+                                // while the sibling dir `fix` itself still stands under a
+                                // `watched_only_dirs` parent, keep the dynamic PMF entry and
+                                // re-arm `fix` so recreating `fix/DT-INF` is still observed.
+                                // Never keep deleted EDT external object `.mdo` entries.
+                                let is_pmf_entry =
+                                    ep.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                                        bsl_conventions::conventional_of(n)
+                                            == Some(bsl_conventions::ConventionalName::ProjectPmf)
+                                    });
+                                let sibling_survives = is_pmf_entry
+                                    && plain.parent().is_some_and(|parent| {
+                                        parent.is_dir()
+                                            && parent.parent().is_some_and(|gp| {
+                                                self.watched_only_dirs
+                                                    .iter()
+                                                    .any(|d| d.as_path() == gp)
+                                            })
+                                    });
+                                if sibling_survives {
+                                    kept_dynamic.push(entry.clone());
+                                    true
+                                } else {
+                                    pruned_dynamic.push(entry.clone());
+                                    false
+                                }
+                            } else {
+                                true
+                            }
+                        });
+                        if !pruned_dynamic.is_empty() {
+                            self.rebuild_dynamic_ci_index();
+                        }
+                        for entry in still_configured.iter().chain(&kept_dynamic) {
+                            self.watch(entry.as_ref());
+                        }
+                        let mut affected = still_configured;
+                        affected.extend(kept_dynamic);
+                        affected.extend(pruned_dynamic);
+                        let name = plain.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let is_removed_priority_dir = is_priority_container_dir_name(name)
+                            && plain.parent().is_some_and(|parent| {
+                                self.watched_only_dirs.iter().any(|d| d.as_path() == parent)
+                                    || self
+                                        .dynamic_watch_only_dirs
+                                        .borrow()
+                                        .iter()
+                                        .any(|d| d.as_path() == parent)
+                            });
+                        if is_removed_priority_dir && !affected.contains(&path) {
+                            affected.push(path.clone());
+                        }
+                        if !affected.is_empty() {
+                            if read_gate::is_paused(plain) {
+                                self.deferred_events.borrow_mut().insert(path);
+                            } else {
+                                watch_only_files.extend(affected);
+                            }
+                        }
+                    }
+                }
             }
             if changed_bytes >= LOADED_CHUNK_BYTES || changed_files.len() >= WATCH_ONLY_CHUNK_PATHS
             {
@@ -776,6 +1813,16 @@ impl NotifyActor {
                     }
                     on_file_loaded();
                     push_watch_only(file);
+                }
+            }
+            loader::Entry::WatchOnlyDirs(dirs) => {
+                for dir in dirs {
+                    if shutdown.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if do_watch {
+                        watch(dir.as_ref());
+                    }
                 }
             }
             loader::Entry::Directories(dirs) => {
@@ -999,8 +2046,217 @@ impl NotifyActor {
     /// tombstoned. On inotify (Linux) each child file under a recursive watch
     /// emits its own removal event, which IS handled, so this only affects
     /// backends that collapse a subtree delete into one directory event.
+    fn insert_dynamic_watch_only(&self, abs: AbsPathBuf) {
+        if self.dynamic_watch_only_entries.borrow_mut().insert(abs.clone()) {
+            insert_ci_parent_index(&mut self.dynamic_watch_only_ci_by_parent.borrow_mut(), &abs);
+        }
+    }
+
+    fn arm_external_project_dir(
+        &self,
+        proj_dir: &Path,
+        abs_proj: &AbsPathBuf,
+        watch_only_files: &mut Vec<AbsPathBuf>,
+    ) {
+        self.dynamic_watch_only_dirs.borrow_mut().insert(abs_proj.clone());
+        self.watch(proj_dir);
+        self.arm_blocking_configuration_dir(proj_dir);
+        self.arm_edt_external_collections_under(proj_dir, watch_only_files);
+        let probe_direct_xmls = |dir: &Path, out: &mut Vec<AbsPathBuf>| {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let child = entry.path();
+                    if bsl_conventions::has_extension(&child, bsl_conventions::XML_EXTENSION)
+                        && child.is_file()
+                        && !self.is_hard_excluded(&child)
+                    {
+                        if let Some(abs) = Utf8PathBuf::from_path_buf(child)
+                            .ok()
+                            .and_then(|p| AbsPathBuf::try_from(p).ok())
+                        {
+                            out.push(abs);
+                        }
+                    }
+                }
+            }
+        };
+        probe_direct_xmls(proj_dir, watch_only_files);
+        if let Some(src_dir) =
+            bsl_conventions::find_child_ci_in(&bsl_conventions::RealFs, proj_dir, "src")
+                .filter(|p| p.is_dir() && !self.is_hard_excluded(p))
+        {
+            if let Some(abs_src) = Utf8PathBuf::from_path_buf(src_dir.clone())
+                .ok()
+                .and_then(|p| AbsPathBuf::try_from(p).ok())
+            {
+                self.dynamic_watch_only_dirs.borrow_mut().insert(abs_src);
+            }
+            self.watch(&src_dir);
+            self.arm_blocking_configuration_dir(&src_dir);
+            self.arm_edt_external_collections_under(&src_dir, watch_only_files);
+            probe_direct_xmls(&src_dir, watch_only_files);
+        }
+    }
+
+    fn arm_blocking_configuration_dir(&self, dir: &Path) {
+        let Some(cfg_dir) = bsl_conventions::find_child_ci_in(
+            &bsl_conventions::RealFs,
+            dir,
+            bsl_conventions::ConventionalName::Configuration.canonical(),
+        )
+        .filter(|p| p.is_dir() && !self.is_hard_excluded(p)) else {
+            return;
+        };
+        if let Some(abs_cfg) = Utf8PathBuf::from_path_buf(cfg_dir.clone())
+            .ok()
+            .and_then(|p| AbsPathBuf::try_from(p).ok())
+        {
+            self.dynamic_watch_only_dirs.borrow_mut().insert(abs_cfg);
+        }
+        self.watch(&cfg_dir);
+        let marker = bsl_conventions::find_child_ci_in(
+            &bsl_conventions::RealFs,
+            &cfg_dir,
+            bsl_conventions::ConventionalName::ConfigurationMdo.canonical(),
+        )
+        .unwrap_or_else(|| {
+            cfg_dir.join(bsl_conventions::ConventionalName::ConfigurationMdo.canonical())
+        });
+        if !self.is_hard_excluded(&marker) {
+            if let Some(abs_marker) = Utf8PathBuf::from_path_buf(marker.clone())
+                .ok()
+                .and_then(|p| AbsPathBuf::try_from(p).ok())
+            {
+                self.insert_dynamic_watch_only(abs_marker);
+                self.watch(&marker);
+            }
+        }
+    }
+
+    fn arm_edt_external_object_dir(
+        &self,
+        obj_dir: &Path,
+        obj_name: &str,
+        defer_path: &AbsPathBuf,
+        watch_only_files: &mut Vec<AbsPathBuf>,
+    ) {
+        let names = bsl_conventions::DirTree::child_names(&bsl_conventions::RealFs, obj_dir);
+        let marker = bsl_conventions::find_listed_child_stem_exact(
+            obj_dir,
+            names.iter().map(std::ffi::OsString::as_os_str),
+            obj_name,
+            bsl_conventions::MDO_EXTENSION,
+        )
+        .unwrap_or_else(|| obj_dir.join(format!("{obj_name}.{}", bsl_conventions::MDO_EXTENSION)));
+        if self.is_hard_excluded(&marker) {
+            return;
+        }
+        if read_gate::is_paused(&marker) {
+            self.deferred_events.borrow_mut().insert(defer_path.clone());
+            self.deferred_appeared.borrow_mut().insert(defer_path.clone());
+            return;
+        }
+        if let Some(abs) = Utf8PathBuf::from_path_buf(marker.clone())
+            .ok()
+            .and_then(|p| AbsPathBuf::try_from(p).ok())
+        {
+            self.insert_dynamic_watch_only(abs.clone());
+            self.watch(&marker);
+            if marker.is_file() {
+                watch_only_files.push(abs);
+            }
+        }
+    }
+
+    fn arm_edt_external_collection_children(
+        &self,
+        col_dir: &Path,
+        watch_only_files: &mut Vec<AbsPathBuf>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(col_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let obj_dir = entry.path();
+            if !obj_dir.is_dir() || self.is_hard_excluded(&obj_dir) {
+                continue;
+            }
+            let Some(obj_name) = obj_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some(abs_obj) = Utf8PathBuf::from_path_buf(obj_dir.clone())
+                .ok()
+                .and_then(|p| AbsPathBuf::try_from(p).ok())
+            else {
+                continue;
+            };
+            self.arm_edt_external_object_dir(&obj_dir, obj_name, &abs_obj, watch_only_files);
+        }
+    }
+
+    fn arm_edt_external_collections_under(
+        &self,
+        root_dir: &Path,
+        watch_only_files: &mut Vec<AbsPathBuf>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(root_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let col_dir = entry.path();
+            if !col_dir.is_dir() || self.is_hard_excluded(&col_dir) {
+                continue;
+            }
+            let Some(col_name) = col_dir.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_external_collection_dir_name(col_name) {
+                continue;
+            }
+            if let Some(abs_col) = Utf8PathBuf::from_path_buf(col_dir.clone())
+                .ok()
+                .and_then(|p| AbsPathBuf::try_from(p).ok())
+            {
+                self.dynamic_watch_only_dirs.borrow_mut().insert(abs_col);
+            }
+            self.watch(&col_dir);
+            self.arm_edt_external_collection_children(&col_dir, watch_only_files);
+        }
+    }
+
+    fn rebuild_dynamic_ci_index(&self) {
+        let mut idx = self.dynamic_watch_only_ci_by_parent.borrow_mut();
+        idx.clear();
+        for entry in self.dynamic_watch_only_entries.borrow().iter() {
+            insert_ci_parent_index(&mut idx, entry);
+        }
+    }
+
+    fn is_watched_only_file(&self, path: &AbsPathBuf) -> bool {
+        if self.watched_only_file_entries.contains(path)
+            || self.dynamic_watch_only_entries.borrow().contains(path)
+        {
+            return true;
+        }
+        // On case-sensitive filesystems, accept case variants of watched exact files
+        // inside the same parent directory in O(1) with zero allocation on miss.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        let parent_path: &Path = parent.as_ref();
+        if let Some(names) = self.watched_only_ci_by_parent.get(parent_path) {
+            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                return true;
+            }
+        }
+        self.dynamic_watch_only_ci_by_parent
+            .borrow()
+            .get(parent_path)
+            .is_some_and(|names| names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+    }
+
     fn classify_event_path(&self, path: &AbsPathBuf) -> EventPathAction {
-        if self.watched_only_file_entries.contains(path) {
+        if self.is_watched_only_file(path) {
             return EventPathAction::WatchOnly;
         }
         // Symlinks are followed here, as the initial scan follows them (`follow_links`):
@@ -1070,7 +2326,20 @@ impl NotifyActor {
         if self.watched_file_entries.contains(path) {
             return Some(loader::LoadMode::LoadContent);
         }
-        if self.watched_only_file_entries.contains(path) {
+        if self.is_watched_only_file(path) {
+            return Some(loader::LoadMode::WatchOnly);
+        }
+        // A direct `.xml` appearing or disappearing inside a watched-only directory
+        // (e.g. a competing `Old.xml` created directly under `epf/P` above normalized
+        // `epf/P/src`) must be delivered as `WatchOnly` so topology checks run live.
+        let plain: &Path = path.as_ref();
+        if bsl_conventions::has_extension(plain, bsl_conventions::XML_EXTENSION)
+            && !self.is_hard_excluded(plain)
+            && plain.parent().is_some_and(|parent| {
+                self.watched_only_dirs.iter().any(|d| d.as_path() == parent)
+                    || self.dynamic_watch_only_dirs.borrow().iter().any(|d| d.as_path() == parent)
+            })
+        {
             return Some(loader::LoadMode::WatchOnly);
         }
         let mut found: Option<loader::LoadMode> = None;
@@ -1092,6 +2361,7 @@ impl NotifyActor {
     fn count_files_in_entry(entry: &loader::Entry, cancel: &AtomicBool) -> usize {
         match entry {
             loader::Entry::Files(files) | loader::Entry::WatchOnlyFiles(files) => files.len(),
+            loader::Entry::WatchOnlyDirs(_) => 0,
             loader::Entry::Directories(dirs) => {
                 let roots: Vec<&std::path::Path> =
                     dirs.include.iter().map(|p| p.as_path().as_ref()).collect();
@@ -1135,26 +2405,57 @@ impl NotifyActor {
     /// A directory with a hard exclusion anywhere beneath it — existing or not yet
     /// created — is watched non-recursively: a recursive watch would reach into the
     /// exclusion. [`Self::watch`] then covers its permitted children one by one.
-    fn watch_target(&self, path: &Path) -> Option<(std::path::PathBuf, RecursiveMode)> {
+    fn watch_target(&self, path: &Path) -> Option<(std::path::PathBuf, RecursiveMode, bool)> {
         if self.is_hard_excluded(path) {
             return None;
+        }
+        let covered_by_dir_entry = Utf8PathBuf::from_path_buf(path.to_path_buf())
+            .ok()
+            .and_then(|dir| AbsPathBuf::try_from(dir).ok())
+            .is_some_and(|dir| {
+                self.watched_dir_entries.iter().any(|entry| entry.contains_dir(&dir))
+            });
+        if !covered_by_dir_entry
+            && (self.watched_only_dirs.iter().any(|dir| dir.as_path() == path)
+                || self.dynamic_watch_only_dirs.borrow().iter().any(|dir| dir.as_path() == path))
+        {
+            let target = path.ancestors().find(|p| p.is_dir()).unwrap_or(path);
+            if self.is_hard_excluded(target) {
+                return None;
+            }
+            let covered = Utf8PathBuf::from_path_buf(target.to_path_buf())
+                .ok()
+                .and_then(|dir| AbsPathBuf::try_from(dir).ok())
+                .is_some_and(|dir| {
+                    self.watched_dir_entries.iter().any(|entry| entry.contains_dir(&dir))
+                });
+            return (!covered).then(|| (target.to_path_buf(), RecursiveMode::NonRecursive, true));
         }
         let exact = self
             .watched_file_entries
             .iter()
             .chain(&self.watched_only_file_entries)
-            .any(|entry| entry.as_path() == path);
+            .any(|entry| entry.as_path() == path)
+            || self.dynamic_watch_only_entries.borrow().iter().any(|entry| entry.as_path() == path);
         if !exact {
-            return Some((path.to_path_buf(), self.directory_mode(path)));
+            return Some((path.to_path_buf(), self.directory_mode(path), false));
         }
         let parent = path.parent().unwrap_or(path);
-        let covered = Utf8PathBuf::from_path_buf(parent.to_path_buf())
+        // If the exact file's immediate parent does not exist yet (e.g. a sibling's
+        // `DT-INF/` or explicit root's `Configuration/`), watch its deepest existing
+        // ancestor non-recursively so creating the child directory re-arms without
+        // recursively scanning unrelated subtrees.
+        let target = parent.ancestors().find(|p| p.is_dir()).unwrap_or(parent);
+        if self.is_hard_excluded(target) {
+            return None;
+        }
+        let covered = Utf8PathBuf::from_path_buf(target.to_path_buf())
             .ok()
             .and_then(|parent| AbsPathBuf::try_from(parent).ok())
             .is_some_and(|parent| {
                 self.watched_dir_entries.iter().any(|dir| dir.contains_dir(&parent))
             });
-        (!covered).then(|| (parent.to_path_buf(), RecursiveMode::NonRecursive))
+        (!covered).then(|| (target.to_path_buf(), RecursiveMode::NonRecursive, true))
     }
 
     /// Register `path` with the running watcher unless a registration already
@@ -1180,13 +2481,54 @@ impl NotifyActor {
     /// descent has entered: a symlink back into one of them — a loop — is not entered
     /// again.
     fn watch_visiting(&self, path: &Path, visited: &mut FxHashSet<PathBuf>) {
-        let Some((target, mode)) = self.watch_target(path) else { return };
-        let Some((state, _)) = &self.watcher else { return };
-        let narrowed = mode == RecursiveMode::NonRecursive && self.has_exclusion_below(&target);
+        let _ = self.watch_visiting_inner(
+            path,
+            visited,
+            #[cfg(target_os = "macos")]
+            true,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_not_found_or_eloop(err: &std::io::Error) -> bool {
+        // Darwin `<sys/errno.h>`: `#define ELOOP 62` (`ErrorKind::FilesystemLoop` is unstable).
+        const MACOS_ELOOP: i32 = 62;
+        matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
+            || err.raw_os_error() == Some(MACOS_ELOOP)
+    }
+
+    fn watch_visiting_inner(
+        &self,
+        path: &Path,
+        visited: &mut FxHashSet<PathBuf>,
+        #[cfg(target_os = "macos")] log_budget_error: bool,
+    ) -> bool {
+        #[cfg(target_os = "macos")]
+        if fs::metadata(path).is_err_and(|err| !Self::is_not_found_or_eloop(&err)) {
+            // Do not treat an exact file or directory as recovered (even when covered by
+            // an outer watch) while probing the logical path itself still fails with a
+            // transient access or IO error.
+            self.queue_pending_macos_path(path.to_path_buf());
+            return false;
+        }
+        let Some((target, mode, is_exact_file)) = self.watch_target(path) else {
+            return !self.is_hard_excluded(path);
+        };
+        #[cfg(target_os = "macos")]
+        if fs::metadata(&target).is_err_and(|err| !Self::is_not_found_or_eloop(&err)) {
+            self.queue_pending_macos_path(path.to_path_buf());
+            return false;
+        }
+        let Some((state, _)) = &self.watcher else { return false };
+        let narrowed = !is_exact_file
+            && mode == RecursiveMode::NonRecursive
+            && self.has_exclusion_below(&target);
         if narrowed && !visited.insert(fs::canonicalize(&target).unwrap_or_else(|_| target.clone()))
         {
-            return;
+            return true;
         }
+        #[cfg(target_os = "macos")]
+        let mut outcome: Option<WatchRecordResult> = None;
         {
             let mut state = state.borrow_mut();
             let stands = if narrowed {
@@ -1194,21 +2536,89 @@ impl NotifyActor {
             } else {
                 registration_stands(&state.registered, &target, mode)
             };
-            if !stands && log_notify_error(state.watcher.watch(&target, mode)).is_some() {
-                state.registered.insert(target.clone(), mode);
+            if !stands {
+                #[cfg(target_os = "macos")]
+                {
+                    outcome = Some(state.watch_and_record(
+                        target.clone(),
+                        mode,
+                        |p| self.has_exclusion_below(p),
+                        log_budget_error,
+                    ));
+                }
+                #[cfg(not(target_os = "macos"))]
+                state.watch_and_record(target.clone(), mode);
             }
         }
+        #[cfg(target_os = "macos")]
+        let self_ok = match outcome {
+            Some(WatchRecordResult::Watched(displaced)) => {
+                for dir in displaced {
+                    self.queue_pending_macos_dir(&dir);
+                }
+                true
+            }
+            Some(WatchRecordResult::Gone) | None => true,
+            Some(WatchRecordResult::BudgetExhausted(displaced)) => {
+                self.queue_pending_macos_path(path.to_path_buf());
+                for dir in displaced {
+                    self.queue_pending_macos_dir(&dir);
+                }
+                false
+            }
+            Some(WatchRecordResult::Failed) => {
+                self.queue_pending_macos_path(path.to_path_buf());
+                false
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let self_ok = true;
         if narrowed {
-            let Ok(entries) = fs::read_dir(&target) else { return };
-            for entry in entries.flatten() {
-                let child = entry.path();
-                if fs::metadata(&child).is_ok_and(|meta| meta.is_dir())
-                    && !self.is_hard_excluded(&child)
-                {
-                    self.watch_visiting(&child, visited);
+            match fs::read_dir(&target) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let Ok(entry) = entry else {
+                            #[cfg(target_os = "macos")]
+                            self.queue_pending_macos_path(path.to_path_buf());
+                            continue;
+                        };
+                        let child = entry.path();
+                        match fs::metadata(&child) {
+                            Ok(meta) if meta.is_dir() && !self.is_hard_excluded(&child) => {
+                                let _ = self.watch_visiting_inner(
+                                    &child,
+                                    visited,
+                                    #[cfg(target_os = "macos")]
+                                    log_budget_error,
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                // Transient access/IO error (e.g. `EACCES` on a symlink
+                                // target or `EIO` on a subdirectory): re-queue under the
+                                // child's own path so it cannot block the parent's recovery,
+                                // while skipping `NotFound` and cyclic symlinks (`ELOOP`).
+                                #[cfg(target_os = "macos")]
+                                if !Self::is_not_found_or_eloop(&err) {
+                                    self.queue_pending_macos_path(child);
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                let _ = err;
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    #[cfg(target_os = "macos")]
+                    if !Self::is_not_found_or_eloop(&err) {
+                        self.queue_pending_macos_path(path.to_path_buf());
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = err;
                 }
             }
         }
+        self_ok
     }
 
     /// Deliver what a directory that just appeared under a watched root already holds.
@@ -1388,7 +2798,111 @@ impl NotifyActor {
         let gone = fs::symlink_metadata(target)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         if gone {
-            forget_registrations_beneath(&mut state.borrow_mut().registered, target);
+            let mut state = state.borrow_mut();
+            forget_registrations_beneath(&mut state.registered, target);
+            #[cfg(target_os = "macos")]
+            {
+                state.canonical_at_watch.retain(|k, _| !k.starts_with(target));
+                state.consolidated_roots.retain(|k| !k.starts_with(target));
+            }
+        }
+    }
+
+    /// Re-arm registered watches at or beneath paths touched by a `Modify(Name)` or
+    /// `Remove` event.
+    ///
+    /// On Linux, notify 9's `MOVED_TO`/`MOVED_FROM`/`DELETE` drops all user watches under
+    /// the path prefix (`remove_watch(path, true)`). On Windows, moving an unregistered
+    /// ancestor leaves child `ReadDirectoryChangesW` handles alive until unwatched
+    /// explicitly. On macOS, retargeting a symlink leaves the previous canonical key in
+    /// FSEvents unless unwatched explicitly. Lookup uses `BTreeMap::range` so ordinary
+    /// file events with no matching directory registration take O(log N).
+    fn rearm_replaced_symlink_watches(&self, paths: &[PathBuf]) {
+        let Some((state, _)) = &self.watcher else { return };
+        let mut to_rearm: Vec<(PathBuf, RecursiveMode)> = Vec::new();
+        {
+            let mut state = state.borrow_mut();
+            for path in paths {
+                let below: Vec<(PathBuf, RecursiveMode)> = state
+                    .registered
+                    .range::<Path, _>((
+                        std::ops::Bound::Included(path.as_path()),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(target, _)| target.starts_with(path))
+                    .map(|(target, &mode)| (target.clone(), mode))
+                    .collect();
+                if below.is_empty() {
+                    continue;
+                }
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let ancestor_registered = state.registered.contains_key(path);
+                for (target, _) in &below {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if !ancestor_registered {
+                        let _ = state.watcher.unwatch(target);
+                    }
+                    #[cfg(windows)]
+                    let _ = state.watcher.unwatch(target);
+                    #[cfg(target_os = "macos")]
+                    let _ = state.unwatch_macos_entry(target);
+                    #[cfg(target_os = "macos")]
+                    state.consolidated_roots.remove(target);
+                    state.registered.remove(target);
+                }
+                to_rearm.extend(below);
+            }
+        }
+        to_rearm.sort_by_key(|(path, _)| path.components().count());
+        for (target, mode) in to_rearm {
+            if !target.is_dir() || self.is_hard_excluded(&target) {
+                continue;
+            }
+            let covered_by_dir_entry = Utf8PathBuf::from_path_buf(target.clone())
+                .ok()
+                .and_then(|dir| AbsPathBuf::try_from(dir).ok())
+                .is_some_and(|dir| self.takes_dir(&dir));
+            if covered_by_dir_entry {
+                self.watch(&target);
+            } else {
+                #[cfg(target_os = "macos")]
+                let mut outcome: Option<(PathBuf, WatchRecordResult)> = None;
+                {
+                    let mut state = state.borrow_mut();
+                    if !registration_stands(&state.registered, &target, mode) {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let res = state.watch_and_record(
+                                target.clone(),
+                                mode,
+                                |p| self.has_exclusion_below(p),
+                                true,
+                            );
+                            outcome = Some((target, res));
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        state.watch_and_record(target, mode);
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                match outcome {
+                    Some((_, WatchRecordResult::Watched(displaced))) => {
+                        for d in displaced {
+                            self.queue_pending_macos_dir(&d);
+                        }
+                    }
+                    Some((dir, WatchRecordResult::BudgetExhausted(displaced))) => {
+                        self.queue_pending_macos_dir(&dir);
+                        for d in displaced {
+                            self.queue_pending_macos_dir(&d);
+                        }
+                    }
+                    Some((dir, WatchRecordResult::Failed)) => {
+                        self.queue_pending_macos_dir(&dir);
+                    }
+                    Some((_, WatchRecordResult::Gone)) | None => {}
+                }
+            }
         }
     }
 
@@ -1406,38 +2920,105 @@ impl NotifyActor {
     /// which that update does not run, would recover what the rebuild dropped. The
     /// registration of a name the update removed therefore stands until the next
     /// configuration or until its directory disappears.
+    fn requested_file_target_dirs(&self) -> FxHashSet<PathBuf> {
+        let mut requested_file_targets: FxHashSet<PathBuf> = FxHashSet::default();
+        for file in self
+            .watched_file_entries
+            .iter()
+            .chain(&self.watched_only_file_entries)
+            .chain(self.dynamic_watch_only_entries.borrow().iter())
+        {
+            let p: &Path = file.as_ref();
+            if self.is_hard_excluded(p) {
+                continue;
+            }
+            let parent = p.parent().unwrap_or(p);
+            let target = if parent.is_dir() {
+                parent
+            } else {
+                parent.ancestors().skip(1).find(|a| a.is_dir()).unwrap_or(parent)
+            };
+            if !self.is_hard_excluded(target) {
+                requested_file_targets.insert(target.to_path_buf());
+            }
+        }
+        requested_file_targets
+    }
+
     fn release_watches_no_longer_requested(&self) {
         let Some((state, _)) = &self.watcher else { return };
-        let stale: Vec<PathBuf> = state
-            .borrow()
-            .registered
-            .iter()
-            .filter(|(target, mode)| {
-                !self.registration_is_requested(target)
-                    || (**mode == RecursiveMode::Recursive && self.has_exclusion_below(target))
-            })
-            .map(|(target, _)| target.clone())
-            .collect();
+        // Precompute exact-file target directories ONCE in O(M) instead of scanning all
+        // exact files for every registered watch in O(N * M).
+        let requested_file_targets = self.requested_file_target_dirs();
+        let wants_recursive = |target: &Path| {
+            Utf8PathBuf::from_path_buf(target.to_path_buf())
+                .ok()
+                .and_then(|p| AbsPathBuf::try_from(p).ok())
+                .is_some_and(|p| self.watched_dir_entries.iter().any(|dir| dir.contains_dir(&p)))
+                && !self.has_exclusion_below(target)
+        };
+        let stale: Vec<PathBuf> = {
+            let state = state.borrow();
+            state
+                .registered
+                .iter()
+                .filter(|(target, mode)| {
+                    #[cfg(target_os = "macos")]
+                    if state.consolidated_roots.contains(*target) {
+                        if self.has_exclusion_below(target) {
+                            return true;
+                        }
+                        let covers_any =
+                            requested_file_targets.iter().any(|req| req.starts_with(target))
+                                || self.watched_dir_entries.iter().any(|dir| {
+                                    dir.include
+                                        .iter()
+                                        .any(|inc| abs_as_path(inc.as_path()).starts_with(target))
+                                })
+                                || self
+                                    .watched_only_dirs
+                                    .iter()
+                                    .any(|dir| abs_as_path(dir.as_path()).starts_with(target))
+                                || self
+                                    .dynamic_watch_only_dirs
+                                    .borrow()
+                                    .iter()
+                                    .any(|dir| abs_as_path(dir.as_path()).starts_with(target));
+                        return !covers_any;
+                    }
+                    !self.registration_is_requested_with(target, &requested_file_targets)
+                        || (**mode == RecursiveMode::Recursive && !wants_recursive(target))
+                })
+                .map(|(target, _)| target.clone())
+                .collect()
+        };
         if stale.is_empty() {
             return;
         }
         let mut state = state.borrow_mut();
         for target in stale {
-            log_notify_error(state.watcher.unwatch(&target));
-            state.registered.remove(&target);
+            state.unwatch_and_remove(&target);
         }
     }
 
-    /// Whether the current configuration still asks for a registration on `target`.
-    ///
-    /// Every watch this actor places has one of two shapes, and the answer enumerates
-    /// both: a directory under a watched root, or the directory holding an
-    /// exactly-listed file. Neither may lie in a hard exclusion. The caller also drops
-    /// a recursive registration that now reaches one: an unchanged path is no proof of
-    /// an unchanged coverage.
+    #[cfg(test)]
     fn registration_is_requested(&self, target: &Path) -> bool {
+        let requested_file_targets = self.requested_file_target_dirs();
+        self.registration_is_requested_with(target, &requested_file_targets)
+    }
+
+    /// Whether the current configuration still asks for a registration on `target`,
+    /// given the precomputed set of exact-file target directories.
+    fn registration_is_requested_with(
+        &self,
+        target: &Path,
+        requested_file_targets: &FxHashSet<PathBuf>,
+    ) -> bool {
         if self.is_hard_excluded(target) {
             return false;
+        }
+        if requested_file_targets.contains(target) {
+            return true;
         }
         let Some(target) = Utf8PathBuf::from_path_buf(target.to_path_buf())
             .ok()
@@ -1445,13 +3026,9 @@ impl NotifyActor {
         else {
             return false;
         };
-        if self.watched_dir_entries.iter().any(|dir| dir.contains_dir(&target)) {
-            return true;
-        }
-        self.watched_file_entries
-            .iter()
-            .chain(&self.watched_only_file_entries)
-            .any(|file| file.parent() == Some(target.as_path()))
+        self.watched_dir_entries.iter().any(|dir| dir.contains_dir(&target))
+            || self.watched_only_dirs.contains(&target)
+            || self.dynamic_watch_only_dirs.borrow().contains(&target)
     }
 
     /// Replace the exact watch-only list, as [`loader::Handle::set_watch_only_files`]
@@ -1467,6 +3044,10 @@ impl NotifyActor {
         // Replaced BEFORE watching: `watch_target` reads this set to place an exact file
         // on its parent directory.
         self.watched_only_file_entries = files.iter().cloned().collect();
+        self.watched_only_ci_by_parent.clear();
+        for file in &files {
+            insert_ci_parent_index(&mut self.watched_only_ci_by_parent, file);
+        }
         // Every name, not only the new ones: a standing registration is skipped, while
         // one `release_watch_if_gone` forgot is placed again, as a load pass would.
         for file in &files {
@@ -1489,13 +3070,97 @@ impl NotifyActor {
     }
 }
 
+/// Probe `<dir>/DT-INF/PROJECT.PMF` case-insensitively without walking any other entry.
+fn insert_ci_parent_index(index: &mut FxHashMap<PathBuf, Vec<String>>, file: &AbsPathBuf) {
+    if let (Some(parent), Some(name)) = (file.parent(), file.file_name()) {
+        let entry = index.entry(AsRef::<Path>::as_ref(parent).to_path_buf()).or_default();
+        if !entry.iter().any(|existing| existing.eq_ignore_ascii_case(name)) {
+            entry.push(name.to_owned());
+        }
+    }
+}
+
+fn is_external_container_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("epf") || name.eq_ignore_ascii_case("erf")
+}
+
+fn is_priority_ext_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("cfe") || stdx::case::eq_ignore_case(name, "Расширения")
+}
+
+fn is_priority_container_dir_name(name: &str) -> bool {
+    is_priority_ext_dir_name(name) || is_external_container_dir_name(name)
+}
+
+fn is_external_collection_dir_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("ExternalDataProcessors")
+        || name.eq_ignore_ascii_case("ExternalReports")
+        || matches!(
+            name.to_lowercase().as_str(),
+            "внешниеобработки" | "внешниеотчеты" | "внешниеотчёты" | "внешниеотче\u{0308}ты"
+        )
+}
+
+fn probe_edt_project_manifest(dir: &Path) -> Option<PathBuf> {
+    let dt_inf = bsl_conventions::find_child_ci_in(
+        &bsl_conventions::RealFs,
+        dir,
+        bsl_conventions::ConventionalName::DtInf.canonical(),
+    )?;
+    if !dt_inf.is_dir() {
+        return None;
+    }
+    let pmf = bsl_conventions::find_child_ci_in(
+        &bsl_conventions::RealFs,
+        &dt_inf,
+        bsl_conventions::ConventionalName::ProjectPmf.canonical(),
+    )?;
+    pmf.is_file().then_some(pmf)
+}
+
+/// If `entry` lies beneath the newly appeared directory `plain` (matching either
+/// exact prefix or an ASCII-case-insensitive component at `plain`'s depth, e.g.
+/// `ext/SRC` matching `ext/src/Configuration/Configuration.mdo`), walk the remaining
+/// suffix components case-insensitively on disk and return the resolved path.
+fn resolve_entry_under_appeared_dir(entry: &Path, plain: &Path) -> Option<PathBuf> {
+    let tail = if let Ok(rel) = entry.strip_prefix(plain) {
+        rel.components().collect::<Vec<_>>()
+    } else {
+        let plain_parent = plain.parent()?;
+        let plain_name = plain.file_name()?.to_str()?;
+        let rel = entry.strip_prefix(plain_parent).ok()?;
+        let mut comps = rel.components();
+        let first = comps.next()?;
+        if !first.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case(plain_name)) {
+            return None;
+        }
+        comps.collect::<Vec<_>>()
+    };
+    let mut current = plain.to_path_buf();
+    for comp in tail {
+        let name = comp.as_os_str();
+        if current.is_dir() {
+            if let Some(name_str) = name.to_str() {
+                current =
+                    bsl_conventions::find_child_ci_in(&bsl_conventions::RealFs, &current, name_str)
+                        .unwrap_or_else(|| current.join(name));
+            } else {
+                current = current.join(name);
+            }
+        } else {
+            current = current.join(name);
+        }
+    }
+    Some(current)
+}
+
 /// Whether an existing registration covers `target` in `mode`.
 ///
 /// Re-registering physically covered descendants adds native directory handles
 /// without adding coverage. Preserve raw spelling through a child link: watching
 /// its resolved target instead would change the paths consumers receive.
 fn registration_stands(
-    registered: &FxHashMap<PathBuf, RecursiveMode>,
+    registered: &std::collections::BTreeMap<PathBuf, RecursiveMode>,
     target: &Path,
     mode: RecursiveMode,
 ) -> bool {
@@ -1519,8 +3184,18 @@ fn registration_stands(
 /// gone the backend has released it (inotify drops the descriptor), so a surviving
 /// record would make a directory recreated under the same name look already watched
 /// and leave it blind for the life of the process.
-fn forget_registrations_beneath(registered: &mut FxHashMap<PathBuf, RecursiveMode>, path: &Path) {
-    registered.retain(|target, _| !target.starts_with(path));
+fn forget_registrations_beneath(
+    registered: &mut std::collections::BTreeMap<PathBuf, RecursiveMode>,
+    path: &Path,
+) {
+    let keys: Vec<PathBuf> = registered
+        .range::<Path, _>((std::ops::Bound::Included(path), std::ops::Bound::Unbounded))
+        .take_while(|(target, _)| target.starts_with(path))
+        .map(|(target, _)| target.clone())
+        .collect();
+    for key in keys {
+        registered.remove(&key);
+    }
 }
 
 /// What the one content read found.
@@ -2278,7 +3953,11 @@ mod tests {
         let subdir = AbsPathBuf::assert_utf8(AsRef::<std::path::Path>::as_ref(&root).join("sub"));
         assert_eq!(
             actor.watch_target(subdir.as_ref() as &std::path::Path),
-            Some(((subdir.as_ref() as &std::path::Path).to_path_buf(), RecursiveMode::Recursive))
+            Some((
+                (subdir.as_ref() as &std::path::Path).to_path_buf(),
+                RecursiveMode::Recursive,
+                false,
+            ))
         );
 
         // A file OUTSIDE every watched directory still needs its own parent watch.
@@ -2287,7 +3966,7 @@ mod tests {
         actor.watched_only_file_entries.insert(outside.clone());
         assert_eq!(
             actor.watch_target(outside.as_ref() as &std::path::Path),
-            Some((outside_dir.path().to_path_buf(), RecursiveMode::NonRecursive))
+            Some((outside_dir.path().to_path_buf(), RecursiveMode::NonRecursive, true))
         );
     }
 
@@ -2305,12 +3984,12 @@ mod tests {
 
         assert_eq!(
             actor.watch_target(AsRef::<Path>::as_ref(&root)),
-            Some((AsRef::<Path>::as_ref(&root).to_path_buf(), RecursiveMode::NonRecursive))
+            Some((AsRef::<Path>::as_ref(&root).to_path_buf(), RecursiveMode::NonRecursive, false))
         );
         assert_eq!(actor.watch_target(&hidden), None);
         assert_eq!(
             actor.watch_target(&AsRef::<Path>::as_ref(&root).join("allowed")),
-            Some((AsRef::<Path>::as_ref(&root).join("allowed"), RecursiveMode::Recursive))
+            Some((AsRef::<Path>::as_ref(&root).join("allowed"), RecursiveMode::Recursive, false,))
         );
 
         give_a_live_watcher(&mut actor);
@@ -2500,7 +4179,7 @@ mod tests {
         for directory in [&child, &sibling, &other] {
             fs::create_dir_all(directory).unwrap();
         }
-        let mut registered = FxHashMap::default();
+        let mut registered = std::collections::BTreeMap::new();
         registered.insert(root.clone(), RecursiveMode::Recursive);
         for target in [&root, &leaf, &child] {
             for mode in [RecursiveMode::Recursive, RecursiveMode::NonRecursive] {
@@ -2688,7 +4367,7 @@ mod tests {
     /// a prefix keeps its registration, and so does everything above.
     #[test]
     fn a_removed_subtree_releases_the_records_beneath_it() {
-        let mut registered = FxHashMap::default();
+        let mut registered = std::collections::BTreeMap::new();
         for path in ["/root", "/root/gone", "/root/gone/deep", "/root/gone-not"] {
             registered.insert(PathBuf::from(path), RecursiveMode::Recursive);
         }
@@ -2707,17 +4386,16 @@ mod tests {
             move |event| {
                 _ = watcher_sender.send(event);
             },
-            Config::default(),
+            watcher_config(),
         )
         .expect("watcher");
-        let state = WatchState { watcher, registered: FxHashMap::default() };
+        let state = WatchState::new(watcher);
         actor.watcher = Some((RefCell::new(state), watcher_receiver));
     }
 
     fn registered_of(actor: &NotifyActor) -> FxHashMap<PathBuf, RecursiveMode> {
         let (state, _) = actor.watcher.as_ref().expect("watcher");
-        let registered = state.borrow().registered.clone();
-        registered
+        state.borrow().registered.iter().map(|(k, &v)| (k.clone(), v)).collect()
     }
 
     /// A registration is released when its directory is gone, and only then. The
@@ -3497,5 +5175,749 @@ mod tests {
             "the new file is delivered after the removal: {messages:?}"
         );
         read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn deferred_directory_appearance_delivers_watch_only_after_resume() {
+        let dir = gated_dir();
+        let dt = dir.path().join("DT-INF");
+        std::fs::create_dir(&dt).unwrap();
+        let pmf = dt.join("PROJECT.PMF");
+        std::fs::write(&pmf, "Base-Project: cf\n").unwrap();
+        let (tx, rx) = unbounded();
+        let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));
+        actor.watched_only_file_entries.insert(abs(&pmf));
+        read_gate::pause(dir.path(), Duration::from_secs(60)).unwrap();
+        actor.process_event_paths(vec![dt], true);
+        assert!(rx.try_recv().is_err(), "paused event must be deferred");
+        read_gate::resume(dir.path()).unwrap();
+        actor.flush_deferred();
+        assert!(
+            matches!(rx.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&pmf))),
+            "resumed deferred directory appearance must deliver WatchOnly for its manifest"
+        );
+        read_gate::unregister(dir.path());
+    }
+
+    #[test]
+    fn watch_only_file_with_missing_parent_and_hard_exclude_does_not_watch_unrelated_children() {
+        let d = stdx::test_temp::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        std::fs::create_dir_all(r.join("other/unrelated/deep")).unwrap();
+        let mut dirs = dirs_for(&abs(&r.join("cf")), &["bsl"], &[]);
+        dirs.hard_exclude = ExcludedPaths::new([r.join("other/skip")]);
+        let mut actor = actor_with_watched_dirs(vec![dirs]);
+        give_a_live_watcher(&mut actor);
+        let p = r.join("other/missing/Configuration.xml");
+        actor.watched_only_file_entries.insert(abs(&p));
+        actor.watch(&p);
+        assert!(
+            !registered_of(&actor).contains_key(&r.join("other/unrelated")),
+            "exact WatchOnly file with missing parent must not descend into unrelated siblings"
+        );
+        // Transient directories under an arbitrary NonRecursive watch (NOT in watched_only_dirs)
+        // must never accumulate in dynamic_watch_only_entries.
+        for i in 0..32 {
+            let tmp = r.join(format!("other/tmp{i}"));
+            std::fs::create_dir(&tmp).unwrap();
+            actor.process_event_paths(vec![tmp.clone()], true);
+            std::fs::remove_dir(&tmp).unwrap();
+            actor.process_event_paths(vec![tmp], false);
+        }
+        assert!(
+            actor.dynamic_watch_only_entries.borrow().is_empty(),
+            "unrelated NonRecursive watches must not allocate dynamic PMF entries"
+        );
+    }
+
+    #[test]
+    fn renaming_watch_only_ancestor_directory_delivers_watch_only_for_missing_file() {
+        let d = stdx::test_temp::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        let dt = r.join("ext/DT-INF");
+        let old = r.join("ext/old");
+        let src = r.join("ext/src");
+        std::fs::create_dir_all(&dt).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        let pmf = dt.join("PROJECT.PMF");
+        std::fs::write(&pmf, "Base-Project: cf\n").unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));
+        actor.watched_dir_entries.push(dirs_for(&abs(&src), &["bsl"], &["mdo"]));
+        actor.watched_only_file_entries.insert(abs(&pmf));
+        std::fs::rename(&dt, &old).unwrap();
+        actor.process_event_paths(vec![dt, old], true);
+        assert!(
+            matches!(rx.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&pmf))),
+            "renaming away an ancestor directory of an exact WatchOnly file must notify WatchOnly"
+        );
+    }
+
+    #[test]
+    fn removing_watch_only_parent_rearms_surviving_ancestor_and_resolves_ci_tails() {
+        // 1. Removing DT-INF re-arms non-recursive watch on surviving ancestor `ext`.
+        let d = stdx::test_temp::tempdir().unwrap();
+        let r = d.path().canonicalize().unwrap();
+        let ext = r.join("ext");
+        let dt = ext.join("DT-INF");
+        std::fs::create_dir_all(&dt).unwrap();
+        let pmf = dt.join("PROJECT.PMF");
+        std::fs::write(&pmf, "Base-Project: other\n").unwrap();
+        let (tx, _rx) = unbounded();
+        let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));
+        actor.watched_only_dirs.insert(abs(&r));
+        actor.watched_only_file_entries.insert(abs(&pmf));
+        give_a_live_watcher(&mut actor);
+        actor.watch(&r);
+        actor.watch(&pmf);
+        std::fs::remove_dir_all(&dt).unwrap();
+        actor.process_event_paths(vec![dt], false);
+        assert_eq!(
+            registered_of(&actor).get(&ext),
+            Some(&RecursiveMode::NonRecursive),
+            "removing DT-INF must re-arm surviving ancestor `ext` so recreating DT-INF is observed"
+        );
+
+        // 2. Multi-segment case-variant subtree appearance (`ext/SRC/Configuration/Configuration.mdo`)
+        //    matches `ext/src/Configuration/Configuration.mdo` and delivers WatchOnly.
+        let src_upper = ext.join("SRC");
+        let mdo_upper = src_upper.join("Configuration/Configuration.mdo");
+        std::fs::create_dir_all(mdo_upper.parent().unwrap()).unwrap();
+        std::fs::write(&mdo_upper, "<m/>").unwrap();
+        let (tx2, rx2) = unbounded();
+        let mut actor2 = NotifyActor::new(tx2, Arc::new(AtomicBool::new(false)));
+        actor2
+            .watched_only_file_entries
+            .insert(abs(&ext.join("src/Configuration/Configuration.mdo")));
+        actor2.watched_only_file_entries.insert(abs(&ext.join("src/Configuration.xml")));
+        actor2.process_event_paths(vec![src_upper], true);
+        assert!(
+            matches!(rx2.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&mdo_upper))),
+            "multi-segment case-insensitive appearance of SRC/Configuration/Configuration.mdo must emit WatchOnly"
+        );
+
+        // 3. Removing and recreating DT-INF inside a dynamically discovered sibling keeps the
+        //    dynamic PMF entry alive and re-arms the surviving sibling dir.
+        let dyn_dir = stdx::test_temp::tempdir().unwrap();
+        let dyn_root = dyn_dir.path().canonicalize().unwrap();
+        let fix = dyn_root.join("fix");
+        let fix_dt = fix.join("DT-INF");
+        let fix_pmf = fix_dt.join("PROJECT.PMF");
+        std::fs::create_dir_all(&fix_dt).unwrap();
+        std::fs::write(&fix_pmf, "Base-Project: other\n").unwrap();
+        let (tx3, rx3) = unbounded();
+        let mut actor3 = NotifyActor::new(tx3, Arc::new(AtomicBool::new(false)));
+        actor3.watched_only_dirs.insert(abs(&dyn_root));
+        give_a_live_watcher(&mut actor3);
+        actor3.watch(&dyn_root);
+        actor3.process_event_paths(vec![fix.clone()], true);
+        while rx3.try_recv().is_ok() {}
+        std::fs::remove_dir_all(&fix_dt).unwrap();
+        actor3.process_event_paths(vec![fix_dt.clone()], false);
+        assert_eq!(registered_of(&actor3).get(&fix), Some(&RecursiveMode::NonRecursive));
+        while rx3.try_recv().is_ok() {}
+        std::fs::create_dir_all(&fix_dt).unwrap();
+        std::fs::write(&fix_pmf, "Base-Project: cf\n").unwrap();
+        actor3.process_event_paths(vec![fix_dt], true);
+        assert!(
+            matches!(rx3.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&fix_pmf))),
+            "recreating DT-INF in a dynamically discovered sibling must emit WatchOnly for PMF"
+        );
+
+        // 4. Removing a directory from watched_dir_entries while keeping an exact WatchOnlyFile
+        //    under it downgrades its registration from Recursive to NonRecursive.
+        let dg = stdx::test_temp::tempdir().unwrap();
+        let src = dg.path().canonicalize().unwrap().join("Fix/src");
+        std::fs::create_dir_all(src.join("CommonModules/M")).unwrap();
+        let mut a = actor_with_watched_dirs(vec![dirs_for(&abs(&src), &["bsl"], &["mdo"])]);
+        give_a_live_watcher(&mut a);
+        a.watch(&src);
+        assert_eq!(registered_of(&a).get(&src), Some(&RecursiveMode::Recursive));
+        a.watched_dir_entries.clear();
+        let xml = src.join("Configuration.xml");
+        a.watched_only_file_entries.insert(abs(&xml));
+        insert_ci_parent_index(&mut a.watched_only_ci_by_parent, &abs(&xml));
+        a.release_watches_no_longer_requested();
+        a.watch(&xml);
+        assert_eq!(
+            registered_of(&a).get(&src),
+            Some(&RecursiveMode::NonRecursive),
+            "deactivated source root retained only for a marker file must downgrade to NonRecursive"
+        );
+
+        // 5. Removing dynamically watched directories prunes `dynamic_watch_only_dirs` with no leak.
+        let prune_dir = stdx::test_temp::tempdir().unwrap();
+        let epf_root = prune_dir.path().canonicalize().unwrap().join("epf");
+        std::fs::create_dir(&epf_root).unwrap();
+        let mut ap = actor_with_watched_dirs(vec![]);
+        ap.watched_only_dirs.insert(abs(&epf_root));
+        for i in 0..32 {
+            let p = epf_root.join(format!("P{i}"));
+            std::fs::create_dir(&p).unwrap();
+            ap.process_event_paths(vec![p.clone()], true);
+            std::fs::remove_dir(&p).unwrap();
+            ap.process_event_paths(vec![p], false);
+        }
+        assert!(
+            ap.dynamic_watch_only_dirs.borrow().is_empty(),
+            "removed directories must be pruned from dynamic_watch_only_dirs"
+        );
+
+        // 6. Creating empty `epf/` inside a recursive watched source root emits WatchOnly.
+        let epf_in_src_dir = stdx::test_temp::tempdir().unwrap();
+        let epf_src = epf_in_src_dir.path().canonicalize().unwrap().join("src");
+        std::fs::create_dir(&epf_src).unwrap();
+        let (tx_epf, rx_epf) = unbounded();
+        let mut a_epf = NotifyActor::new(tx_epf, Arc::new(AtomicBool::new(false)));
+        a_epf.watched_dir_entries.push(dirs_for(&abs(&epf_src), &["bsl"], &["mdo"]));
+        let new_epf = epf_src.join("epf");
+        std::fs::create_dir(&new_epf).unwrap();
+        a_epf.process_event_paths(vec![new_epf.clone()], true);
+        assert!(
+            matches!(rx_epf.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&new_epf))),
+            "creating empty src/epf inside recursive watched root must emit WatchOnly"
+        );
+
+        // 6b. Dynamically added external project with a blocking `src/Configuration/Configuration.mdo`
+        //     arms watches on `Configuration.mdo` so deleting that marker emits WatchOnly.
+        let blk_dir = stdx::test_temp::tempdir().unwrap();
+        let blk_epf = blk_dir.path().canonicalize().unwrap().join("epf");
+        std::fs::create_dir(&blk_epf).unwrap();
+        let (tx_blk, rx_blk) = unbounded();
+        let mut a_blk = NotifyActor::new(tx_blk, Arc::new(AtomicBool::new(false)));
+        a_blk.watched_only_dirs.insert(abs(&blk_epf));
+        let moved_e = blk_epf.join("E");
+        let cfg_mdo = moved_e.join("src/Configuration/Configuration.mdo");
+        std::fs::create_dir_all(cfg_mdo.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_mdo, "<mdclass:Configuration/>").unwrap();
+        let obj_dir = moved_e.join("src/ExternalReports/T");
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        std::fs::write(obj_dir.join("T.mdo"), "<mdclass:ExternalReport/>").unwrap();
+        a_blk.process_event_paths(vec![moved_e], true);
+        while rx_blk.try_recv().is_ok() {}
+        std::fs::remove_file(&cfg_mdo).unwrap();
+        a_blk.process_event_paths(vec![cfg_mdo.clone()], false);
+        assert!(
+            matches!(rx_blk.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&cfg_mdo))),
+            "deleting blocking Configuration.mdo inside newly moved external project must emit WatchOnly"
+        );
+
+        // 7. Removing EDT external object subdirectories under `ExternalReports` prunes
+        //    `dynamic_watch_only_entries` without leaking `.mdo` entries.
+        let er_dir = stdx::test_temp::tempdir().unwrap();
+        let er_root = er_dir.path().canonicalize().unwrap().join("src/ExternalReports");
+        std::fs::create_dir_all(&er_root).unwrap();
+        let mut a_er = actor_with_watched_dirs(vec![]);
+        a_er.watched_only_dirs.insert(abs(&er_root));
+        for i in 0..32 {
+            let t = er_root.join(format!("T{i}"));
+            std::fs::create_dir(&t).unwrap();
+            std::fs::write(t.join(format!("T{i}.mdo")), "<m/>").unwrap();
+            a_er.process_event_paths(vec![t.clone()], true);
+            std::fs::remove_dir_all(&t).unwrap();
+            a_er.process_event_paths(vec![t], false);
+        }
+        assert!(
+            a_er.dynamic_watch_only_entries.borrow().is_empty(),
+            "removing EDT external object dirs must prune dynamic_watch_only_entries"
+        );
+
+        // 8. Creating an excluded priority external container (`src/epf` in `hard_exclude`)
+        //    still emits WatchOnly so shadowing of fallback `epf/` triggers a live reload.
+        let ex_epf_dir = stdx::test_temp::tempdir().unwrap();
+        let ex_ws = ex_epf_dir.path().canonicalize().unwrap();
+        let ex_src = ex_ws.join("src");
+        std::fs::create_dir(&ex_src).unwrap();
+        let ex_epf = ex_src.join("epf");
+        let (tx_ex_epf, rx_ex_epf) = unbounded();
+        let mut a_ex_epf = NotifyActor::new(tx_ex_epf, Arc::new(AtomicBool::new(false)));
+        let mut cf_dirs = dirs_for(&abs(&ex_ws.join("cf")), &["bsl"], &["xml"]);
+        cf_dirs.hard_exclude = stdx::path_exclusion::ExcludedPaths::new([ex_epf.clone()]);
+        a_ex_epf.watched_dir_entries.push(cf_dirs);
+        a_ex_epf.watched_only_dirs.insert(abs(&ex_src));
+        std::fs::create_dir(&ex_epf).unwrap();
+        a_ex_epf.process_event_paths(vec![ex_epf.clone()], true);
+        assert!(
+            matches!(rx_ex_epf.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&ex_epf))),
+            "creating excluded priority src/epf must still emit WatchOnly"
+        );
+
+        // 9. Moving a ready Designer external export (`epf/P/Tool.xml` + `Tool/Ext/...`) into
+        //    a watched `epf/` container emits WatchOnly for `Tool.xml`, symmetrically to EDT.
+        let des_epf_dir = stdx::test_temp::tempdir().unwrap();
+        let des_epf = des_epf_dir.path().canonicalize().unwrap().join("epf");
+        std::fs::create_dir(&des_epf).unwrap();
+        let (tx_des, rx_des) = unbounded();
+        let mut a_des = NotifyActor::new(tx_des, Arc::new(AtomicBool::new(false)));
+        a_des.watched_only_dirs.insert(abs(&des_epf));
+        let des_p = des_epf.join("P");
+        std::fs::create_dir_all(des_p.join("Tool/Ext")).unwrap();
+        let des_xml = des_p.join("Tool.xml");
+        std::fs::write(
+            &des_xml,
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ExternalDataProcessor uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Tool</Name></Properties></ExternalDataProcessor></MetaDataObject>"#,
+        )
+        .unwrap();
+        a_des.process_event_paths(vec![des_p], true);
+        assert!(
+            matches!(rx_des.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&des_xml))),
+            "moving a ready Designer external into epf/ must emit WatchOnly for Tool.xml"
+        );
+
+        // 10. Valid 1C object name `build` inside a watched EDT external collection must still
+        //     be armed and emit WatchOnly for `build.mdo`.
+        let build_dir = stdx::test_temp::tempdir().unwrap();
+        let build_col = build_dir.path().canonicalize().unwrap().join("src/ExternalDataProcessors");
+        std::fs::create_dir_all(&build_col).unwrap();
+        let (tx_b, rx_b) = unbounded();
+        let mut a_b = NotifyActor::new(tx_b, Arc::new(AtomicBool::new(false)));
+        a_b.watched_only_dirs.insert(abs(&build_col));
+        let build_obj = build_col.join("build");
+        std::fs::create_dir(&build_obj).unwrap();
+        let build_mdo = build_obj.join("build.mdo");
+        std::fs::write(&build_mdo, "<m/>").unwrap();
+        a_b.process_event_paths(vec![build_obj], true);
+        assert!(
+            matches!(rx_b.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&build_mdo))),
+            "valid 1C external object named `build` must emit WatchOnly for build.mdo"
+        );
+
+        // 11. Uppercase `EPF/` container matches case-insensitively on case-insensitive filesystems.
+        let up_dir = stdx::test_temp::tempdir().unwrap();
+        let up_ws = up_dir.path().canonicalize().unwrap();
+        let (tx_u, rx_u) = unbounded();
+        let mut a_u = NotifyActor::new(tx_u, Arc::new(AtomicBool::new(false)));
+        a_u.watched_only_dirs.insert(abs(&up_ws));
+        let up_epf = up_ws.join("EPF");
+        std::fs::create_dir_all(up_epf.join("P/Tool/Ext")).unwrap();
+        let up_xml = up_epf.join("P/Tool.xml");
+        std::fs::write(&up_xml, "<MetaDataObject/>").unwrap();
+        a_u.process_event_paths(vec![up_epf.clone()], true);
+        assert!(
+            matches!(rx_u.try_recv(), Ok(loader::Message::WatchOnly { files }) if files.contains(&abs(&up_epf)) && files.contains(&abs(&up_xml))),
+            "uppercase EPF/ container must emit WatchOnly for EPF and P/Tool.xml"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_atomically_replaced_symlink_alias_keeps_delivering_events() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let ext = root.join("ext");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&ext).unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut handle = NotifyHandle::spawn(tx);
+        let marker = abs(&ws.join("bsl-analyzer.toml"));
+        std::fs::write(&marker, "").unwrap();
+        let link_abs = abs(&link);
+        handle.set_config(loader::Config {
+            load: vec![
+                loader::Entry::Directories(dirs_for(&link_abs, &["bsl"], &[])),
+                loader::Entry::Files(vec![marker.clone()]),
+            ],
+            watch: vec![0, 1],
+            version: 1,
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut finished = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Progress {
+                    n_done: LoadingProgress::Finished,
+                    config_version: 1,
+                    ..
+                }) => {
+                    finished = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(finished, "expected initial load to finish");
+        while rx.try_recv().is_ok() {}
+
+        let tmp = root.join("ext.new");
+        std::os::unix::fs::symlink(&ext, &tmp).unwrap();
+        std::fs::rename(&tmp, &link).unwrap();
+        // `marker` sits in `ws`, so inotify delivers its write after the `MOVED_TO` on `link`.
+        std::fs::write(&marker, "after-rename").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| p == &marker) =>
+                {
+                    saw_marker = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_marker, "expected marker event after symlink rename");
+
+        let probe = ext.join("AfterReplace.bsl");
+        std::fs::write(&probe, "Процедура П() КонецПроцедуры").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_probe = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| p.as_str().ends_with("AfterReplace.bsl")) =>
+                {
+                    saw_probe = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_probe,
+            "an atomically replaced symlink pointing to the same directory must stay watched"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rearm_replaced_symlink_respects_hard_exclude_and_keeps_exact_file_parents_narrow() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let allowed = root.join("allowed");
+        let hidden = root.join("hidden");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&hidden).unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&allowed, &link).unwrap();
+
+        let (tx, _rx) = unbounded();
+        let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));
+        give_a_live_watcher(&mut actor);
+        let mut dirs = dirs_for(&abs(&link), &["bsl"], &[]);
+        dirs.hard_exclude = stdx::path_exclusion::ExcludedPaths::new([hidden.clone()]);
+        actor.watched_dir_entries.push(dirs);
+        actor.watch(&link);
+        assert!(registered_of(&actor).contains_key(&link));
+
+        let tmp = root.join("ext.hidden");
+        std::os::unix::fs::symlink(&hidden, &tmp).unwrap();
+        std::fs::rename(&tmp, &link).unwrap();
+        actor.rearm_replaced_symlink_watches(std::slice::from_ref(&link));
+        assert!(
+            !registered_of(&actor).contains_key(&link),
+            "a symlink atomically redirected into hard_exclude must not be re-watched"
+        );
+
+        // Non-recursive parent of an exact watch_only_file with an exclusion below it
+        // must stay non-recursive and must not watch unrelated sibling subdirectories.
+        let real = root.join("real");
+        std::fs::create_dir_all(real.join("skip")).unwrap();
+        std::fs::create_dir_all(real.join("unrelated/deep")).unwrap();
+        let other = root.join("other");
+        std::os::unix::fs::symlink(&real, &other).unwrap();
+        let exact_file = abs(&other.join("Configuration.xml"));
+        let mut dirs2 = dirs_for(&abs(&ws), &["bsl"], &[]);
+        dirs2.hard_exclude = stdx::path_exclusion::ExcludedPaths::new([real.join("skip")]);
+        actor.watched_dir_entries.push(dirs2);
+        actor.watched_only_file_entries.insert(exact_file.clone());
+        actor.watch(exact_file.as_ref());
+        assert_eq!(registered_of(&actor).get(&other), Some(&RecursiveMode::NonRecursive));
+        assert!(!registered_of(&actor).contains_key(&other.join("unrelated")));
+
+        let tmp2 = root.join("other.new");
+        std::os::unix::fs::symlink(&real, &tmp2).unwrap();
+        std::fs::rename(&tmp2, &other).unwrap();
+        actor.rearm_replaced_symlink_watches(std::slice::from_ref(&other));
+        assert_eq!(registered_of(&actor).get(&other), Some(&RecursiveMode::NonRecursive));
+        assert!(
+            !registered_of(&actor).contains_key(&other.join("unrelated")),
+            "re-arming an exact-file parent symlink must not walk unrelated siblings"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rearm_replaced_symlink_recovers_nested_include_under_excluded_symlink() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let ext = root.join("ext");
+        let ext_src = ext.join("src");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir_all(&ext_src).unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+        let marker = abs(&ws.join("bsl-analyzer.toml"));
+        std::fs::write(&marker, "").unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut handle = NotifyHandle::spawn(tx);
+        let mut dirs = dirs_for(&abs(&ws), &["bsl"], &[]);
+        dirs.exclude.push(abs(&link));
+        dirs.include.push(abs(&link.join("src")));
+        handle.set_config(loader::Config {
+            load: vec![
+                loader::Entry::Directories(dirs),
+                loader::Entry::Files(vec![marker.clone()]),
+            ],
+            watch: vec![0, 1],
+            version: 1,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Progress { n_done: LoadingProgress::Finished, .. }) => break,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => panic!("vfs-notify exited early"),
+            }
+        }
+        while rx.try_recv().is_ok() {}
+
+        let tmp = root.join("ext.new");
+        std::os::unix::fs::symlink(&ext, &tmp).unwrap();
+        std::fs::rename(&tmp, &link).unwrap();
+        std::fs::write(&marker, "# touch\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| *p == marker) =>
+                {
+                    saw_marker = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_marker, "marker event should arrive after atomic symlink replacement");
+
+        std::fs::write(ext_src.join("AfterReplace.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_probe = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| p.as_str().ends_with("AfterReplace.bsl")) =>
+                {
+                    saw_probe = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_probe,
+            "a nested include beneath an excluded symlink must stay watched after atomic replacement"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rearm_replaced_symlink_recovers_when_symlink_is_replaced_by_real_directory() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let ext = root.join("ext");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&ext).unwrap();
+        let link = ws.join("ext");
+        std::os::unix::fs::symlink(&ext, &link).unwrap();
+        let marker = abs(&ws.join("bsl-analyzer.toml"));
+        std::fs::write(&marker, "").unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut handle = NotifyHandle::spawn(tx);
+        handle.set_config(loader::Config {
+            load: vec![
+                loader::Entry::Directories(dirs_for(&abs(&link), &["bsl"], &[])),
+                loader::Entry::Files(vec![marker.clone()]),
+            ],
+            watch: vec![0, 1],
+            version: 1,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Progress { n_done: LoadingProgress::Finished, .. }) => break,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => panic!("vfs-notify exited early"),
+            }
+        }
+        while rx.try_recv().is_ok() {}
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::rename(&ext, &link).unwrap();
+        std::fs::write(&marker, "# touch\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| *p == marker) =>
+                {
+                    saw_marker = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_marker, "marker event should arrive after replacing symlink with real dir");
+
+        std::fs::write(link.join("AfterReplace.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut saw_probe = false;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| p.as_str().ends_with("AfterReplace.bsl")) =>
+                {
+                    saw_probe = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_probe, "a registered symlink replaced by a real directory must remain watched");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn unregistered_ancestor_move_unwatches_descendant_inotify_watch() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ws = root.join("ws");
+        let p_src = ws.join("P/src");
+        let q_dir = ws.join("Q");
+        std::fs::create_dir_all(&p_src).unwrap();
+        let marker = abs(&ws.join("bsl-analyzer.toml"));
+        std::fs::write(&marker, "").unwrap();
+
+        let (tx, rx) = unbounded();
+        let mut handle = NotifyHandle::spawn(tx);
+        let dirs = dirs_for(&abs(&p_src), &["bsl"], &[]);
+        handle.set_config(loader::Config {
+            load: vec![
+                loader::Entry::Directories(dirs),
+                loader::Entry::Files(vec![marker.clone()]),
+            ],
+            watch: vec![0, 1],
+            version: 1,
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Progress { n_done: LoadingProgress::Finished, .. }) => break,
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => panic!("vfs-notify exited early"),
+            }
+        }
+        while rx.try_recv().is_ok() {}
+
+        // Move unregistered intermediate directory `ws/P` -> `ws/Q` while `ws` is watched
+        // non-recursively (via `marker`) and `ws/P/src` is watched recursively.
+        std::fs::rename(ws.join("P"), &q_dir).unwrap();
+        std::fs::write(&marker, "# barrier 1\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_marker = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files })
+                    if files.iter().any(|(p, _)| *p == marker) =>
+                {
+                    saw_marker = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(saw_marker, "marker event should arrive after moving ws/P to ws/Q");
+        while rx.try_recv().is_ok() {}
+
+        // Writing inside moved `ws/Q/src` must not fire an event under the stale `ws/P/src`
+        // spelling because `ws/P/src`'s inotify watch was unwatched when `ws/P` moved.
+        std::fs::write(q_dir.join("src/Ghost.bsl"), "Процедура П() КонецПроцедуры").unwrap();
+        std::fs::write(&marker, "# barrier 2\n").unwrap();
+        let barrier = Instant::now() + Duration::from_secs(10);
+        let mut saw_ghost = false;
+        let mut saw_barrier2 = false;
+        while Instant::now() < barrier {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(loader::Message::Changed { files }) => {
+                    if files.iter().any(|(p, _)| p.as_str().ends_with("Ghost.bsl")) {
+                        saw_ghost = true;
+                    }
+                    if files.iter().any(|(p, contents)| {
+                        *p == marker && contents.as_deref() == Some(b"# barrier 2\n")
+                    }) {
+                        saw_barrier2 = true;
+                        break;
+                    }
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_barrier2,
+            "second marker barrier must arrive before asserting Ghost.bsl absence"
+        );
+        assert!(
+            !saw_ghost,
+            "moving an unregistered ancestor must unwatch its descendant inotify watch"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_alias_expansion_fans_out_across_canonical_siblings() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("real");
+        let alias = root.join("alias");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let (tx, _rx) = unbounded();
+        let mut actor = NotifyActor::new(tx, Arc::new(AtomicBool::new(false)));
+        give_a_live_watcher(&mut actor);
+        {
+            let (state, _) = actor.watcher.as_ref().unwrap();
+            let mut state = state.borrow_mut();
+            state.canonical_at_watch.insert(real.clone(), real.clone());
+            state.canonical_at_watch.insert(alias.clone(), real.clone());
+        }
+        let expanded = actor.expand_macos_canonical_aliases(vec![alias.join("A.bsl")]);
+        assert!(expanded.contains(&alias.join("A.bsl")));
+        assert!(expanded.contains(&real.join("A.bsl")));
     }
 }

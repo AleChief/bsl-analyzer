@@ -697,6 +697,62 @@ fn a_literal_containing_a_keyword_is_not_an_operator() {
     assert_eq!(*op, BinaryOp::Eq);
 }
 
+/// `{…}` makes a join optional for the data composition; the query reads the same table
+/// under the same alias and condition.
+#[test]
+fn joins_in_braces_lower_like_the_same_joins_without_them() {
+    let joins_of = |sdbl: &str| {
+        let hir = lower_query(sdbl);
+        hir.joins
+            .iter()
+            .map(|join| {
+                (
+                    join.join_type,
+                    join.table.full_name.clone(),
+                    join.table.alias.as_ref().map(|alias| alias.to_string()),
+                    join.condition.is_some(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let braced = "ВЫБРАТЬ Т.Код ИЗ Справочник.Валюты КАК Т \
+                  {ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Курсы КАК К \
+                       {ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Банки КАК Б ПО К.Банк = Б.Ссылка} \
+                   ПО К.Валюта = Т.Ссылка \
+                   ПОЛНОЕ СОЕДИНЕНИЕ Справочник.Страны КАК С ПО С.Валюта = Т.Ссылка \
+                       {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Города КАК Г ПО Г.Страна = С.Ссылка}} \
+                  ПРАВОЕ СОЕДИНЕНИЕ Справочник.Счета КАК Сч ПО Сч.Валюта = Т.Ссылка";
+
+    let joins = joins_of(braced);
+
+    assert_eq!(joins, joins_of(&braced.replace(['{', '}'], "")));
+    let read: Vec<_> = joins.iter().map(|(kind, table, ..)| (*kind, table.as_str())).collect();
+    assert_eq!(
+        read,
+        [
+            (JoinType::Inner, "Справочник.Банки"),
+            (JoinType::Left, "РегистрСведений.Курсы"),
+            (JoinType::Full, "Справочник.Страны"),
+            (JoinType::Left, "Справочник.Города"),
+            (JoinType::Right, "Справочник.Счета"),
+        ]
+    );
+}
+
+#[test]
+fn comments_in_braced_join_extension_do_not_change_join_type() {
+    for query in [
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Товары КАК Т \
+         {ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Группы КАК Г ПО Г.Ссылка = Т.Группа // Полное наименование\n}",
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Товары КАК Т \
+         {// Левое примечание\nВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Группы КАК Г ПО Г.Ссылка = Т.Группа}",
+    ] {
+        let plain = query.replace(['{', '}'], "");
+        assert_eq!(lower_query(&plain).joins[0].join_type, JoinType::Inner, "{plain}");
+        assert_eq!(lower_query(query).joins[0].join_type, JoinType::Inner, "{query}");
+    }
+}
+
 #[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
@@ -1755,12 +1811,11 @@ fn test_join_paren_field_resolution() {
     let ast = parser::parse_sdbl(query);
 
     let mut config = bsl_metadata::Configuration::new("Test");
-    let catalog = bsl_metadata::MetadataObject {
-        mdo_type: bsl_metadata::MdoType::Catalog,
-        name: "Валюты".to_string(),
-        name_en: None,
-        read_properties: Default::default(),
-        attributes: vec![
+    let catalog = bsl_metadata::MetadataObject::with_details(
+        bsl_metadata::MdoType::Catalog,
+        "Валюты",
+        None,
+        vec![
             bsl_metadata::Attribute {
                 name: "Ссылка".to_string(),
                 name_en: Some("Ref".to_string()),
@@ -1775,26 +1830,7 @@ fn test_join_paren_field_resolution() {
                 attr_type: bsl_metadata::AttributeType::String { length: Some(10) },
             },
         ],
-        tabular_sections: vec![],
-        children: vec![],
-        enum_values: vec![],
-        predefined_items: vec![],
-        predefined_unread: false,
-        predefined_read: false,
-        check_unique: false,
-        code_series: bsl_metadata::CodeSeries::default(),
-        constant_type: None,
-        register_records: vec![],
-        max_ext_dimension_count: None,
-        uuid: None,
-        object_belonging: bsl_metadata::ObjectBelonging::Own,
-        extended_configuration_object: None,
-        common_attributes: Vec::new(),
-        independent_separators: Vec::new(),
-        common_attributes_open: false,
-        known_absent_standard_attributes: Vec::new(),
-        unknown_conditional_standard_attributes: Vec::new(),
-    };
+    );
     config.add_metadata_object(catalog);
 
     let package = lower_sdbl_to_hir(&ast, Some(std::sync::Arc::new(config)));

@@ -222,11 +222,15 @@ assert selects and all(re.fullmatch(r"\s+select: \"[^\"]*\"", line) for line in 
 legs = dict(re.findall(r"^\s+- shard: (\S+)\n\s+select: \"([^\"]*)\"$", check, re.MULTILINE))
 assert len(legs) == len(selects), legs
 words = {shard: shlex.split(select) for shard, select in legs.items()}
+unit_legs = sorted(shard for shard in legs if shard.startswith("unit-"))
+assert unit_legs and unit_legs[0] == "unit-a" and len(unit_legs) >= 2, unit_legs
 skipped = {words["unit-a"][i + 1] for i, word in enumerate(words["unit-a"]) if word == "--skip"}
-filtered = set(words["unit-b"][words["unit-b"].index("--") + 1:])
-assert skipped and skipped == filtered, f"unit-a skips {skipped}, unit-b runs {filtered}"
+filtered_lists = [words[s][words[s].index("--") + 1:] for s in unit_legs[1:]]
+filtered = [item for sub in filtered_lists for item in sub]
+assert len(filtered) == len(set(filtered)), f"duplicate filters across unit legs: {filtered}"
+assert skipped and skipped == set(filtered), f"unit-a skips {skipped}, other unit legs run {set(filtered)}"
 assert not any("-p" in leg for leg in words.values()), "a check leg selects a package"
-assert all(legs[shard].startswith("--lib --bins --") for shard in ("unit-a", "unit-b")), legs
+assert all(legs[shard].startswith("--lib --bins --") for shard in unit_legs), legs
 assert sum("--examples" in leg for leg in words.values()) == 1, "examples must be built by one leg"
 assert re.search(
     r"^      - if: \$\{\{ !cancelled\(\) && matrix\.shard == 'unit-b' \}\}\n"
@@ -252,6 +256,36 @@ alphabet = string.ascii_letters + string.digits + "_"
 for name in sorted(targets | set(alphabet) | {c + "x" for c in alphabet}):
     matched = [mask for mask in masks if fnmatch.fnmatchcase(name, mask)]
     assert len(matched) == 1, f"integration target {name!r} falls under {matched}"
+
+referenced_shards = set(re.findall(r"matrix\.shard == '([^']+)'", check))
+assert referenced_shards <= set(legs), (
+    f"check references unknown shards: {sorted(referenced_shards - set(legs))}"
+)
+named_int_step = re.findall(
+    r"^      - name: Named integration regressions exist\n(.*?)(?=^      - |^  \S|\Z)",
+    check,
+    re.MULTILINE | re.DOTALL,
+)
+assert len(named_int_step) == 1, "expected one Named integration regressions exist step"
+if_shards = set(re.findall(r"matrix\.shard == '([^']+)'", named_int_step[0]))
+case_branches = re.findall(
+    r"^            ([a-z0-9-]+)\)\n(.*?)^              ;;$",
+    named_int_step[0],
+    re.MULTILINE | re.DOTALL,
+)
+case_shards = {shard for shard, _ in case_branches}
+assert if_shards and if_shards == case_shards, (
+    f"Named integration regressions if-shards {sorted(if_shards)} != case-shards {sorted(case_shards)}"
+)
+shard_masks = {
+    shard: [leg[i + 1] for i, word in enumerate(leg) if word == "--test"]
+    for shard, leg in words.items()
+}
+for shard, body in case_branches:
+    for target in re.findall(r"--test\s+(\S+)", body):
+        assert any(fnmatch.fnmatchcase(target, mask) for mask in shard_masks[shard]), (
+            f"Named integration target {target!r} does not belong to shard {shard!r} ({shard_masks[shard]})"
+        )
 
 def seam_leaks(packages):
     """Every way a `test-seams` feature can reach a build other than through a
@@ -287,12 +321,12 @@ assert any(
     for package in metadata["packages"] for dependency in package["dependencies"]
 ), "no dev-dependency uses a test seam: the check above looked at nothing"
 
-# Every job restricts rust-cache saving to develop (and matrix jobs to one writer leg).
-# Only single-unification test jobs enable cache-on-failure, on the exact same predicate.
+# Every Rust job restricts rust-cache saving to develop (and matrix jobs to one writer leg).
+# Single-unification test jobs enable cache-on-failure on the exact same predicate.
+NO_RUST_CACHE_JOBS = {"changes"}
 RUST_CACHE_SAVE_IF = {
     "lint": "${{ github.ref == 'refs/heads/develop' }}",
     "check": "${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' }}",
-    "corpus-contract": "${{ github.ref == 'refs/heads/develop' }}",
     "windows-mcp-contract": "${{ github.ref == 'refs/heads/develop' }}",
     "windows-mcp": "${{ github.ref == 'refs/heads/develop' }}",
     "windows-analyzer": "${{ github.ref == 'refs/heads/develop' }}",
@@ -300,10 +334,23 @@ RUST_CACHE_SAVE_IF = {
     "windows-build": "${{ github.ref == 'refs/heads/develop' }}",
     "partitioned-baseline-scale": "${{ github.ref == 'refs/heads/develop' && endsWith(matrix.shard, '-partitioned') }}",
 }
-CACHE_ON_FAILURE_JOBS = {"check", "windows-mcp", "windows-analyzer", "partitioned-baseline-scale"}
-assert set(jobs) == set(RUST_CACHE_SAVE_IF), f"update RUST_CACHE_SAVE_IF for {set(jobs) ^ set(RUST_CACHE_SAVE_IF)}"
+CACHE_ON_FAILURE_JOBS = {
+    "check",
+    "windows-mcp-contract",
+    "windows-mcp",
+    "windows-analyzer",
+    "windows-core",
+    "partitioned-baseline-scale",
+}
+assert set(jobs) - NO_RUST_CACHE_JOBS == set(RUST_CACHE_SAVE_IF), (
+    f"update RUST_CACHE_SAVE_IF for {(set(jobs) - NO_RUST_CACHE_JOBS) ^ set(RUST_CACHE_SAVE_IF)}"
+)
+assert NO_RUST_CACHE_JOBS.issubset(jobs), f"missing non-cache jobs {NO_RUST_CACHE_JOBS - set(jobs)}"
 
 for name, body in jobs.items():
+    if name in NO_RUST_CACHE_JOBS:
+        assert "Swatinem/rust-cache" not in body, f"{name}: unexpected rust-cache step"
+        continue
     steps = re.findall(
         r"^      - uses: Swatinem/rust-cache@v2\n((?:        [^\n]*\n|[ ]*(?:#[^\n]*)?\n)*)",
         body,
@@ -354,6 +401,30 @@ for name in ("windows-mcp", "windows-analyzer"):
     assert len(run_blocks) == 1 and re.search(r"^\s+run_tests\s+", run_blocks[0], re.MULTILINE), (
         f"{name}: first test step after clippy must call `run_tests` in `run:` even on develop clippy failure"
     )
+
+SCCACHE_RW_MODE = {
+    "lint": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "check": "${{ github.ref == 'refs/heads/develop' && matrix.shard == 'unit-a' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-mcp-contract": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-mcp": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-analyzer": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+    "windows-core": "${{ github.ref == 'refs/heads/develop' && 'READ_WRITE' || 'READ_ONLY' }}",
+}
+for name, expected_rw in SCCACHE_RW_MODE.items():
+    body = jobs[name]
+    assert "mozilla-actions/sccache-action@" in body, f"{name}: missing sccache-action step"
+    m = re.search(r"^\s+SCCACHE_GHA_RW_MODE:\s*(.+)$", body, re.MULTILINE)
+    assert m and m.group(1).strip() == expected_rw, (
+        f"{name}: SCCACHE_GHA_RW_MODE ({m.group(1).strip() if m else None!r}) must be {expected_rw!r}"
+    )
+    assert re.search(
+        r"^      - name: Report sccache stats\n"
+        r"        if: always\(\)\n"
+        r"        continue-on-error: true\n"
+        r"        run: sccache --show-stats$",
+        body,
+        re.MULTILINE,
+    ), f"{name}: missing always() sccache --show-stats step"
 
 
 print(

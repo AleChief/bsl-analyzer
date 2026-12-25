@@ -354,11 +354,16 @@ impl GraphState {
         // The exclusions travel with the roots: the same roots under a new `[source].exclude`
         // are a different coverage, and the live project is the one to be followed.
         if !hub.ensure_scope(
-            &crate::change_hub::watch_targets_for(root, &{
-                let mut roots = scan_roots.to_vec();
-                roots.extend(live.semantic_dependency_roots());
-                roots
-            }),
+            &crate::change_hub::watch_targets_for_scoped(
+                root,
+                &{
+                    let mut roots = scan_roots.to_vec();
+                    roots.extend(live.semantic_dependency_roots());
+                    roots
+                },
+                &live.user_excluded,
+                live.auto_discover_extensions,
+            ),
             &live.user_excluded,
             declaration_epoch,
         ) {
@@ -1367,11 +1372,12 @@ impl GraphState {
                 Ok(result) => result,
                 Err(error)
                     if error.reason == LoadFailureReason::TransientRefusal
-                        && self.observation() > coherence_cutoff =>
+                        && self.observation() > coherence_cutoff
+                        && incremental_coherence.is_some() =>
                 {
                     let coherence = incremental_coherence
                         .take()
-                        .unwrap_or(BuildCoherence { cursor: None, cutoff: coherence_cutoff });
+                        .expect("incremental coherence was checked above");
                     apply_patch_candidate(
                         self, &project, &pre, &patch, &meta, &db_path, &plan, coherence,
                     )?
@@ -2226,6 +2232,21 @@ fn candidate_marker_path(candidate: &Path) -> PathBuf {
     candidate.with_extension("db.owner")
 }
 
+fn remove_candidate_files(candidate: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = candidate.with_file_name(format!(
+            "{}{suffix}",
+            candidate.file_name().and_then(|name| name.to_str()).unwrap_or("bsl-graph.pending.db")
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+    // Keep the owner marker if the database itself could not be removed, so the next check
+    // does not misclassify our own leftover file as one of unknown origin.
+    if !candidate.exists() {
+        let _ = std::fs::remove_file(candidate_marker_path(candidate));
+    }
+}
+
 /// What a replacement found next to the graph may be used for.
 enum CandidateState {
     Absent,
@@ -2453,9 +2474,13 @@ fn build_candidate(
             Ok(None) => {
                 if pending.resumable {
                     *lock_recover(&graph.pending_candidate) = Some(pending);
+                    return Err(LoadFailure::refused(
+                        "straddled graph candidate could not be proven coherent within its catch-up budget",
+                    ));
                 }
+                remove_candidate_files(candidate);
                 return Err(LoadFailure::refused(
-                    "straddled graph candidate could not be proven coherent within its catch-up budget",
+                    "straddled graph candidate cannot finish incrementally; candidate discarded",
                 ));
             }
         }
@@ -2941,10 +2966,13 @@ fn catch_up_straddled_candidate(
             return Ok(None);
         }
         let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
-        if std::time::Instant::now() >= deadline {
+        if !universe.clean() {
+            // A file that stays unreadable would refuse every resume, while a full build
+            // publishes over it and marks the graph `force_stale`.
+            pending.resumable = false;
             return Ok(None);
         }
-        if !universe.clean() {
+        if std::time::Instant::now() >= deadline {
             return Ok(None);
         }
         let Some(fingerprint) = super::scan::fingerprint_of_project(&universe.stats, &project)
@@ -3097,6 +3125,9 @@ fn catch_up_straddled_candidate(
                 .caller_delta_plan(&refs, project.search_roots.as_ref())
                 .map_err(LoadFailure::operation)?
             else {
+                // Only a full build finds these callers. Resuming would plan the same delta
+                // and decline it again, and the graph would never publish.
+                pending.resumable = false;
                 return Ok(None);
             };
             reprojection.extend(callers);
@@ -3199,22 +3230,37 @@ fn apply_patch_candidate(
 ) -> Result<PatchApplication, LoadFailure> {
     let started = std::time::Instant::now();
     let deadline = started + INCREMENTAL_CANDIDATE_BUDGET;
+    let mut discarded = false;
     let result = apply_patch_candidate_inner(
-        graph, project, universe, patch, meta, db_path, plan, coherence, deadline,
+        graph,
+        project,
+        universe,
+        patch,
+        meta,
+        db_path,
+        plan,
+        coherence,
+        deadline,
+        &mut discarded,
     );
+    let outcome = match &result {
+        Ok(_) => "published",
+        Err(failure) if failure.reason == LoadFailureReason::TransientRefusal => {
+            if discarded {
+                "discarded"
+            } else {
+                "candidate_pending"
+            }
+        }
+        Err(_) => "failed",
+    };
     if let Some(context) = bsl_search::lifecycle::Context::current() {
         context.graph_event(
             bsl_search::lifecycle::GraphObservation::new(
                 "incremental_reload",
                 "budget_or_straddle",
                 "candidate_install",
-                match &result {
-                    Ok(_) => "published",
-                    Err(failure) if failure.reason == LoadFailureReason::TransientRefusal => {
-                        "candidate_pending"
-                    }
-                    Err(_) => "failed",
-                },
+                outcome,
             )
             .with_counts(
                 Some(plan.changed.len() as u64),
@@ -3226,7 +3272,7 @@ fn apply_patch_candidate(
         );
     }
     if let Err(failure) = &result {
-        tracing::warn!(graph_operation = "candidate_pending", reason_code = ?failure.reason, "private graph candidate did not publish");
+        tracing::warn!(graph_operation = outcome, reason_code = ?failure.reason, "private graph candidate did not publish");
     }
     result
 }
@@ -3242,6 +3288,7 @@ fn apply_patch_candidate_inner(
     plan: &PatchPlan,
     coherence: BuildCoherence,
     deadline: std::time::Instant,
+    discarded: &mut bool,
 ) -> Result<PatchApplication, LoadFailure> {
     use rusqlite::backup::{Backup, StepResult};
 
@@ -3310,8 +3357,7 @@ fn apply_patch_candidate_inner(
             let marker = std::fs::read_to_string(candidate_marker_path(&candidate))
                 .ok()
                 .and_then(|text| serde_json::from_str::<CandidateMarker>(&text).ok());
-            if !matches!(marker, Some(marker) if marker.format == crate::graph_db::SCHEMA_VERSION && marker.base.as_deref() == base)
-            {
+            if !matches!(marker, Some(marker) if marker.format <= crate::graph_db::SCHEMA_VERSION) {
                 return Err(LoadFailure::operation(format!(
                     "an unrelated graph replacement is at {}; it is neither used nor overwritten",
                     candidate.display()
@@ -3545,13 +3591,18 @@ fn apply_patch_candidate_inner(
                             .map_err(LoadFailure::operation)?;
                     }
                     _ => {
-                        marker.complete = false;
-                        write_candidate_marker(&candidate, &marker)?;
                         if pending.resumable {
+                            marker.complete = false;
+                            write_candidate_marker(&candidate, &marker)?;
                             *lock_recover(&graph.pending_candidate) = Some(pending);
+                            return Err(LoadFailure::refused(
+                                "workspace changed while the private graph candidate was prepared; catch-up remains pending",
+                            ));
                         }
+                        *discarded = true;
+                        remove_candidate_files(&candidate);
                         return Err(LoadFailure::refused(
-                            "workspace changed while the private graph candidate was prepared; catch-up remains pending",
+                            "workspace changed while the private graph candidate was prepared; private candidate discarded",
                         ));
                     }
                 },
@@ -6257,6 +6308,346 @@ mod tests {
         hub.shutdown();
     }
 
+    /// The callers of a form module are found only by a full build. A new exported method
+    /// landing there while a patch is prepared must not leave a candidate that no resume can
+    /// finish.
+    #[test]
+    fn a_patch_catch_up_that_needs_a_full_build_drops_its_candidate() {
+        const FORM: &str = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        let hub = crate::graph::test_support::workspace_hub(root);
+        assert!(hub.wait_until_watching());
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf())
+            .with_change_hub(hub.clone())
+            .with_patch_precommit_hook_for_test(Arc::new(move |graph| {
+                let before = graph.observation();
+                write(
+                    &hook_root,
+                    FORM,
+                    "Процедура Первая() Экспорт\nКонецПроцедуры\nПроцедура Вторая() Экспорт\nКонецПроцедуры",
+                );
+                crate::graph::test_support::wait_for_hub_seq_above(&hook_hub, before);
+            }));
+        graph.ensure_loading();
+        wait_ready(&graph);
+        let before = hub.seq();
+        write(
+            root,
+            "CommonModules/Сервер/Ext/Module.bsl",
+            "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции",
+        );
+        crate::graph::test_support::wait_for_hub_seq_above(&hub, before);
+
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Refused(failure) => {
+                assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+                assert!(
+                    !failure.message.contains("catch-up remains pending"),
+                    "a discarded candidate must not report pending catch-up: {}",
+                    failure.message,
+                );
+            }
+            _ => panic!("the patch straddled the form edit and cannot publish"),
+        }
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        assert!(!candidate.exists(), "a discarded private candidate must not remain on disk");
+        assert!(
+            !candidate_marker_path(&candidate).exists(),
+            "a discarded candidate marker must not remain on disk",
+        );
+        assert_the_next_build_publishes(root, &graph);
+        hub.shutdown();
+    }
+
+    /// Dropping a non-resumable private candidate must also remove its on-disk files so an
+    /// in-place patch advancing `publication_id` does not make the next private candidate see
+    /// its own stale file as an unrelated replacement.
+    #[test]
+    fn a_discarded_patch_candidate_does_not_block_later_private_patches() {
+        const FORM: &str = "CommonForms/Форма/Ext/Form/Module.bsl";
+        const SERVER: &str = "CommonModules/Сервер/Ext/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf())
+            .with_change_hub(hub.clone())
+            .with_patch_precommit_hook_for_test(Arc::new(move |_| {
+                write(
+                    &hook_root,
+                    FORM,
+                    "Процедура Первая() Экспорт\nКонецПроцедуры\nПроцедура Вторая() Экспорт\nКонецПроцедуры",
+                );
+                hook_hub.deliver_modified_for_test(&hook_root.join(FORM));
+            }));
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Refused(failure) => {
+                assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+            }
+            _ => panic!("the patch straddled the form edit and cannot publish"),
+        }
+
+        // Revert the form edit so the remaining body edit publishes in place and advances
+        // publication_id without touching the candidate path.
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        hub.deliver_modified_for_test(&root.join(FORM));
+        graph.run_load(true);
+        assert_eq!(stored_revision(&graph_db_path(root)), 2);
+
+        // The next edit takes the private-candidate path over the new publication_id.
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 3;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        graph.inject_next_patch_budget_for_test();
+        match graph.try_incremental_reload(root, 3, hub.seq()) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::Refused(error) => {
+                panic!("later private patch failed: {:?}: {}", error.reason, error.message);
+            }
+            PublishAttemptOutcome::FallBack => {
+                panic!("later private patch unexpectedly fell back to full build");
+            }
+        }
+        assert_eq!(stored_revision(&graph_db_path(root)), 3);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn a_budget_straddled_patch_keeps_its_resumable_candidate_for_the_next_load() {
+        const SERVER: &str = "CommonModules/Сервер/Ext/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf())
+            .with_change_hub(hub.clone())
+            .with_patch_precommit_hook_for_test(Arc::new(move |_| {
+                write(
+                    &hook_root,
+                    SERVER,
+                    "&НаСервере\nФункция Считать() Экспорт\nВозврат 3;\nКонецФункции",
+                );
+                hook_hub.deliver_modified_for_test(&hook_root.join(SERVER));
+            }));
+        graph.ensure_loading();
+        wait_ready(&graph);
+        assert_eq!(graph.full_builds_started.load(Ordering::SeqCst), 1);
+
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        graph.inject_next_patch_budget_for_test();
+        graph.yield_next_catchup_step_for_test();
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Refused(failure) => {
+                assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+            }
+            _ => panic!("the yielded catch-up must keep its private candidate pending"),
+        }
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        assert!(lock_recover(&graph.pending_candidate).is_some());
+        assert!(candidate.exists(), "a resumable private candidate must remain on disk");
+
+        graph.run_load(true);
+        assert_eq!(graph.full_builds_started.load(Ordering::SeqCst), 1);
+        assert_eq!(stored_revision(&graph_db_path(root)), 2);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn a_stale_candidate_from_an_earlier_publication_is_replaced_by_a_private_patch() {
+        const SERVER: &str = "CommonModules/Сервер/Ext/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.ensure_loading();
+        wait_ready(&graph);
+
+        let db = graph_db_path(root);
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        fs::copy(&db, &candidate).unwrap();
+        let format = crate::graph_db::SCHEMA_VERSION;
+        fs::write(
+            candidate_marker_path(&candidate),
+            format!(r#"{{"format":{format},"base":"earlier-publication","complete":false}}"#),
+        )
+        .unwrap();
+
+        write(root, SERVER, "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции");
+        hub.deliver_modified_for_test(&root.join(SERVER));
+        graph.inject_next_patch_budget_for_test();
+        match graph.try_incremental_reload(root, 2, hub.seq()) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::Refused(error) => {
+                panic!(
+                    "private patch failed over stale candidate: {:?}: {}",
+                    error.reason, error.message
+                );
+            }
+            PublishAttemptOutcome::FallBack => {
+                panic!("private patch unexpectedly fell back to full build");
+            }
+        }
+        assert_eq!(stored_revision(&db), 2);
+        hub.shutdown();
+    }
+
+    #[test]
+    fn resume_keeps_a_newer_schema_candidate_intact_on_error() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        let hub = crate::graph::test_support::manual_workspace_hub(root);
+        let edit_once = std::sync::atomic::AtomicBool::new(false);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.yield_next_catchup_step_for_test();
+        graph.set_build_candidate_hook_for_test(Arc::new(move |_| {
+            if edit_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let rel = "CommonModules/Сервер/Ext/Module.bsl";
+            write(
+                &hook_root,
+                rel,
+                "&НаСервере\nФункция Считать() Экспорт\nВозврат 7;\nКонецФункции",
+            );
+            hook_hub.deliver_modified_for_test(&hook_root.join(rel));
+        }));
+
+        assert!(build_and_publish_graph_file(root, 1, &graph, None).is_err());
+        let candidate = graph.cache().unwrap().graph_candidate_path();
+        Connection::open(&candidate)
+            .unwrap()
+            .execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+                [(crate::graph_db::SCHEMA_VERSION + 1).to_string()],
+            )
+            .unwrap();
+        let before = fs::read(&candidate).unwrap();
+        let project =
+            crate::graph::ProjectSnapshot::load_excluding(root, &graph.cache_exclusions());
+        hub.degrade_external();
+        assert!(resume_pending_full_candidate(root, &graph, &project, 2, None).unwrap().is_none());
+        assert_eq!(
+            fs::read(&candidate).unwrap(),
+            before,
+            "a newer-schema candidate must remain untouched when resume declines early",
+        );
+        hub.shutdown();
+    }
+
+    #[test]
+    fn a_full_catch_up_that_needs_a_full_build_drops_its_candidate() {
+        const FORM: &str = "CommonForms/Форма/Ext/Form/Module.bsl";
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write(root, FORM, "Процедура Первая() Экспорт\nКонецПроцедуры");
+        let hub = crate::graph::test_support::workspace_hub(root);
+        assert!(hub.wait_until_watching());
+        let edit_once = std::sync::atomic::AtomicBool::new(false);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.set_build_candidate_hook_for_test(Arc::new(move |graph| {
+            if edit_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let before = graph.observation();
+            write(
+                &hook_root,
+                FORM,
+                "Процедура Первая() Экспорт\nКонецПроцедуры\nПроцедура Вторая() Экспорт\nКонецПроцедуры",
+            );
+            crate::graph::test_support::wait_for_hub_seq_above(&hook_hub, before);
+        }));
+
+        let failure = match build_and_publish_graph_file(root, 1, &graph, None) {
+            Ok(_) => panic!("the build straddled the form edit and cannot publish"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+        assert_the_next_build_publishes(root, &graph);
+        hub.shutdown();
+    }
+
+    /// A file nobody can read may stay so for good. A full build publishes over it, so a
+    /// catch-up that met one must not hold the graph back until it opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_full_catch_up_over_an_unreadable_file_drops_its_candidate() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_common_module(root, "Закрытый", true, "Процедура Скрытая() Экспорт\nКонецПроцедуры");
+        let closed = root.join("CommonModules/Закрытый/Ext/Module.bsl");
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&closed).is_ok() {
+            // Permissions do not bind this user (UID 0): the input cannot exist.
+            return;
+        }
+        let hub = crate::graph::test_support::workspace_hub(root);
+        assert!(hub.wait_until_watching());
+        let edit_once = std::sync::atomic::AtomicBool::new(false);
+        let hook_hub = hub.clone();
+        let hook_root = root.to_path_buf();
+        let graph = GraphState::for_workspace(root.to_path_buf()).with_change_hub(hub.clone());
+        graph.set_build_candidate_hook_for_test(Arc::new(move |graph| {
+            if edit_once.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let before = graph.observation();
+            // One event: a second one landing in the next build would straddle it as well.
+            crate::graph::test_support::replace(
+                &hook_root,
+                "CommonModules/Сервер/Ext/Module.bsl",
+                "&НаСервере\nФункция Считать() Экспорт\nВозврат 2;\nКонецФункции",
+            );
+            crate::graph::test_support::wait_for_hub_seq_above(&hook_hub, before);
+        }));
+
+        let failure = match build_and_publish_graph_file(root, 1, &graph, None) {
+            Ok(_) => panic!("the build straddled the edit and cannot publish"),
+            Err(failure) => failure,
+        };
+        assert_eq!(failure.reason, LoadFailureReason::TransientRefusal);
+        assert_the_next_build_publishes(root, &graph);
+        assert_eq!(meta_string(&graph_db_path(root), "force_stale"), "1");
+        hub.shutdown();
+    }
+
+    #[track_caller]
+    fn assert_the_next_build_publishes(root: &Path, graph: &GraphState) {
+        assert!(
+            lock_recover(&graph.pending_candidate).is_none(),
+            "a candidate only a full build can replace was kept for resuming",
+        );
+        if let Err(failure) = build_and_publish_graph_file(root, 3, graph, None) {
+            panic!("the next build was refused: {:?}: {}", failure.reason, failure.message);
+        }
+        let cold = root.join("cold-after-dropped-candidate.db");
+        build_cold_graph(root, &cold);
+        assert_eq!(graph_projection(&graph.graph_db_path().unwrap()), graph_projection(&cold));
+    }
+
     #[test]
     fn an_incomplete_full_candidate_resumes_its_catchup_without_a_second_projection() {
         let dir = stdx::test_temp::tempdir().unwrap();
@@ -6461,6 +6852,7 @@ mod tests {
         let before_projection = graph_projection(&fixture.db);
         let full_builds = fixture.graph.full_builds_started.load(Ordering::SeqCst);
 
+        let mut discarded = false;
         let result = apply_patch_candidate_inner(
             &fixture.graph,
             &fixture.project,
@@ -6471,7 +6863,9 @@ mod tests {
             &fixture.plan,
             BuildCoherence { cursor: None, cutoff: fixture.graph.observation() },
             std::time::Instant::now() - std::time::Duration::from_millis(1),
+            &mut discarded,
         );
+        assert!(!discarded, "an expired backup keeps the candidate pending rather than discarded");
 
         let error = match result {
             Ok(_) => panic!("an expired deadline must refuse the private candidate"),
@@ -8109,6 +8503,88 @@ extensions = [
         let qr = gdb.neighbors(&mk(vec!["query_ref".to_owned()]), None).unwrap().unwrap();
         assert!(!qr.edges.is_empty(), "query_ref edge present");
         assert!(qr.edges.iter().all(|e| e.kind == "query_ref"), "edges: {:?}", qr.edges);
+    }
+
+    /// A query for the data composition writes an optional join in braces. It reads the joined
+    /// table all the same, so the method has the edges it has without the braces.
+    #[test]
+    fn a_table_joined_in_braces_is_read_like_one_joined_without_them() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+        write_catalog(root, "Номенклатура", 1);
+        write_catalog_with_attributes(root, "Контрагенты", 2);
+        let query = |joined: &str| {
+            format!(
+                "\"ВЫБРАТЬ Н.Код ИЗ Справочник.Номенклатура КАК Н\n\
+                 |{joined}\""
+            )
+        };
+        let join = "ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Контрагенты КАК К ПО К.ИНН = Н.Код";
+        write_common_module(
+            root,
+            "Альфа",
+            true,
+            &format!(
+                "Функция БезСкобок() Экспорт\nВозврат {};\nКонецФункции\n\
+                 Функция ВСкобках() Экспорт\nВозврат {};\nКонецФункции\n\
+                 Функция Незакрытая(Условие) Экспорт\nВозврат {} + Условие + \"}}\";\nКонецФункции\n\
+                 Функция БезСоединения() Экспорт\nВозврат {};\nКонецФункции\n",
+                query(join),
+                query(&format!("{{{join}}}")),
+                query(&format!("{{{join}")),
+                query(""),
+            ),
+        );
+
+        let out = graph_db_path(root);
+        fs::create_dir_all(out.parent().unwrap()).unwrap();
+        build_whole_graph(
+            root,
+            &out,
+            1,
+            &crate::graph_db::GraphMeta {
+                revision: 1,
+                fingerprint: crate::graph_db::GraphFp::default(),
+                files: 0,
+                built_at: "t".to_string(),
+                publication_id: "test-1".to_owned(),
+            },
+        )
+        .expect("graph database builds");
+        let gdb = GraphDb::open(&out).expect("graph database opens");
+        let reads = |method: &str| {
+            let answer = gdb
+                .neighbors(
+                    &ide::NeighborsParams {
+                        id: &format!("method/common/Альфа/{method}"),
+                        dir: ide::Direction::Out,
+                        depth: 1,
+                        max_nodes: 50,
+                        detail: ide::GraphDetail::Names,
+                        provenance_filter: Vec::new(),
+                        edge_kind_filter: vec!["query_ref".to_owned()],
+                        call_sites: false,
+                        max_call_sites: 0,
+                    },
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let mut targets: Vec<_> = answer.edges.into_iter().filter_map(|edge| edge.to).collect();
+            targets.sort();
+            targets
+        };
+
+        let joined = [
+            "attribute/Catalog/Контрагенты/ИНН",
+            "mdo/Catalog/Контрагенты",
+            "mdo/Catalog/Номенклатура",
+        ];
+        assert_eq!(reads("БезСкобок"), joined);
+        assert_eq!(reads("ВСкобках"), joined);
+        assert_eq!(reads("Незакрытая"), joined);
+        assert_eq!(reads("БезСоединения"), ["mdo/Catalog/Номенклатура"]);
     }
 
     /// `node(detail=bodies)` caps its source output at `max_output_tokens`: a tiny budget
@@ -12233,9 +12709,10 @@ extensions = [
 
 #[cfg(test)]
 mod form_twin_tests {
+    use super::super::scan::workspace_fingerprint;
     use super::super::state::lock_recover;
     use super::super::test_support::{
-        sample_workspace, wait_ready, write, write_extension_workspace,
+        sample_workspace, seed_cache, wait_ready, write, write_extension_workspace,
     };
     use super::super::GraphState;
     use super::PublishAttemptOutcome;
@@ -12317,6 +12794,37 @@ mod form_twin_tests {
                 8,
             ),
         )
+    }
+
+    /// Starts a graph over `root` and waits until its first build is served.
+    fn started_graph(root: &Path) -> GraphState {
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+        graph
+    }
+
+    /// Reloads `graph` over the edited tree and compares the rows it then serves with a cold
+    /// build. A reload that falls back is right by construction: its caller rebuilds everything.
+    /// A refused one is not, the graph keeps serving the rows from before the edit.
+    fn assert_reload_matches_cold_build(graph: &GraphState, root: &Path) {
+        match graph.try_incremental_reload(root, 2, 0) {
+            PublishAttemptOutcome::Published => {}
+            PublishAttemptOutcome::FallBack => return,
+            PublishAttemptOutcome::Refused(failure) => {
+                panic!("the reload was refused: {failure:?}")
+            }
+        }
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
     }
 
     fn write_catalog_attribute(root: &Path, name: &str, attribute: &str) {
@@ -12545,6 +13053,410 @@ mod form_twin_tests {
         compare_projection("local form replacement keeps the neighboring owner and graph edges");
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("mdo/Catalog/Контрагенты")));
         assert!(full_projection(&cold).0.iter().any(|row| row.contains("ПолеКПП")));
+    }
+
+    const SERVER_BODY: &str = "CommonModules/Сервер/Ext/Module.bsl";
+
+    /// A subsystem holds the common module's object in the graph whether or not it is called.
+    fn write_subsystem_over_the_server_module(root: &Path) {
+        write(
+            root,
+            "Subsystems/Продажи.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:xr="http://v8.1c.ru/8.3/xcf/readable" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><Subsystem uuid="00000000-0000-0000-0000-000000000025"><Properties><Name>Продажи</Name><Content><xr:Item xsi:type="xr:MDObjectRef">CommonModule.Сервер</xr:Item></Content></Properties><ChildObjects/></Subsystem></MetaDataObject>"#,
+        );
+    }
+
+    /// The file the graph on disk names as the definition of the common module.
+    fn server_module_defined_by(root: &Path) -> String {
+        Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .query_row(
+                "SELECT file_path FROM nodes WHERE id = 'mdo/CommonModule/Сервер'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// A common module is defined by its body when there is one and by its XML otherwise. The
+    /// object keeps up with a body that is removed or comes back, and a body an extension adds
+    /// does not take the object over from the base configuration.
+    #[test]
+    fn a_common_module_node_follows_its_body() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_subsystem_over_the_server_module(root);
+        let xml = std::fs::read_to_string(root.join("CommonModules/Сервер.xml")).unwrap();
+        write(root, "ext/a/CommonModules/Сервер.xml", &xml);
+        let graph = started_graph(root);
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        let text = std::fs::read_to_string(root.join(SERVER_BODY)).unwrap();
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        assert_reload_matches_cold_build(&graph, root);
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+
+        write(root, SERVER_BODY, &text);
+        assert_reload_matches_cold_build(&graph, root);
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        write(
+            root,
+            "ext/a/CommonModules/Сервер/Ext/Module.bsl",
+            "Процедура Дополнить() Экспорт\nКонецПроцедуры",
+        );
+        assert_reload_matches_cold_build(&graph, root);
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+    }
+
+    /// A version-30 graph could keep a common module on the file that defined it before its
+    /// body appeared. The sources match its fingerprint, so only the format sends it to a
+    /// rebuild.
+    #[test]
+    fn a_version_30_graph_with_a_misplaced_common_module_is_rebuilt() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_subsystem_over_the_server_module(root);
+        seed_cache(root, workspace_fingerprint(root));
+        Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .execute_batch(
+                "UPDATE nodes SET file_path = 'CommonModules/Сервер.xml'
+                 WHERE id = 'mdo/CommonModule/Сервер';
+                 UPDATE meta SET value = '30' WHERE key = 'schema_version';",
+            )
+            .unwrap();
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+
+        let _graph = started_graph(root);
+
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+    }
+
+    /// After a common module moves onto its XML descriptor, editing that descriptor takes the
+    /// local metadata delta path and must not duplicate incoming structural edges such as
+    /// `subsystem_membership`.
+    #[test]
+    fn editing_common_module_xml_after_body_removal_does_not_duplicate_incoming_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        sample_workspace(root);
+        write_subsystem_over_the_server_module(root);
+        let graph = started_graph(root);
+
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        assert_eq!(server_module_defined_by(root), "CommonModules/Сервер.xml");
+
+        let xml_rel = "CommonModules/Сервер.xml";
+        let xml = std::fs::read_to_string(root.join(xml_rel)).unwrap();
+        write(root, xml_rel, &xml.replace("<Privileged>false", "<Privileged>true"));
+        assert!(matches!(
+            graph.try_incremental_reload(root, 3, 0),
+            PublishAttemptOutcome::Published
+        ));
+
+        let cold = root.join("cold.db");
+        build(root, &cold);
+        let served = full_projection(&crate::cache::graph_db_path(root));
+        let expected = full_projection(&cold);
+        assert_eq!(served.0, expected.0, "nodes match a cold build");
+        assert_eq!(served.1, expected.1, "edges match a cold build");
+
+        let db = Connection::open(crate::cache::graph_db_path(root)).unwrap();
+        let edge_count: i64 = db
+            .query_row(
+                "SELECT count(*) FROM edges WHERE kind = 'subsystem_membership' AND to_id = 'mdo/CommonModule/Сервер'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let degree: i64 = db
+            .query_row(
+                "SELECT degree FROM in_degree WHERE id = 'mdo/CommonModule/Сервер'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(edge_count, 1);
+        assert_eq!(degree, 1);
+    }
+
+    /// Common-module file keys come from the frozen scan snapshot rather than re-canonicalizing
+    /// live disk during SQL write, so a transient symlink swap before commit cannot point the
+    /// base node at another module's body.
+    #[cfg(unix)]
+    #[test]
+    fn common_module_file_update_uses_scanned_snapshot_key() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        write_subsystem_over_the_server_module(root);
+        let xml = std::fs::read_to_string(root.join("CommonModules/Сервер.xml")).unwrap();
+        write(root, "ext/a/CommonModules/Сервер.xml", &xml);
+        let ext_body_rel = "ext/a/CommonModules/Сервер/Ext/Module.bsl";
+        write(root, ext_body_rel, "// old\n");
+
+        let db = crate::cache::graph_db_path(root);
+        build(root, &db);
+        write(root, ext_body_rel, "// new\n");
+
+        let cache = crate::cache::WorkspaceCacheLayout::for_workspace(root);
+        let project = crate::graph::ProjectSnapshot::load_excluding(root, &cache.exclusions(root));
+        let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+        let meta = crate::graph_db::GraphMeta {
+            revision: 2,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: universe.files.len(),
+            built_at: "test".to_owned(),
+            publication_id: "patch-2".to_owned(),
+        };
+        let patch = crate::graph_db::compute_body_patch(
+            &project,
+            &universe,
+            &db,
+            &[root.join(ext_body_rel).canonicalize().unwrap()],
+            GRAPH_BUILD_BATCH,
+        )
+        .unwrap();
+
+        let base = root.join(SERVER_BODY);
+        let saved = root.join("saved-server-body.bsl");
+        std::fs::rename(&base, &saved).unwrap();
+        std::os::unix::fs::symlink(root.join("CommonModules/Клиент/Ext/Module.bsl"), &base)
+            .unwrap();
+        let tx = crate::graph_db::begin_body_patch(
+            &db,
+            &project,
+            &universe,
+            &patch,
+            &meta,
+            false,
+            std::time::Duration::MAX,
+        )
+        .unwrap();
+        std::fs::remove_file(&base).unwrap();
+        std::fs::rename(saved, base).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(server_module_defined_by(root), SERVER_BODY);
+
+        // The same snapshot-key guarantee holds when reprojecting the XML descriptor after the
+        // body is removed and the descriptor is transiently retargeted during SQL write.
+        std::fs::remove_file(root.join(SERVER_BODY)).unwrap();
+        let graph = started_graph(root);
+        let xml_rel = "CommonModules/Сервер.xml";
+        let xml_text = std::fs::read_to_string(root.join(xml_rel)).unwrap();
+        write(root, xml_rel, &xml_text.replace("<Privileged>false", "<Privileged>true"));
+        drop(graph);
+
+        let project = crate::graph::ProjectSnapshot::load_excluding(root, &cache.exclusions(root));
+        let universe = crate::graph::universe::ScannedUniverse::scan_project(&project);
+        let xml_abs = root.join(xml_rel).canonicalize().unwrap();
+        let xml_paths = std::slice::from_ref(&xml_abs);
+        let (owners, forms) =
+            crate::graph_db::local_metadata_delta(&project, &universe, &db, xml_paths)
+                .unwrap()
+                .unwrap();
+        let xml_hash = crate::graph::scan::xml_semantic_hash_file(&xml_abs)
+            .map(|h| u64::from_le_bytes(h[..8].try_into().unwrap()));
+        let xml_patch = crate::graph_db::compute_body_patch_with_metadata(
+            &project,
+            &universe,
+            &db,
+            &[],
+            xml_paths,
+            &owners,
+            &forms,
+            &[(xml_abs.clone(), xml_hash)],
+            GRAPH_BUILD_BATCH,
+        )
+        .unwrap();
+        let saved_xml = root.join("saved-server-xml.xml");
+        std::fs::rename(&xml_abs, &saved_xml).unwrap();
+        std::os::unix::fs::symlink(root.join("CommonModules/Клиент.xml"), &xml_abs).unwrap();
+        let xml_meta = crate::graph_db::GraphMeta {
+            revision: 3,
+            fingerprint: crate::graph_db::GraphFp::default(),
+            files: universe.files.len(),
+            built_at: "test".to_owned(),
+            publication_id: "patch-3".to_owned(),
+        };
+        let xml_tx = crate::graph_db::begin_body_patch(
+            &db,
+            &project,
+            &universe,
+            &xml_patch,
+            &xml_meta,
+            false,
+            std::time::Duration::MAX,
+        )
+        .unwrap();
+        std::fs::remove_file(&xml_abs).unwrap();
+        std::fs::rename(saved_xml, &xml_abs).unwrap();
+        xml_tx.commit().unwrap();
+
+        assert_eq!(server_module_defined_by(root), xml_rel);
+    }
+
+    #[test]
+    fn incremental_form_reload_deduplicates_case_variant_extension_form_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        for rel in ["CommonForms/Card/Ext", "ext/a/CommonForms/card/Ext"] {
+            write(root, &format!("{rel}/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
+            write(
+                root,
+                &format!("{rel}/Form.xml"),
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='X' id='1'/></ChildItems></Form>",
+            );
+        }
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+
+        write(
+            root,
+            "CommonForms/Card/Ext/Form.xml",
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='Y' id='1'/></ChildItems></Form>",
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+
+        let count: i64 = Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE from_id = 'form/common/card' AND to_id = 'form_item/common/card/X' AND kind = 'contains'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "case-variant extension form edge must not duplicate on reload");
+    }
+
+    #[test]
+    fn incremental_edt_form_reload_updates_file_hash_and_handles_revert() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "Configuration/Configuration.mdo",
+            "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Demo</name></m:Configuration>",
+        );
+        write(
+            root,
+            "CommonForms/Card/Card.mdo",
+            "<m:CommonForm xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>Card</name></m:CommonForm>",
+        );
+        write(root, "CommonForms/Card/Module.bsl", "Процедура П()\nКонецПроцедуры");
+        let form_x = "<f:Form xmlns:f='http://g5.1c.ru/v8/dt/form' xmlns:xsi='http://www.w3.org/2001/XMLSchema-instance'><items xsi:type='f:Button'><name>X</name><id>1</id></items></f:Form>";
+        let form_y = form_x.replace("<name>X</name>", "<name>Y</name>");
+        write(root, "CommonForms/Card/Form.form", form_x);
+
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+
+        let hash_of = || -> Vec<u8> {
+            Connection::open(crate::cache::graph_db_path(root))
+                .unwrap()
+                .query_row(
+                    "SELECT content_hash FROM files WHERE path LIKE '%Form.form'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let hash_x = hash_of();
+        write(root, "CommonForms/Card/Form.form", &form_y);
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        assert_ne!(hash_of(), hash_x, "incremental publish must refresh Form.form content_hash");
+
+        write(root, "CommonForms/Card/Form.form", form_x);
+        assert!(matches!(
+            graph.try_incremental_reload(root, 3, 0),
+            PublishAttemptOutcome::Published
+        ));
+        let cold = root.join("cold-edt-revert.db");
+        build(root, &cold);
+        assert_eq!(
+            full_projection(&crate::cache::graph_db_path(root)),
+            full_projection(&cold),
+            "reverted Form.form must match cold graph projection"
+        );
+
+        // Multi-root EDT form edge multiplicity stays identical to cold build after incremental reload.
+        let ext_dir = stdx::test_temp::tempdir().unwrap();
+        let ext_root = ext_dir.path();
+        super::super::test_support::write_extension_config(ext_root, false);
+        let cfg = "<m:Configuration xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass'><name>Demo</name></m:Configuration>";
+        let mdo = "<m:CommonForm xmlns:m='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='10000000-0000-0000-0000-000000000001'><name>Card</name></m:CommonForm>";
+        for prefix in ["", "ext/a/", "ext/b/"] {
+            write(ext_root, &format!("{prefix}Configuration/Configuration.mdo"), cfg);
+        }
+        for prefix in ["", "ext/a/"] {
+            write(ext_root, &format!("{prefix}CommonForms/Card/Card.mdo"), mdo);
+            write(
+                ext_root,
+                &format!("{prefix}CommonForms/Card/Module.bsl"),
+                "Процедура П()\nКонецПроцедуры",
+            );
+            write(ext_root, &format!("{prefix}CommonForms/Card/Form.form"), form_x);
+        }
+        let ext_graph = GraphState::for_workspace_with_cache(
+            ext_root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(ext_root),
+        );
+        ext_graph.ensure_loading();
+        wait_ready(&ext_graph);
+        wait_for_build_to_settle(&ext_graph);
+        let form_xy = form_x.replace(
+            "</f:Form>",
+            "<items xsi:type='f:Button'><name>Y</name><id>2</id></items></f:Form>",
+        );
+        write(ext_root, "CommonForms/Card/Form.form", &form_xy);
+        assert!(matches!(
+            ext_graph.try_incremental_reload(ext_root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+        let ext_cold = ext_root.join("cold-edt-ext.db");
+        build(ext_root, &ext_cold);
+        let degree_of = |db_path: &Path| -> i64 {
+            Connection::open(db_path)
+                .unwrap()
+                .query_row(
+                    "SELECT degree FROM in_degree WHERE id = 'form_item/common/Card/X'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            degree_of(&crate::cache::graph_db_path(ext_root)),
+            degree_of(&ext_cold),
+            "incremental EDT form reload must preserve multi-root edge multiplicity"
+        );
+        assert_eq!(degree_of(&ext_cold), 2);
     }
 
     #[test]

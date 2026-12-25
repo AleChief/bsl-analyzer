@@ -266,6 +266,34 @@ pub enum UserCallTarget {
     NotUserMethod,
 }
 
+/// The reference or the object of a type that is that value or an empty one, as
+/// `Ссылка.ПолучитьОбъект()` and `Документы.<Имя>.НайтиПоНомеру()` return.
+///
+/// An empty value has no members, so a member access through such a type reads the other one.
+pub(crate) fn data_object_or_empty(db: &dyn TypeKernelDb, ty: TypeId) -> Option<TypeId> {
+    use bsl_types::kind::TypeKind;
+    use hir_def::ty::MetadataKind;
+
+    let TypeKind::Union(arms) = db.lookup_type(ty) else {
+        return None;
+    };
+    let mut present = arms
+        .iter()
+        .copied()
+        .filter(|arm| !matches!(db.lookup_type(*arm), TypeKind::Undefined | TypeKind::Null));
+    let value = present.next()?;
+    let TypeKind::MetadataRef(facet) = db.lookup_type(value) else {
+        return None;
+    };
+    // shortcut: limited to refs and ref-backed objects (excludes DataProcessorObject,
+    // ReportObject, *RegisterRecordSet, ObjectManager); broaden once #1202 fixes
+    // `Метаданные.<Коллекция>.Содержит()` accepting `ОбъектМетаданных` from `.Метаданные()`.
+    let is_data_object = facet.kind.ref_mdo_type().is_some()
+        || object_kind_to_mdo(facet.kind)
+            .is_some_and(|mdo| MetadataKind::ref_kind_for(mdo).is_some());
+    (is_data_object && present.next().is_none()).then_some(value)
+}
+
 /// Resolve a call on a typed receiver against the USER methods of the module the
 /// receiver denotes — object module, record-set module, or manager module.
 ///
@@ -294,6 +322,7 @@ pub fn resolve_user_call(
 ) -> UserCallTarget {
     use bsl_types::kind::TypeKind;
 
+    let receiver_ty = data_object_or_empty(db, receiver_ty).unwrap_or(receiver_ty);
     let coerced =
         crate::this_object::coerce_to_metadata_ref_id(db, receiver_ty).unwrap_or(receiver_ty);
 
@@ -469,6 +498,71 @@ fn find_param_doc<'a>(
     docs.parameters.iter().find(|param| param.name.fold_lower() == needle)
 }
 
+pub(crate) fn has_explicit_documented_return(
+    db: &dyn HirDatabase,
+    method_id: hir_def::MethodId,
+) -> bool {
+    let Some(method_symbol) = db.interface_method(method_id) else {
+        return false;
+    };
+    materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret != db.unknown()
+}
+
+fn drop_missing_documented_objects(
+    db: &dyn HirDatabase,
+    file_id: vfs::FileId,
+    documented: TypeId,
+) -> Option<TypeId> {
+    if db.file_has_visible_config(file_id) {
+        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
+        without_missing_objects(db, &resolver, documented)
+    } else {
+        Some(documented)
+    }
+}
+
+/// Whether documentation on `method_id` decides its return type on its own.
+///
+/// A documented return naming only metadata objects missing from the visible configuration is
+/// dropped by [`reconcile_documented_metadata_return`], leaving the body to supply the type; in
+/// that case the documentation does not close the result either.
+pub(crate) fn documented_return_decides(
+    db: &dyn HirDatabase,
+    method_id: hir_def::MethodId,
+) -> bool {
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    if crate::doc_see::doc_see_signature_query(db, method_input).ret.is_some() {
+        return true;
+    }
+    let Some(method_symbol) = db.interface_method(method_id) else {
+        return false;
+    };
+    let ret = materialise_signature(db, &method_symbol, db.map_key_types_enabled()).ret;
+    if ret == db.unknown() {
+        return false;
+    }
+    if mentions_metadata_ref(db, ret)
+        && drop_missing_documented_objects(db, method_id.module.file_id, ret).is_none()
+    {
+        return false;
+    }
+    true
+}
+
+/// Whether a call's result may hold a value of no known type: the method's type comes from its
+/// body, and the body returns such a value on some path. Documentation that names the result
+/// decides the type on its own and keeps deciding, so a documented method is never open.
+pub(crate) fn result_open_from_body(db: &dyn HirDatabase, method_id: hir_def::MethodId) -> bool {
+    if documented_return_decides(db, method_id) {
+        return false;
+    }
+    if crate::method_graph::return_type_depth_exceeded() {
+        return true;
+    }
+    let method_input = hir_def::MethodIdInput::new(db, method_id);
+    crate::method_graph::method_result_open_query(db, method_input)
+}
+
 pub(crate) fn materialise_signature_enriched(
     db: &dyn HirDatabase,
     method_id: hir_def::MethodId,
@@ -483,7 +577,9 @@ pub(crate) fn materialise_signature_enriched(
     // The untyped structure may stand alone or in a union arm — `Неопределено, Структура` is how an
     // optional result is written — and both must be filled, or documenting the obvious still costs
     // the caller the keys.
-    if unknown || crate::lower::doc_structure::has_bare_untyped_structure(db, sig.ret) {
+    if (unknown || crate::lower::doc_structure::has_bare_untyped_structure(db, sig.ret))
+        && !crate::method_graph::return_type_depth_exceeded()
+    {
         let method_input = hir_def::MethodIdInput::new(db, method_id);
         let inferred = crate::method_graph::method_return_type_query(db, method_input);
         if unknown {
@@ -531,13 +627,7 @@ fn reconcile_documented_metadata_return(
         return documented;
     }
 
-    let file_id = method_id.module.file_id;
-    let kept = if db.file_has_visible_config(file_id) {
-        let resolver = crate::object_resolver::DbObjectResolver::new(db, file_id);
-        without_missing_objects(db, &resolver, documented)
-    } else {
-        Some(documented)
-    };
+    let kept = drop_missing_documented_objects(db, method_id.module.file_id, documented);
     let dropped = kept != Some(documented);
 
     let arms_of = |ty: TypeId| -> Vec<TypeId> {
@@ -546,6 +636,9 @@ fn reconcile_documented_metadata_return(
             _ => vec![ty],
         }
     };
+    if crate::method_graph::return_type_depth_exceeded() {
+        return documented;
+    }
     let inferred = crate::method_graph::method_return_type_query(
         db,
         hir_def::MethodIdInput::new(db, method_id),
