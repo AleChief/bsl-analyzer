@@ -476,3 +476,81 @@ fn test_slice10b_orphan_not_no_predicate_wrapper() {
         root
     );
 }
+
+/// Conditions broken off before a mandatory word: what the message names and the node that
+/// has to survive.
+const UNFINISHED: &[(&str, &str, SyntaxKind)] = &[
+    ("Т.Код ЕСТЬ", "'NULL' после 'ЕСТЬ'", SyntaxKind::SDBL_IS_NULL_EXPR),
+    ("Т.Код ЕСТЬ НЕ", "'NULL' после 'ЕСТЬ'", SyntaxKind::SDBL_IS_NULL_EXPR),
+    ("T.Code IS NOT", "'NULL' после 'ЕСТЬ'", SyntaxKind::SDBL_IS_NULL_EXPR),
+    ("Т.Код МЕЖДУ 1", "'И' / 'AND'", SyntaxKind::SDBL_BETWEEN_EXPR),
+    ("T.Code BETWEEN 1", "'И' / 'AND'", SyntaxKind::SDBL_BETWEEN_EXPR),
+    ("ВЫБОР КОГДА Т.Код = 1 КОНЕЦ", "'ТОГДА' / 'THEN'", SyntaxKind::SDBL_WHEN_CLAUSE),
+    ("CASE WHEN T.Code = 1 ELSE 2 END", "'ТОГДА' / 'THEN'", SyntaxKind::SDBL_WHEN_CLAUSE),
+    // The missing `КОНЕЦ` stands at the same place and adds no error of its own.
+    ("ВЫБОР КОГДА Т.Код = 1", "'ТОГДА' / 'THEN'", SyntaxKind::SDBL_WHEN_CLAUSE),
+    ("ВЫБОР КОГДА Т.Код ЕСТЬ", "'NULL' после 'ЕСТЬ'", SyntaxKind::SDBL_WHEN_CLAUSE),
+    ("ВЫРАЗИТЬ(Т.Код)", "'КАК' / 'AS' и тип", SyntaxKind::SDBL_FUNCTION_CALL),
+    ("ВЫРАЗИТЬ()", "'КАК' / 'AS' и тип", SyntaxKind::SDBL_FUNCTION_CALL),
+    ("CAST(T.Code NUMBER(10))", "'КАК' / 'AS' и тип", SyntaxKind::SDBL_FUNCTION_CALL),
+    ("Т.Код НЕ = 1", "после 'НЕ' / 'NOT'", SyntaxKind::SDBL_COMPARISON_EXPR),
+    ("T.Code NOT", "после 'НЕ' / 'NOT'", SyntaxKind::SDBL_COLUMN_REF),
+];
+
+#[test]
+fn an_unfinished_condition_names_the_missing_word_once_and_keeps_the_tail() {
+    for (condition, expected, kind) in UNFINISHED {
+        for tail in ["", " УПОРЯДОЧИТЬ ПО А"] {
+            let input = format!(
+                "ВЫБРАТЬ Т.Код КАК А ИЗ Справочник.Валюты КАК Т ГДЕ 1 = 1 И {condition}{tail}"
+            );
+            let parse = parse_sdbl(&input);
+            let messages: Vec<_> = parse.errors().iter().map(|e| e.message().to_string()).collect();
+            assert_eq!(messages.len(), 1, "{input}: {messages:?}");
+            assert!(messages[0].contains(expected), "{input}: {messages:?}");
+
+            let root = parse.syntax_node();
+            assert_eq!(root.text().to_string(), input);
+            let filter = first_of_kind(&root, SyntaxKind::SDBL_WHERE_CLAUSE);
+            assert!(count_kind(&filter, *kind) >= 1, "{input}: {root:#?}");
+            let orders = count_kind(&root, SyntaxKind::SDBL_ORDER_CLAUSE);
+            assert_eq!(orders, usize::from(!tail.is_empty()), "{input}");
+        }
+    }
+}
+
+#[test]
+fn every_complete_form_beside_these_words_stays_clean() {
+    for condition in [
+        "Т.Код ЕСТЬ NULL",
+        "Т.Код ЕСТЬ НЕ NULL",
+        "НЕ Т.Код ЕСТЬ NULL",
+        "T.Code IS NOT NULL",
+        "Т.Код НЕ МЕЖДУ 1 И 5 И Т.Имя = \"А\"",
+        "Т.Дата МЕЖДУ &Начало И ДОБАВИТЬКДАТЕ(&Начало, МЕСЯЦ, -1)",
+        "T.Code NOT BETWEEN -1 AND 1",
+        "Т.Код НЕ В (1, 2)",
+        "Т.Код НЕ В (&Коды)",
+        "(Т.Код, Т.Имя) НЕ В (ВЫБРАТЬ С.Код, С.Имя ИЗ С КАК С)",
+        "Т.Ссылка НЕ В ИЕРАРХИИ (&Группа)",
+        "T.Ref NOT IN HIERARCHY (&Group)",
+        "Т.Имя НЕ ПОДОБНО \"А!%\" СПЕЦСИМВОЛ \"!\"",
+        "T.Name NOT LIKE &Mask ESCAPE \"!\"",
+        "НЕ Т.Флаг",
+        "НЕ (Т.Код = 1 ИЛИ НЕ &Флаг)",
+        "ВЫБОР КОГДА Т.Код ЕСТЬ NULL ТОГДА 1 КОГДА Т.Код МЕЖДУ 1 И 2 ТОГДА 2 КОНЕЦ = 1",
+        "ВЫБОР Т.Код КОГДА 1 ТОГДА &А ИНАЧЕ &Б КОНЕЦ = 1",
+        "CASE T.Code WHEN 1 THEN 2 ELSE 3 END = 3",
+        "ВЫРАЗИТЬ(Т.Док КАК Документ.Заказ).Номер НЕ В (&Номера)",
+        "ВЫРАЗИТЬ(Т.Код + 1 КАК ЧИСЛО(10, 2)) > 0",
+        "CAST(&Value AS STRING(10)) = \"A\"",
+        "Т.Есть = 1 И Т.Между = 2 И Т.Не = 3",
+        "Т.Код МЕЖДУ &А И &Б {ГДЕ Т.Код НЕ В (&Коды), Т.Имя КАК Имя}",
+    ] {
+        parse_no_errors(&format!("ВЫБРАТЬ Т.Код КАК А ИЗ Справочник.Валюты КАК Т ГДЕ {condition}"));
+    }
+    parse_no_errors(
+        "ВЫБРАТЬ 1 КАК А ИЗ РегистрНакопления.Продажи.Остатки(\
+         {(&Дата)}, Товар НЕ В (&Товары) {(Склад)}) КАК П",
+    );
+}
