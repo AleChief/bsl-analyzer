@@ -695,9 +695,17 @@ fn an_implicit_alias_after_an_unclosed_case_survives() {
 
     let ext = parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 Итог {ВЫБРАТЬ Т.А} ИЗ Т КАК Т");
     assert_eq!(names(&ext.syntax_node())[0], "Итог");
+
+    let bare_ext = parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 {ВЫБРАТЬ Т.А} ИЗ Т КАК Т");
+    assert_eq!(count_kind(&bare_ext.syntax_node(), SyntaxKind::SDBL_QUERY_EXTENSION), 1);
+
+    // Dangling dot before explicit `AS End` still preserves the field alias.
+    let dangling = parse_sdbl("SELECT CASE WHEN B THEN T. AS End FROM T");
+    assert_eq!(count_kind(&dangling.syntax_node(), SyntaxKind::SDBL_ALIAS), 1);
 }
 
-/// Recovery inside a nested `ВЫБОР` does not swallow the enclosing `ВЫБОР`'s `ТОГДА` / `ИНАЧЕ … КОНЕЦ`.
+/// Recovery inside a nested `ВЫБОР` does not swallow the enclosing `ВЫБОР`'s `ТОГДА` / `ИНАЧЕ … КОНЕЦ`,
+/// and distinguishes a stray `THEN` inside a closed nested `CASE` from an outer `THEN`.
 #[test]
 fn a_fault_inside_a_nested_case_keeps_the_outer_else() {
     let input = "ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА ВЫБОР КОГДА Т.Б = 2 ТОГДА 3 ТОГДА 4 КОНЕЦ \
@@ -711,6 +719,32 @@ fn a_fault_inside_a_nested_case_keeps_the_outer_else() {
     );
     assert_eq!(in_cond.errors().len(), 1, "{:?}", in_cond.errors());
     assert_eq!(count_kind(&in_cond.syntax_node(), SyntaxKind::SDBL_CASE_EXPR), 2);
+
+    let stray_inner_then = parse_sdbl(
+        "SELECT CASE WHEN CASE WHEN B THEN TRUE THEN FALSE END THEN 3 ELSE 4 END AS R FROM T",
+    );
+    let outer = first_of_kind(&stray_inner_then.syntax_node(), SyntaxKind::SDBL_CASE_EXPR);
+    assert!(outer.text().to_string().trim_end().ends_with("END THEN 3 ELSE 4 END"), "{outer:#?}");
+}
+
+/// Member access `).End` / `).Конец` in `CASE` recovery does not depend on whether the scan
+/// table was first built at top level or inside parentheses, and stray `). DROP` still stops.
+#[test]
+fn member_dot_after_paren_in_case_scan_is_independent_of_first_recovery_depth() {
+    let q = "SELECT CASE WHEN B = 1 CAST(A AS Catalog.T).End ELSE 0 END AS R FROM T";
+    for prefix in ["SELECT (CASE WHEN X THEN 1 END); ", ""] {
+        let root = parse_sdbl(&format!("{prefix}{q}")).syntax_node();
+        assert_eq!(count_kind(&root, SyntaxKind::SDBL_FUNCTION_CALL), 1, "{prefix}");
+    }
+
+    let cast_leftover =
+        parse_sdbl("SELECT CASE WHEN X THEN 1 ВЫРАЗИТЬ(А КАК СТРОКА).Конец ELSE 2 END");
+    assert_eq!(cast_leftover.errors().len(), 1, "{:?}", cast_leftover.errors());
+    assert_eq!(count_kind(&cast_leftover.syntax_node(), SyntaxKind::SDBL_CASE_EXPR), 1);
+
+    let stray_paren_drop =
+        parse_sdbl("SELECT (CASE WHEN X THEN 1 junk END), CASE WHEN B THEN 2 ) . DROP End");
+    assert_eq!(count_kind(&stray_paren_drop.syntax_node(), SyntaxKind::SDBL_DROP_QUERY), 1);
 }
 
 /// `tokens_before` stops at `УНИЧТОЖИТЬ` / `DROP` even after a non-qualifying dot or line break,

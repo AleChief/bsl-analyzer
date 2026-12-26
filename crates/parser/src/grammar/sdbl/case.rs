@@ -50,14 +50,17 @@ pub(super) fn case_expr(p: &mut Parser) {
             if last_branch_has_value && !p.missing_word_reported_here() {
                 p.error_missing_word("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
             }
-            // Inside a nested `ВЫБОР`, a `КОГДА`/`ИНАЧЕ` (or `ТОГДА` when nested inside a `КОГДА`
-            // condition) resumes the enclosing `ВЫБОР` rather than belonging to a missing inner `КОНЕЦ`.
+            // Inside a nested `ВЫБОР`, a `КОГДА`/`ИНАЧЕ` resumes the enclosing `ВЫБОР`. A `ТОГДА`
+            // when nested inside a `КОГДА` condition also resumes the enclosing `ВЫБОР`, unless
+            // a second unmatched `КОНЕЦ` stands further on (so the inner `ВЫБОР` has its own
+            // `КОНЕЦ` and this `ТОГДА` is stray inside it).
+            let outer_then_resumes = outer_expects_then && at_then(p) && !has_second_end_ahead(p);
             let outer_resumes = is_nested
                 && (p.at_keyword("WHEN")
                     || p.at_keyword("КОГДА")
                     || p.at_keyword("ELSE")
                     || p.at_keyword("ИНАЧЕ")
-                    || (outer_expects_then && at_then(p)));
+                    || outer_then_resumes);
             let mut closed = false;
             if !outer_resumes {
                 // The branches may have stopped at text out of order, with the `КОНЕЦ` further on.
@@ -73,9 +76,11 @@ pub(super) fn case_expr(p: &mut Parser) {
                     }
                 }
             }
+            let at_brace_extension = p.at(T![LBrace]) && p.ahead(1, select::is_clause_keyword);
             let field_goes_on = p.at(T![Comma])
                 || at_alias(p, 0)
                 || at_implicit_alias(p)
+                || at_brace_extension
                 || select::is_clause_keyword(p);
             if !closed
                 && !outer_resumes
@@ -165,6 +170,22 @@ fn tokens_before(p: &mut Parser, target: Target) -> Option<usize> {
     (found != u32::MAX && (found as usize) < end).then(|| found as usize - start)
 }
 
+/// Whether at least two unmatched `END`/`КОНЕЦ` tokens stand ahead at this level: one to close
+/// the current nested `ВЫБОР` and another for the enclosing `ВЫБОР`.
+fn has_second_end_ahead(p: &mut Parser) -> bool {
+    let Some(first_end) = tokens_before(p, Target::End) else {
+        return false;
+    };
+    let next_pos = p.token_pos() + first_end + 1;
+    let end = p.end();
+    if next_pos >= end {
+        return false;
+    }
+    let scan = p.sdbl_case_scan(next_pos, build_case_scan);
+    let second = if p.open_group_count() > 0 { scan.end_in_group } else { scan.end_top };
+    second != u32::MAX && (second as usize) < end
+}
+
 #[derive(Clone, Copy)]
 enum Role {
     Other,
@@ -193,6 +214,7 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
         let Some(kind) = p.nth(pos) else { break };
         let reaches_here = after_a_dot && !p.ahead(pos, Parser::a_line_break_precedes);
         let qualifier_before_dot = pos + 1 < total && p.nth(pos + 1) == Some(T![Dot]);
+        let mut closed_a_paren = false;
 
         *role = match kind {
             T![Semicolon] => {
@@ -221,6 +243,7 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
                     if let Some((open, saved_cases)) = paren_stack.pop() {
                         jumps[open] = pos as u32;
                         case_stack.truncate(saved_cases);
+                        closed_a_paren = true;
                     }
                     Role::RParen
                 } else if brace_paren_bases.is_empty() {
@@ -230,6 +253,13 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
                 }
             }
             T![Comma] => {
+                let base = paren_stack.last().map_or(0, |&(_, saved)| saved);
+                case_stack.truncate(base);
+                Role::Stop
+            }
+            // `AS`/`КАК` followed by an alias name is never a field name after a dangling dot
+            // (same rule as `expressions.rs::column_or_function`), so keep it as a boundary.
+            _ if at_alias(p, pos) => {
                 let base = paren_stack.last().map_or(0, |&(_, saved)| saved);
                 case_stack.truncate(base);
                 Role::Stop
@@ -257,8 +287,7 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
             {
                 Role::CaseWord
             }
-            _ if at_alias(p, pos)
-                || p.ahead(pos, select::is_clause_keyword)
+            _ if p.ahead(pos, select::is_clause_keyword)
                 || p.ahead(pos, super::at_query_boundary) =>
             {
                 let base = paren_stack.last().map_or(0, |&(_, saved)| saved);
@@ -269,7 +298,7 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
         };
 
         after_a_dot = kind == T![Dot] && after_a_receiver;
-        after_a_receiver = p.ahead(pos, |p| super::ends_a_name(p, reaches_here));
+        after_a_receiver = p.ahead(pos, |p| super::ends_a_name(p, reaches_here, closed_a_paren));
     }
 
     let mut scan = vec![CaseScan::NONE; total + 1];
