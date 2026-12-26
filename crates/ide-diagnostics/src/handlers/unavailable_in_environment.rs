@@ -951,6 +951,37 @@ EndProcedure
         );
     }
 
+    /// Значение системного перечисления доступно там же, где само перечисление.
+    /// Контроль — перечисление, которого в веб-клиенте нет вовсе.
+    #[test]
+    fn system_enum_values_available_where_the_enum_is() {
+        let fixture = r#"
+//- /Catalogs/Товары/Forms/ФормаЭлемента/Ext/Form/Module.bsl
+&НаСервере
+Процедура НастроитьНаСервере()
+    Режим = РежимРедактированияКолонки.Непосредственно;
+    Рамка = ТипРамкиЭлементаУправления.БезРамки;
+    Единица = ТипЕдиницыШкалыВремени.День;
+    Mode = ColumnEditMode.Directly;
+КонецПроцедуры
+
+&НаКлиенте
+Процедура НастроитьНаКлиенте()
+    Режим = РежимРедактированияКолонки.Непосредственно;
+    Метод = МетодШифрованияZIP.AES128;
+КонецПроцедуры
+"#;
+        let diags = env_diags(fixture);
+        assert!(
+            diags.iter().any(|d| d.0.starts_with("Тип 'МетодШифрованияZIP' недоступен")),
+            "the client-side control must be flagged, got: {diags:?}"
+        );
+        assert!(
+            diags.iter().all(|d| d.0.contains("МетодШифрованияZIP") || d.0.contains("AES128")),
+            "values of enumerations available there must stay silent, got: {diags:?}"
+        );
+    }
+
     #[test]
     fn common_module_without_client_flag_not_checked_against_client() {
         // A server common module calling server API — no diagnostics.

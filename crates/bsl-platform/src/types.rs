@@ -332,6 +332,18 @@ impl ContextAvailability {
     pub fn effective(context: Option<&Self>) -> Self {
         context.copied().unwrap_or(Self::UNRESTRICTED)
     }
+
+    /// Every environment listed by at least one of the two.
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            thick_client: self.thick_client || other.thick_client,
+            thin_client: self.thin_client || other.thin_client,
+            web_client: self.web_client || other.web_client,
+            server: self.server || other.server,
+            mobile_client: self.mobile_client || other.mobile_client,
+            external_connection: self.external_connection || other.external_connection,
+        }
+    }
 }
 
 #[doc(hidden)]

@@ -4,8 +4,9 @@ use crate::help::{
 };
 use crate::snapshot::{ParameterPassingAttestationRecord, PlatformSnapshot};
 use crate::types::{
-    ConstructorDocs, GlobalFunction, MethodDocs, ParamPassing, PlatformConstructor, PlatformMethod,
-    PlatformProperty, PlatformType, PropertyDocs,
+    ConstructorDocs, ContextAvailability, GlobalFunction, MethodDocs, ParamPassing,
+    PlatformConstructor, PlatformMethod, PlatformProperty, PlatformType, PropertyDocs,
+    RawPlatformGlobalKind,
 };
 use crate::{CallValueEffect, CallValueEffectTarget};
 use once_cell::sync::OnceCell;
@@ -338,6 +339,7 @@ impl PlatformDataInner {
         apply_docs_gap_method_variant_overlay(&mut methods);
         apply_docs_gap_member_context_overlay(&mut methods, &mut global_functions, &types);
         apply_docs_gap_property_context_overlay(&mut properties);
+        apply_system_enum_value_context(&mut properties, &types);
 
         let recovered_names = recover_template_method_names(&mut methods, &method_docs);
 
@@ -1094,6 +1096,38 @@ fn apply_docs_gap_property_context_overlay(properties: &mut [PlatformProperty]) 
         }
         if WEB_CLIENT_PROPERTY_TYPES.contains(&type_name) {
             context.web_client = true;
+        }
+    }
+}
+
+/// A value of a system enumeration is available wherever the enumeration is. The
+/// help lists availability on the enumeration page, and a value page either has
+/// none or repeats it, never narrows it. The EDT model carries its own list on
+/// each value, and over 300 of those are shorter than the list of the enumeration:
+/// `ТипРамкиЭлементаУправления` runs on the server, `ТипРамкиЭлементаУправления.БезРамки`
+/// supposedly does not. Union the environments of the enumeration in.
+fn apply_system_enum_value_context(properties: &mut [PlatformProperty], types: &[PlatformType]) {
+    let system_enums: rustc_hash::FxHashSet<&str> =
+        crate::generated::PLATFORM_GLOBAL_CATALOG_RELEASES
+            .iter()
+            .flat_map(|release| release.symbols)
+            .filter(|symbol| symbol.kind == RawPlatformGlobalKind::SystemEnum)
+            .map(|symbol| symbol.canonical_en)
+            .collect();
+    let enum_types: FxHashMap<&str, (&str, ContextAvailability)> = types
+        .iter()
+        .filter(|ty| system_enums.contains(ty.english_name.as_str()))
+        .filter_map(|ty| Some((ty.english_name.as_str(), (ty.name.as_str(), ty.context?))))
+        .collect();
+    for property in properties.iter_mut() {
+        let Some(context) = &mut property.context else { continue };
+        let Some((enum_name, available)) = enum_types.get(property.type_name.as_str()) else {
+            continue;
+        };
+        // Collections such as `БиблиотекаКартинок` are catalogued as enumerations
+        // too, but their members are values of another type with pages of their own.
+        if property.property_types.iter().any(|ty| ty == enum_name) {
+            *context = context.union(*available);
         }
     }
 }
@@ -2494,6 +2528,46 @@ mod tests {
         let control = data.get_property("ЧтениеXML", "Имя").expect("control must exist");
         let ctx = control.context.as_ref().expect("control must carry availability");
         assert!(!ctx.web_client, "ЧтениеXML.Имя stays unavailable in the web client");
+    }
+
+    #[test]
+    fn system_enum_values_are_available_wherever_the_enum_is() {
+        let data =
+            PlatformDataInner::from_help(PlatformHelp::bundled(PlatformHelpRequest::Bundled, None));
+        // Two enumerations whose values miss the server in the extract, one whose
+        // values miss the thin client, one whose values miss the external connection.
+        for (enum_name, value) in [
+            ("РежимРедактированияКолонки", "Непосредственно"),
+            ("ТипРамкиЭлементаУправления", "БезРамки"),
+            ("ТипУзлаDOM", "Атрибут"),
+            ("ТипДиаграммы", "ГрафикСОбластями"),
+        ] {
+            let ty = data.get_type(enum_name).expect("enumeration must exist");
+            let property = data.get_property(enum_name, value).expect("value must exist");
+            assert_eq!(property.context, ty.context, "{enum_name}.{value}");
+        }
+        // A value never outgrows its enumeration.
+        let property =
+            data.get_property("МетодШифрованияZIP", "AES128").expect("control must exist");
+        let ctx = property.context.expect("control must carry availability");
+        assert!(!ctx.thin_client && !ctx.web_client, "the enumeration is absent on the client");
+    }
+
+    #[test]
+    fn system_enum_value_without_its_own_availability_stays_unmarked() {
+        let data =
+            PlatformDataInner::from_help(PlatformHelp::bundled(PlatformHelpRequest::Bundled, None));
+        let ty = data.get_type("ТипРамкиЭлементаУправления").expect("enumeration must exist");
+        let marked =
+            data.get_property("ТипРамкиЭлементаУправления", "БезРамки").expect("value must exist");
+        let narrowed = ContextAvailability { server: false, ..marked.context.expect("marked") };
+        let mut properties = [
+            PlatformProperty { context: None, ..marked.clone() },
+            PlatformProperty { context: Some(narrowed), ..marked.clone() },
+        ];
+        apply_system_enum_value_context(&mut properties, std::slice::from_ref(ty));
+        assert_eq!(properties[0].context, None, "no list of its own means no restriction");
+        assert_eq!(properties[1].context, ty.context, "the control takes the enumeration's list");
     }
 
     #[test]
