@@ -52,8 +52,8 @@ impl LoweringContext<'_> {
                 crate::source_map::TokenCategory::SpecialKeyword,
             );
 
-            // An error node here marks the gap of a missing word, and what stands between the
-            // condition and `ТОГДА` is not the result.
+            // An error node here marks the gap of a missing word or text skipped beside it,
+            // not the result.
             let mut when_children: Vec<_> = when_node
                 .children()
                 .filter(|n| n.kind() != SyntaxKind::ERROR)
@@ -62,9 +62,8 @@ impl LoweringContext<'_> {
 
             if when_children.len() >= 2 {
                 let condition = when_children.remove(0);
-                if let Some(result) = when_children.pop() {
-                    when_clauses.push(crate::hir::WhenClause { condition, result });
-                }
+                let result = when_children.remove(0);
+                when_clauses.push(crate::hir::WhenClause { condition, result });
             }
         }
 

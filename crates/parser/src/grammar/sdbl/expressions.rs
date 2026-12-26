@@ -381,7 +381,7 @@ fn primary_expr(p: &mut Parser) {
     }
 
     if p.at_keyword("CASE") || p.at_keyword("ВЫБОР") {
-        case_expr(p);
+        super::case::case_expr(p);
         return;
     }
 
@@ -841,7 +841,9 @@ fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKin
         p.current(),
         Some(T![Eq]) | Some(T![Neq]) | Some(T![Lt]) | Some(T![Le]) | Some(T![Gt]) | Some(T![Ge])
     ) {
-        if has_not {
+        // In a brace block the comparison is taken as it stands: an error would leave the
+        // whole join out of the tree.
+        if has_not && !p.attempting() {
             report_missing_predicate(p);
         }
         p.bump();
@@ -945,6 +947,8 @@ fn column_or_function(p: &mut Parser) {
     let m = p.start();
 
     let is_cast = is_cast_function(p);
+    // In a brace block a cast without a type is taken as it stands, like the lone `НЕ`.
+    let requires_type = is_cast && !p.attempting();
 
     p.bump();
 
@@ -1008,7 +1012,10 @@ fn column_or_function(p: &mut Parser) {
                     } else {
                         // Without a `)` ahead the call itself is unfinished, and that is
                         // reported at this same place.
-                        if is_cast && !p.has_error_since(checkpoint) && p.closing_paren_ahead() {
+                        if requires_type
+                            && !p.has_error_since(checkpoint)
+                            && p.closing_paren_ahead()
+                        {
                             report_missing_cast_type(p);
                             // A stray comma before `КАК` is the same fault, not an argument.
                             if p.nth_at_keyword(1, "AS") || p.nth_at_keyword(1, "КАК") {
@@ -1051,7 +1058,7 @@ fn column_or_function(p: &mut Parser) {
                         recover_expression_tail(p, checkpoint);
                     }
                 }
-            } else if is_cast {
+            } else if requires_type {
                 report_missing_cast_type(p);
             }
 
@@ -1078,72 +1085,4 @@ fn inline_table_fields(p: &mut Parser) {
     });
 
     m.complete(p, NodeKind::SdblInlineTableFields);
-}
-
-fn case_expr(p: &mut Parser) {
-    let m = p.start();
-
-    p.bump();
-
-    let is_searched_case = p.at_keyword("WHEN") || p.at_keyword("КОГДА");
-
-    if !is_searched_case {
-        expression(p);
-    }
-
-    let mut has_when = false;
-    let mut last_branch_has_value = true;
-    while p.at_keyword("WHEN") || p.at_keyword("КОГДА") {
-        has_when = true;
-        last_branch_has_value = when_clause(p);
-    }
-
-    if !has_when {
-        p.error_custom("в выражении CASE отсутствует 'КОГДА' / 'WHEN'");
-    }
-
-    if p.at_keyword("ELSE") || p.at_keyword("ИНАЧЕ") {
-        p.bump();
-        expression(p);
-        last_branch_has_value = true;
-    }
-
-    if p.at_keyword("END") || p.at_keyword("КОНЕЦ") {
-        p.bump();
-    } else if last_branch_has_value {
-        p.error_missing_word("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
-        super::select::recover_field_to_alias_or_delimiter(p);
-    }
-
-    m.complete(p, NodeKind::SdblCaseExpr);
-}
-
-/// Returns whether the branch reached its value. One that did not has been reported where
-/// it broke off, and a missing `КОНЕЦ` there would be a second error at the same place.
-fn when_clause(p: &mut Parser) -> bool {
-    let m = p.start();
-
-    p.bump();
-    let checkpoint = p.error_checkpoint();
-
-    expression(p);
-
-    if !p.at_keyword("THEN") && !p.at_keyword("ТОГДА") {
-        if !p.has_error_since(checkpoint) {
-            p.error_missing_word("ожидалось 'ТОГДА' / 'THEN' после условия 'КОГДА' / 'WHEN'");
-        }
-        if !super::at_branch_value(p) {
-            m.complete(p, NodeKind::SdblWhenClause);
-            return false;
-        }
-        // The value goes on without its `ТОГДА`. Left here, it would end the `ВЫБОР`, and its
-        // first word would become the alias of the field.
-        expression(p);
-    }
-    if p.eat_keyword("THEN") || p.eat_keyword("ТОГДА") {
-        expression(p);
-    }
-
-    m.complete(p, NodeKind::SdblWhenClause);
-    true
 }

@@ -806,15 +806,20 @@ fn a_branch_without_a_value_is_not_a_branch() {
 }
 
 #[test]
-fn text_before_then_is_not_the_result_of_the_branch() {
+fn text_beside_the_result_of_a_branch_is_not_the_result() {
     use crate::hir::ExprHir;
 
-    let hir = lower_query("ВЫБРАТЬ ВЫБОР КОГДА Т.Код ЕСТЬ 5 ТОГДА Т.Сумма КОНЕЦ ИЗ Т КАК Т");
+    for branch in
+        ["Т.Код ЕСТЬ 5 ТОГДА Т.Сумма", "Т.Код = 1 5 ТОГДА Т.Сумма", "Т.Код = 1 ТОГДА Т.Сумма 5"]
+    {
+        let hir = lower_query(&format!("ВЫБРАТЬ ВЫБОР КОГДА {branch} ИНАЧЕ 0 КОНЕЦ ИЗ Т КАК Т"));
 
-    let ExprHir::Case { when_clauses, .. } = &hir.select.fields[0].expr else {
-        panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
-    };
-    assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+        let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+            panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+        };
+        assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+        assert!(matches!(else_expr.as_deref(), Some(ExprHir::Literal { .. })), "{else_expr:?}");
+    }
 }
 
 #[test]

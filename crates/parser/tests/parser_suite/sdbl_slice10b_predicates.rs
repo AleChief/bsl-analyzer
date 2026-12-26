@@ -565,30 +565,98 @@ fn a_branch_broken_off_after_its_condition_takes_nothing_from_the_field() {
     }
 }
 
-/// Text that fits nowhere ends the `ВЫБОР` early. It is skipped with the error about the missing
-/// `КОНЕЦ`: read as an alias, its first word would take the rest of the query out of the tree.
+/// Text that fits nowhere is skipped up to the next word of the `ВЫБОР`: read as an alias, that
+/// word would take the rest of the query out of the tree.
 #[test]
-fn a_leftover_in_an_unclosed_case_keeps_the_rest_of_the_query() {
-    for (case, count) in [
-        ("ВЫБОР КОГДА Т.Код = 1 ТОГДА Т.Сумма 5 ИНАЧЕ 0 КОНЕЦ", 1),
-        ("ВЫБОР КОГДА Т.Код = 1 ТОГДА Т.Сумма Т.В ИНАЧЕ 0 КОНЕЦ", 1),
-        ("ВЫБОР КОГДА Т.Код = 1 ТОГДА 2", 1),
-        ("ВЫБОР КОГДА Т.Код = 1 Т.Сумма 5 ИНАЧЕ 0 КОНЕЦ", 2),
-        ("ВЫБОР КОГДА Т.Код = 1 Т.Сумма Т.В ИНАЧЕ 0 КОНЕЦ", 2),
-        ("CASE WHEN T.Code = 1 THEN T.Sum 5 ELSE 0 END", 1),
+fn a_leftover_inside_a_case_keeps_the_rest_of_the_query() {
+    let subquery = "ИЕРАРХИИ (ВЫБРАТЬ С.Ссылка ИЗ Справочник.Г КАК С)";
+    for (case, expected) in [
+        ("КОГДА Т.Код = 1 ТОГДА Т.Сумма 5 ИНАЧЕ 0 КОНЕЦ", "Пропуск"),
+        ("КОГДА Т.Код = 1 ТОГДА Т.Сумма Т.В ИНАЧЕ 0 КОНЕЦ", "Пропуск"),
+        ("КОГДА Т.Код = 1 ТОГДА 1 ИНАЧЕ Т.Сумма 5 КОНЕЦ", "Пропуск"),
+        ("WHEN T.Code = 1 THEN T.Sum 5 ELSE 0 END", "Пропуск"),
+        ("КОГДА Т.Код = 1 ТОГДА 2 КАК 0 КОНЕЦ", "Пропуск"),
+        ("КОГДА Т.Код = 1 ТОГДА 2 { 0 КОНЕЦ", "Пропуск"),
+        ("КОГДА Т.Код = 1 ТОГДА 2 ТОГДА 3 КОНЕЦ", "'КОНЕЦ' / 'END'"),
+        ("КОГДА Т.А ТОГДА Т.В ТОГДА 1 ИНАЧЕ 2 КОНЕЦ ИНАЧЕ 0 КОНЕЦ", "'КОНЕЦ' / 'END'"),
+        ("КОГДА Т.Код = 1 ТОГДА 2", "'КОНЕЦ' / 'END'"),
+        ("КОГДА Т.Код = 1 ТОГДА 2 5 6", "'КОНЕЦ' / 'END'"),
+        ("КОГДА Т.Код = 1 Т.Сумма", "'ТОГДА' / 'THEN'"),
+        ("КОГДА Т.Код = 1 Т.Сумма 5 ИНАЧЕ 0 КОНЕЦ", "'ТОГДА' / 'THEN'"),
+        ("КОГДА Т.Код = 1 5 ТОГДА 2 ИНАЧЕ 0 КОНЕЦ", "'ТОГДА' / 'THEN'"),
+        (&format!("КОГДА Т.Код {subquery} ТОГДА 2 КОНЕЦ"), "'ТОГДА' / 'THEN'"),
+        (&format!("КОГДА Т.Код {subquery} ТОГДА 2 ИНАЧЕ 0 КОНЕЦ"), "'ТОГДА' / 'THEN'"),
+        ("КОГДА Т.Код = 1 ТОГДА Т.Код ЕСТЬ 5 ИНАЧЕ 0 КОНЕЦ", "'NULL' после 'ЕСТЬ'"),
+        ("КОГДА Т.Код = 1 ТОГДА Т.Код МЕЖДУ 1 5 ИНАЧЕ 0 КОНЕЦ", "'И' / 'AND'"),
+        ("КОГДА Т.Код = 1 ТОГДА 1 ИНАЧЕ Т.Код НЕ 5 КОНЕЦ", "после 'НЕ' / 'NOT'"),
+        ("Т.Код НЕ 1 ТОГДА 2 ИНАЧЕ 0 КОНЕЦ", "после 'НЕ' / 'NOT'"),
     ] {
-        let input = format!("ВЫБРАТЬ {case} КАК П ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1");
-        let parse = parse_sdbl(&input);
-        let messages: Vec<_> = parse.errors().iter().map(|e| e.message().to_string()).collect();
-        assert_eq!(messages.len(), count, "{input}: {messages:?}");
-        assert!(messages[count - 1].contains("'КОНЕЦ' / 'END'"), "{input}: {messages:?}");
+        for (before, after) in [("ВЫБОР", ""), ("СУММА(ВЫБОР", ")")] {
+            let input = format!(
+                "ВЫБРАТЬ {before} {case}{after} КАК П, Т.Б КАК Б \
+                 ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1"
+            );
+            let root = assert_one_error(&input, expected);
+            assert_eq!(names(&root), ["П", "Б", "Т"], "{input}");
+            assert_eq!(count_kind(&root, SyntaxKind::SDBL_SELECTED_FIELD), 2, "{input}");
+        }
+    }
+}
 
-        let root = parse.syntax_node();
-        assert_eq!(root.text().to_string(), input);
-        let text_of = |kind| first_of_kind(&root, kind).text().to_string();
-        assert_eq!(text_of(SyntaxKind::SDBL_ALIAS).trim_end(), "КАК П", "{input}");
-        assert_eq!(text_of(SyntaxKind::SDBL_TABLE_REF).trim_end(), "Справочник.Валюты");
-        assert_eq!(text_of(SyntaxKind::SDBL_WHERE_CLAUSE), "ГДЕ Т.Б = 1", "{input}");
+/// A stray token in an unclosed `ВЫБОР` costs the query neither the alias behind it nor the
+/// next field, whatever the token opens or closes.
+#[test]
+fn a_stray_token_in_an_unclosed_case_leaves_the_alias_and_the_next_field() {
+    for stray in ["5", "(", ")", "{", "}", "ТОГДА", "КАК"] {
+        for (field, name) in [("КАК П", "П"), ("Итог", "Итог")] {
+            let input = format!(
+                "ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 {stray} {field}, Т.Б КАК Б \
+                 ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1"
+            );
+            let root = assert_one_error(&input, "'КОНЕЦ' / 'END'");
+            assert_eq!(names(&root), [name, "Б", "Т"], "{input}");
+        }
+    }
+}
+
+/// Parses a query over `Справочник.Валюты` with a filter, expecting one error.
+fn assert_one_error(input: &str, expected: &str) -> syntax::SyntaxNode {
+    let parse = parse_sdbl(input);
+    let messages: Vec<_> = parse.errors().iter().map(|e| e.message().to_string()).collect();
+    assert_eq!(messages.len(), 1, "{input}: {messages:?}");
+    assert!(messages[0].contains(expected), "{input}: {messages:?}");
+
+    let root = parse.syntax_node();
+    assert_eq!(root.text().to_string(), input);
+    let text_of =
+        |kind| root.descendants().filter(|n| n.kind() == kind).last().map(|n| n.text().to_string());
+    assert_eq!(
+        text_of(SyntaxKind::SDBL_TABLE_REF).as_deref().map(str::trim_end),
+        Some("Справочник.Валюты"),
+        "{input}"
+    );
+    assert_eq!(text_of(SyntaxKind::SDBL_WHERE_CLAUSE).as_deref(), Some("ГДЕ Т.Б = 1"), "{input}");
+    root
+}
+
+/// The aliases of the fields and the sources, without their `КАК`.
+fn names(root: &syntax::SyntaxNode) -> Vec<String> {
+    let aliases = root.descendants().filter(|n| n.kind() == SyntaxKind::SDBL_ALIAS);
+    aliases.map(|n| n.text().to_string().trim_start_matches("КАК ").trim_end().to_owned()).collect()
+}
+
+/// A block is read as a join only when nothing in it is broken. These forms parse without
+/// an error there, or the block would become opaque text and its source would be lost.
+#[test]
+fn a_join_in_braces_keeps_its_source_beside_an_unfinished_condition() {
+    for condition in ["Т.К НЕ = Г.К", "ВЫРАЗИТЬ(Т.К) = Г.К", "Т.К = Г.К И ВЫРАЗИТЬ() = 1"]
+    {
+        let root = parse_no_errors(&format!(
+            "ВЫБРАТЬ Т.К КАК К ИЗ Справочник.Валюты КАК Т \
+             {{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Г КАК Г ПО {condition}}} ГДЕ Т.К = 1"
+        ));
+        assert_eq!(names(&root), ["К", "Т", "Г"], "{condition}");
+        assert_eq!(count_kind(&root, SyntaxKind::SDBL_JOIN_CLAUSE), 1, "{condition}");
     }
 }
 
@@ -632,12 +700,9 @@ fn text_in_place_of_a_missing_word_is_not_a_second_error() {
 
 #[test]
 fn a_fault_away_from_the_missing_word_is_still_reported() {
-    for (condition, count) in [
-        ("Т.Код = 1 5", 1),
-        ("Т.Код НЕ = 1 5", 2),
-        ("ВЫБОР КОГДА Т.Код = 1 ИНАЧЕ 2", 2),
-        ("ВЫБОР КОГДА Т.Код = 1 Т.Сумма", 2),
-    ] {
+    for (condition, count) in
+        [("Т.Код = 1 5", 1), ("Т.Код НЕ = 1 5", 2), ("ВЫБОР КОГДА Т.Код = 1 ИНАЧЕ 2", 2)]
+    {
         for input in [
             format!("ВЫБРАТЬ Т.Код КАК П ИЗ Справочник.Валюты КАК Т ГДЕ {condition}"),
             format!("ВЫБРАТЬ {condition} КАК П ИЗ Справочник.Валюты КАК Т"),

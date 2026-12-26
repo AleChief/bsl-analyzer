@@ -24,6 +24,7 @@
 //! lowering, tracked as Slice 13; `crates/sdbl-hir` is read-only for
 //! every slice before it.
 
+mod case;
 pub mod expressions;
 pub mod select;
 
@@ -239,13 +240,6 @@ pub(super) fn at_field_name(p: &Parser) -> bool {
 /// position that merely wants an operand must not consult it.
 pub(super) fn at_the_alias_separator(p: &Parser) -> bool {
     select::at_sdbl_keyword(p, "AS", "КАК")
-}
-
-/// The value of a `ВЫБОР` branch, with or without the `ТОГДА` it needs.
-pub(super) fn at_branch_value(p: &Parser) -> bool {
-    let at_word_of_case =
-        ["WHEN", "КОГДА", "ELSE", "ИНАЧЕ", "END", "КОНЕЦ"].iter().any(|word| p.at_keyword(word));
-    expressions::is_expression_start(p) && !at_word_of_case && !at_the_alias_separator(p)
 }
 
 /// The word that separates a list from what it is keyed by.

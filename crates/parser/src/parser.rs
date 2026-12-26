@@ -949,6 +949,25 @@ impl<'a> Parser<'a> {
         self.missing_word_pos == Some(self.pos)
     }
 
+    /// Whatever is skipped from here on still belongs to the fault reported before it.
+    pub(crate) fn missing_word_goes_on(&mut self) {
+        self.missing_word_pos = Some(self.pos);
+    }
+
+    /// Whether [`Parser::attempt`] reads this text, and an error would only take the whole
+    /// construct out of the tree.
+    pub(crate) fn attempting(&self) -> bool {
+        self.attempting
+    }
+
+    /// Answers `question` as if the cursor stood `n` tokens further.
+    pub(crate) fn ahead<R>(&mut self, n: usize, question: impl FnOnce(&Self) -> R) -> R {
+        self.pos += n;
+        let answer = question(self);
+        self.pos -= n;
+        answer
+    }
+
     /// Подчёркивает уже открытый маркером участок и называет причину.
     ///
     /// Единственный путь грамматики к ошибке с диапазоном. Собирать `ParseError`
@@ -1026,7 +1045,7 @@ impl<'a> Parser<'a> {
     /// would hand that closer to the enclosing `#Если` and end it early: every
     /// method after the spot would fall outside a region it lies inside. Left
     /// for the statement rules, the opener pairs with its own closer.
-    fn at_statement_separator(&self) -> bool {
+    pub(crate) fn at_statement_separator(&self) -> bool {
         self.at(T![Semicolon])
             || self.at(T![PreIf])
             || self.at_declared_boundary()
@@ -1115,6 +1134,7 @@ impl<'a> Parser<'a> {
         let checkpoint = self.error_checkpoint();
         let groups = (self.paren_depth, self.brace_depth);
         let deepest_nesting = self.deepest_nesting;
+        let missing_word_pos = self.missing_word_pos;
         let innermost_open = self.open_nodes.last().copied();
 
         let outer_end = std::mem::replace(&mut self.end, pos + len);
@@ -1133,6 +1153,7 @@ impl<'a> Parser<'a> {
         self.events.truncate(checkpoint);
         (self.paren_depth, self.brace_depth) = groups;
         self.deepest_nesting = deepest_nesting;
+        self.missing_word_pos = missing_word_pos;
         if let (Some(open), Some(before)) = (self.open_nodes.last_mut(), innermost_open) {
             *open = before;
         }
