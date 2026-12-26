@@ -1,17 +1,22 @@
 //! `ВЫБОР … КОНЕЦ` and its recovery.
 
 use crate::event::NodeKind;
+use crate::parser::recovery::CaseScan;
 use crate::parser::Parser;
 
 use super::expressions::expression;
 use super::select;
 
-const END: &[&str] = &["END", "КОНЕЦ"];
-const WORDS: &[&str] = &["WHEN", "КОГДА", "THEN", "ТОГДА", "ELSE", "ИНАЧЕ", "END", "КОНЕЦ"];
+#[derive(Clone, Copy)]
+enum Target {
+    Word,
+    End,
+}
 
 pub(super) fn case_expr(p: &mut Parser) {
     let m = p.start();
     let is_nested = p.case_depth() > 0;
+    let outer_expects_then = p.outer_expects_then();
 
     p.bump();
 
@@ -45,19 +50,20 @@ pub(super) fn case_expr(p: &mut Parser) {
             if last_branch_has_value && !p.missing_word_reported_here() {
                 p.error_missing_word("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
             }
-            // Inside a nested `ВЫБОР`, a `КОГДА`/`ИНАЧЕ` after the inner branches resumes the
-            // enclosing `ВЫБОР` rather than belonging to a missing inner `КОНЕЦ`.
+            // Inside a nested `ВЫБОР`, a `КОГДА`/`ИНАЧЕ` (or `ТОГДА` when nested inside a `КОГДА`
+            // condition) resumes the enclosing `ВЫБОР` rather than belonging to a missing inner `КОНЕЦ`.
             let outer_resumes = is_nested
                 && (p.at_keyword("WHEN")
                     || p.at_keyword("КОГДА")
                     || p.at_keyword("ELSE")
-                    || p.at_keyword("ИНАЧЕ"));
+                    || p.at_keyword("ИНАЧЕ")
+                    || (outer_expects_then && at_then(p)));
             let mut closed = false;
             if !outer_resumes {
                 // The branches may have stopped at text out of order, with the `КОНЕЦ` further on.
                 // At top level more than one `КОНЕЦ` belongs here when the text has lost an inner
                 // `ВЫБОР`; inside a nested `ВЫБОР` a second `КОНЕЦ` closes the outer one.
-                while let Some(len) = tokens_before(p, END) {
+                while let Some(len) = tokens_before(p, Target::End) {
                     skip(p, len, None);
                     p.bump();
                     p.missing_word_goes_on();
@@ -95,14 +101,14 @@ fn when_clause(p: &mut Parser) -> bool {
     p.bump();
     let checkpoint = p.error_checkpoint();
 
-    expression(p);
+    p.in_when_condition(expression);
 
     let mut goes_on = true;
     if !at_then(p) {
         if !p.has_error_here_since(checkpoint) {
             p.error_missing_word("ожидалось 'ТОГДА' / 'THEN' после условия 'КОГДА' / 'WHEN'");
         }
-        match tokens_before(p, WORDS) {
+        match tokens_before(p, Target::Word) {
             None => goes_on = false,
             Some(0) => {}
             Some(len) => {
@@ -134,85 +140,104 @@ fn branch_value(p: &mut Parser) {
     let checkpoint = p.error_checkpoint();
     expression(p);
 
-    if let Some(len @ 1..) = tokens_before(p, WORDS) {
+    if let Some(len @ 1..) = tokens_before(p, Target::Word) {
         let report = !p.has_error_here_since(checkpoint);
         skip(p, len, report.then_some("пропуск некорректного фрагмента"));
     }
 }
 
-/// How many tokens stand before the next of `words`, all of them words of the `ВЫБОР` being read
-/// and not of one inside it. `None` when the field or the clause ends first: such text says nothing
-/// about where the `ВЫБОР` goes on. A bracket without a pair is a leftover like any other.
-fn tokens_before(p: &mut Parser, words: &[&str]) -> Option<usize> {
-    let start = p.pos();
+/// How many tokens stand before the next target word of the `ВЫБОР` being read, in O(1) via a
+/// table precomputed once over the input. `None` when the field or the clause ends first.
+fn tokens_before(p: &mut Parser, target: Target) -> Option<usize> {
+    let start = p.token_pos();
     let end = p.end();
-    let mut len = 0;
-    while start + len < end {
-        let abs = start + len;
-        let at_any =
-            |p: &Parser, words: &[&str]| words.iter().any(|word| p.nth_at_keyword(len, word));
-        match p.nth(len)? {
-            T![Semicolon] | T![Comma] => return None,
-            T![LParen] => {
-                if let Some(close) = p.sdbl_case_jump(abs, build_case_jumps).filter(|&c| c < end) {
-                    len = close - start + 1;
-                    continue;
-                }
-            }
-            T![RParen] if p.open_group_count() > 0 => return None,
-            // Behind a dot any word is a name.
-            _ if len > 0 && p.nth(len - 1) == Some(T![Dot]) => {}
-            _ if at_any(p, words) => return Some(len),
-            _ if at_any(p, &["CASE", "ВЫБОР"]) => {
-                let close = p.sdbl_case_jump(abs, build_case_jumps).filter(|&c| c < end)?;
-                len = close - start + 1;
-                continue;
-            }
-            _ if at_alias(p, len)
-                || p.ahead(len, select::is_clause_keyword)
-                || p.ahead(len, super::at_query_boundary) =>
-            {
-                return None;
-            }
-            _ => {}
-        }
-        len += 1;
+    if start >= end {
+        return None;
     }
-    None
+    let scan = p.sdbl_case_scan(start, build_case_scan);
+    let in_group = p.open_group_count() > 0;
+    let found = match (target, in_group) {
+        (Target::Word, false) => scan.word_top,
+        (Target::Word, true) => scan.word_in_group,
+        (Target::End, false) => scan.end_top,
+        (Target::End, true) => scan.end_in_group,
+    };
+    (found != u32::MAX && (found as usize) < end).then(|| found as usize - start)
 }
 
-/// Precomputes matching closer offsets for `(` → `)` and `CASE`/`ВЫБОР` → `END`/`КОНЕЦ` in one
-/// linear pass so `tokens_before` jumps over balanced nested groups and stops immediately at an
-/// unclosed `CASE` instead of rescanning the tail quadratically.
-fn build_case_jumps(p: &mut Parser) -> Vec<u32> {
+#[derive(Clone, Copy)]
+enum Role {
+    Other,
+    Stop,
+    RParen,
+    LParen,
+    CaseOpen,
+    CaseEnd,
+    CaseWord,
+}
+
+/// Precomputes O(1) `CASE` recovery targets for every token position in two linear passes.
+/// Respects `{…}` brace opacity for parens, qualifying dots (`Т.Конец` / `End.A` vs `.\nDROP`),
+/// clause/query boundaries, and nested `CASE … END` balance.
+fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
     let total = p.end();
     let mut jumps = vec![u32::MAX; total];
+    let mut roles = vec![Role::Other; total];
     let mut paren_stack: Vec<(usize, usize)> = Vec::new();
+    let mut brace_paren_bases: Vec<usize> = Vec::new();
     let mut case_stack: Vec<usize> = Vec::new();
+    let mut after_a_dot = false;
+    let mut after_a_receiver = false;
 
-    for pos in 0..total {
+    for (pos, role) in roles.iter_mut().enumerate() {
         let Some(kind) = p.nth(pos) else { break };
-        match kind {
+        let reaches_here = after_a_dot && !p.ahead(pos, Parser::a_line_break_precedes);
+        let qualifier_before_dot = pos + 1 < total && p.nth(pos + 1) == Some(T![Dot]);
+
+        *role = match kind {
             T![Semicolon] => {
                 paren_stack.clear();
+                brace_paren_bases.clear();
                 case_stack.clear();
+                Role::Stop
+            }
+            T![LBrace] => {
+                brace_paren_bases.push(paren_stack.len());
+                Role::Other
+            }
+            T![RBrace] => {
+                if let Some(base) = brace_paren_bases.pop() {
+                    paren_stack.truncate(base);
+                }
+                Role::Other
             }
             T![LParen] => {
                 paren_stack.push((pos, case_stack.len()));
+                Role::LParen
             }
             T![RParen] => {
-                if let Some((open, saved_cases)) = paren_stack.pop() {
-                    jumps[open] = pos as u32;
-                    case_stack.truncate(saved_cases);
+                let brace_base = brace_paren_bases.last().copied().unwrap_or(0);
+                if paren_stack.len() > brace_base {
+                    if let Some((open, saved_cases)) = paren_stack.pop() {
+                        jumps[open] = pos as u32;
+                        case_stack.truncate(saved_cases);
+                    }
+                    Role::RParen
+                } else if brace_paren_bases.is_empty() {
+                    Role::RParen
+                } else {
+                    Role::Other
                 }
             }
             T![Comma] => {
                 let base = paren_stack.last().map_or(0, |&(_, saved)| saved);
                 case_stack.truncate(base);
+                Role::Stop
             }
-            _ if pos > 0 && p.nth(pos - 1) == Some(T![Dot]) => {}
+            _ if reaches_here || qualifier_before_dot => Role::Other,
             _ if p.nth_at_keyword(pos, "CASE") || p.nth_at_keyword(pos, "ВЫБОР") => {
                 case_stack.push(pos);
+                Role::CaseOpen
             }
             _ if p.nth_at_keyword(pos, "END") || p.nth_at_keyword(pos, "КОНЕЦ") => {
                 let base = paren_stack.last().map_or(0, |&(_, saved)| saved);
@@ -221,6 +246,16 @@ fn build_case_jumps(p: &mut Parser) -> Vec<u32> {
                         jumps[open] = pos as u32;
                     }
                 }
+                Role::CaseEnd
+            }
+            _ if p.nth_at_keyword(pos, "WHEN")
+                || p.nth_at_keyword(pos, "КОГДА")
+                || p.nth_at_keyword(pos, "THEN")
+                || p.nth_at_keyword(pos, "ТОГДА")
+                || p.nth_at_keyword(pos, "ELSE")
+                || p.nth_at_keyword(pos, "ИНАЧЕ") =>
+            {
+                Role::CaseWord
             }
             _ if at_alias(p, pos)
                 || p.ahead(pos, select::is_clause_keyword)
@@ -228,19 +263,67 @@ fn build_case_jumps(p: &mut Parser) -> Vec<u32> {
             {
                 let base = paren_stack.last().map_or(0, |&(_, saved)| saved);
                 case_stack.truncate(base);
+                Role::Stop
             }
-            _ => {}
-        }
+            _ => Role::Other,
+        };
+
+        after_a_dot = kind == T![Dot] && after_a_receiver;
+        after_a_receiver = p.ahead(pos, |p| super::ends_a_name(p, reaches_here));
     }
 
-    jumps
+    let mut scan = vec![CaseScan::NONE; total + 1];
+    for pos in (0..total).rev() {
+        let next = scan[pos + 1];
+        scan[pos] = match roles[pos] {
+            Role::Stop => CaseScan::NONE,
+            Role::RParen => CaseScan {
+                word_top: next.word_top,
+                end_top: next.end_top,
+                word_in_group: u32::MAX,
+                end_in_group: u32::MAX,
+            },
+            Role::LParen => {
+                let close = jumps[pos];
+                if close != u32::MAX {
+                    scan[close as usize + 1]
+                } else {
+                    next
+                }
+            }
+            Role::CaseOpen => {
+                let close = jumps[pos];
+                if close != u32::MAX {
+                    scan[close as usize + 1]
+                } else {
+                    CaseScan::NONE
+                }
+            }
+            Role::CaseEnd => {
+                let at = pos as u32;
+                CaseScan { word_top: at, word_in_group: at, end_top: at, end_in_group: at }
+            }
+            Role::CaseWord => {
+                let at = pos as u32;
+                CaseScan {
+                    word_top: at,
+                    word_in_group: at,
+                    end_top: next.end_top,
+                    end_in_group: next.end_in_group,
+                }
+            }
+            Role::Other => next,
+        };
+    }
+    scan.pop();
+    scan
 }
 
 /// Whether the current token is an implicit field alias (without `КАК`), directly followed by the
 /// end of the selected field.
 fn at_implicit_alias(p: &mut Parser) -> bool {
     select::at_an_alias_name(p)
-        && (matches!(p.nth(1), None | Some(T![Comma]) | Some(T![Semicolon]))
+        && (matches!(p.nth(1), None | Some(T![Comma] | T![Semicolon] | T![RParen] | T![LBrace]))
             || p.ahead(1, select::is_clause_keyword)
             || p.ahead(1, super::at_query_boundary))
 }

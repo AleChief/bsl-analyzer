@@ -5,7 +5,7 @@ use smallvec::smallvec;
 #[macro_use]
 pub(crate) mod input;
 mod block_words;
-mod recovery;
+pub(crate) mod recovery;
 pub mod token_set;
 mod torn_if;
 
@@ -101,8 +101,10 @@ pub struct Parser<'a> {
     missing_word_pos: Option<usize>,
     /// Nesting depth of SDBL `CASE … END` expressions currently being parsed.
     case_depth: u32,
-    /// Lazily built jump table for matching delimiters inside SDBL `CASE` recovery.
-    sdbl_case_jumps: std::cell::OnceCell<Vec<u32>>,
+    /// Whether the immediately enclosing `CASE` is reading a `WHEN` condition (expecting `THEN`).
+    case_outer_expects_then: bool,
+    /// Lazily built O(1) lookup table for SDBL `CASE` recovery scans.
+    sdbl_case_scan: std::cell::OnceCell<Vec<recovery::CaseScan>>,
 }
 
 impl<'a> Parser<'a> {
@@ -137,7 +139,8 @@ impl<'a> Parser<'a> {
             torn_tail_pos: None,
             missing_word_pos: None,
             case_depth: 0,
-            sdbl_case_jumps: std::cell::OnceCell::new(),
+            case_outer_expects_then: false,
+            sdbl_case_scan: std::cell::OnceCell::new(),
         }
     }
 
@@ -1137,6 +1140,7 @@ impl<'a> Parser<'a> {
         let deepest_nesting = self.deepest_nesting;
         let missing_word_pos = self.missing_word_pos;
         let case_depth = self.case_depth;
+        let case_outer_expects_then = self.case_outer_expects_then;
         let innermost_open = self.open_nodes.last().copied();
 
         let outer_end = std::mem::replace(&mut self.end, pos + len);
@@ -1157,6 +1161,7 @@ impl<'a> Parser<'a> {
         self.deepest_nesting = deepest_nesting;
         self.missing_word_pos = missing_word_pos;
         self.case_depth = case_depth;
+        self.case_outer_expects_then = case_outer_expects_then;
         if let (Some(open), Some(before)) = (self.open_nodes.last_mut(), innermost_open) {
             *open = before;
         }

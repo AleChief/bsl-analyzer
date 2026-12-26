@@ -678,7 +678,8 @@ fn a_broken_value_after_missing_then_is_not_accepted_silently() {
     }
 }
 
-/// An implicit alias right after an unclosed `ВЫБОР` survives without being consumed as a stray token.
+/// An implicit alias right after an unclosed `ВЫБОР` survives without being consumed as a stray token,
+/// including before `)` of a subquery or `{` of a query extension.
 #[test]
 fn an_implicit_alias_after_an_unclosed_case_survives() {
     for input in [
@@ -688,9 +689,15 @@ fn an_implicit_alias_after_an_unclosed_case_survives() {
         let root = assert_one_error(input, "'КОНЕЦ' / 'END'");
         assert_eq!(names(&root)[0], "Итог", "{input}");
     }
+
+    let subq = parse_sdbl("SELECT S.Total FROM (SELECT CASE WHEN 1 THEN 2 Total) AS S");
+    assert_eq!(count_kind(&subq.syntax_node(), SyntaxKind::SDBL_ALIAS), 2);
+
+    let ext = parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 Итог {ВЫБРАТЬ Т.А} ИЗ Т КАК Т");
+    assert_eq!(names(&ext.syntax_node())[0], "Итог");
 }
 
-/// Recovery inside a nested `ВЫБОР` does not swallow the enclosing `ВЫБОР`'s `ИНАЧЕ … КОНЕЦ`.
+/// Recovery inside a nested `ВЫБОР` does not swallow the enclosing `ВЫБОР`'s `ТОГДА` / `ИНАЧЕ … КОНЕЦ`.
 #[test]
 fn a_fault_inside_a_nested_case_keeps_the_outer_else() {
     let input = "ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА ВЫБОР КОГДА Т.Б = 2 ТОГДА 3 ТОГДА 4 КОНЕЦ \
@@ -698,15 +705,31 @@ fn a_fault_inside_a_nested_case_keeps_the_outer_else() {
     let root = assert_one_error(input, "'КОНЕЦ' / 'END'");
     assert_eq!(names(&root), ["П", "Т"]);
     assert_eq!(count_kind(&root, SyntaxKind::SDBL_CASE_EXPR), 2);
+
+    let in_cond = parse_sdbl(
+        "SELECT CASE WHEN CASE WHEN B THEN TRUE ELSE FALSE THEN 3 ELSE 4 END AS R FROM T",
+    );
+    assert_eq!(in_cond.errors().len(), 1, "{:?}", in_cond.errors());
+    assert_eq!(count_kind(&in_cond.syntax_node(), SyntaxKind::SDBL_CASE_EXPR), 2);
 }
 
-/// `tokens_before` stops at `УНИЧТОЖИТЬ` / `DROP` so an unclosed `ВЫБОР` never swallows the next query.
+/// `tokens_before` stops at `УНИЧТОЖИТЬ` / `DROP` even after a non-qualifying dot or line break,
+/// and treats parens inside `{…}` extension blocks as opaque.
 #[test]
 fn an_unclosed_case_does_not_cross_drop_query_boundary() {
-    let parse = parse_sdbl("SELECT CASE WHEN 1 THEN 2 DROP End");
-    let root = parse.syntax_node();
-    assert_eq!(root.text().to_string(), "SELECT CASE WHEN 1 THEN 2 DROP End");
-    assert_eq!(count_kind(&root, SyntaxKind::SDBL_DROP_QUERY), 1);
+    for input in ["SELECT CASE WHEN 1 THEN 2 DROP End", "SELECT CASE WHEN 1 THEN 2 .\nDROP End"] {
+        let parse = parse_sdbl(input);
+        let root = parse.syntax_node();
+        assert_eq!(root.text().to_string(), input);
+        assert_eq!(count_kind(&root, SyntaxKind::SDBL_DROP_QUERY), 1, "{input}");
+    }
+
+    let braces =
+        parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 ( КОНЕЦ {ГДЕ ) } ИЗ Т КАК Т ГДЕ Т.Б = 1");
+    let messages: Vec<_> = braces.errors().iter().map(|e| e.message().to_string()).collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("Пропуск"), "{messages:?}");
+    assert_eq!(names(&braces.syntax_node()), ["Т"]);
 }
 
 /// Independent missing words inside one expression are both reported when tokens separate them.
@@ -735,13 +758,26 @@ fn chained_is_without_null_reports_missing_null_and_keeps_tail() {
     assert_eq!(count_kind(&root, SyntaxKind::SDBL_ORDER_CLAUSE), 1);
 }
 
-/// Many flat unclosed `CASE` expressions recover in linear time without rescanning the tail.
+/// Many flat unclosed `CASE` expressions (including with `End.A` qualifiers) recover in linear time.
 #[test]
 fn flat_sequence_of_unclosed_cases_recovers_without_quadratic_blowup() {
-    let input = format!("SELECT {}0", "CASE WHEN X THEN 1 junk + ".repeat(2_000));
-    let parse = parse_sdbl(&input);
-    assert_eq!(parse.syntax_node().text().to_string(), input);
-    assert!(parse.has_errors());
+    for (label, input) in [
+        ("plain", format!("SELECT {}0", "CASE WHEN X THEN 1 junk + ".repeat(10_000))),
+        (
+            "end-qualifier",
+            format!("SELECT {}0 FROM T AS End", "CASE WHEN X THEN End.A junk + ".repeat(10_000)),
+        ),
+    ] {
+        let start = std::time::Instant::now();
+        let parse = parse_sdbl(&input);
+        let elapsed = start.elapsed();
+        assert_eq!(parse.syntax_node().text().to_string(), input, "{label}");
+        assert!(parse.has_errors(), "{label}");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "{label}: expected linear recovery, took {elapsed:?}"
+        );
+    }
 }
 
 /// What stands in place of the missing word belongs to no rule. It is the same fault, so

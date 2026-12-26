@@ -2,6 +2,24 @@
 
 use super::{Event, Parser};
 
+/// Precomputed nearest `CASE` recovery targets starting at a token position.
+#[derive(Clone, Copy)]
+pub(crate) struct CaseScan {
+    pub(crate) word_top: u32,
+    pub(crate) word_in_group: u32,
+    pub(crate) end_top: u32,
+    pub(crate) end_in_group: u32,
+}
+
+impl CaseScan {
+    pub(crate) const NONE: Self = Self {
+        word_top: u32::MAX,
+        word_in_group: u32::MAX,
+        end_top: u32::MAX,
+        end_in_group: u32::MAX,
+    };
+}
+
 impl<'a> Parser<'a> {
     /// Whether an error was reported since `checkpoint` at the current position
     /// (with no significant token consumed after it).
@@ -17,10 +35,6 @@ impl<'a> Parser<'a> {
             .unwrap_or(false)
     }
 
-    pub(crate) fn pos(&self) -> usize {
-        self.pos
-    }
-
     pub(crate) fn end(&self) -> usize {
         self.end
     }
@@ -29,32 +43,44 @@ impl<'a> Parser<'a> {
         self.case_depth
     }
 
+    pub(crate) fn outer_expects_then(&self) -> bool {
+        self.case_outer_expects_then
+    }
+
     pub(crate) fn in_case(&mut self, rule: impl FnOnce(&mut Self)) {
+        let prev_expects_then = std::mem::replace(&mut self.case_outer_expects_then, false);
         self.case_depth += 1;
         rule(self);
         self.case_depth -= 1;
+        self.case_outer_expects_then = prev_expects_then;
     }
 
-    /// Returns the matching closer position for `abs_pos` from a lazily-built jump table.
-    pub(crate) fn sdbl_case_jump(
+    pub(crate) fn in_when_condition(&mut self, rule: impl FnOnce(&mut Self)) {
+        let prev = std::mem::replace(&mut self.case_outer_expects_then, true);
+        rule(self);
+        self.case_outer_expects_then = prev;
+    }
+
+    /// Returns the precomputed `CASE` recovery entry at `abs_pos` in O(1), building the table
+    /// once over the full input on first recovery.
+    pub(crate) fn sdbl_case_scan(
         &mut self,
         abs_pos: usize,
-        build: impl FnOnce(&mut Self) -> Vec<u32>,
-    ) -> Option<usize> {
-        if self.sdbl_case_jumps.get().is_none() {
+        build: impl FnOnce(&mut Self) -> Vec<CaseScan>,
+    ) -> CaseScan {
+        if self.sdbl_case_scan.get().is_none() {
             let saved_pos = self.pos;
             let saved_end = self.end;
             self.pos = 0;
             self.end = self.input.len();
-            let jumps = build(self);
+            let table = build(self);
             self.pos = saved_pos;
             self.end = saved_end;
-            let _ = self.sdbl_case_jumps.set(jumps);
+            let _ = self.sdbl_case_scan.set(table);
         }
-        self.sdbl_case_jumps
+        self.sdbl_case_scan
             .get()
-            .and_then(|jumps| jumps.get(abs_pos).copied())
-            .filter(|&target| target != u32::MAX)
-            .map(|target| target as usize)
+            .and_then(|table| table.get(abs_pos).copied())
+            .unwrap_or(CaseScan::NONE)
     }
 }

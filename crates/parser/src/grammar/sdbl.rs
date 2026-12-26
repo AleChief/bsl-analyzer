@@ -153,7 +153,7 @@ fn complain_about_a_missing_member(p: &mut Parser, a_query_is_due: bool, had_tok
 ///
 /// `is_property` is the one thing the kind cannot see: after a dot, a
 /// keyword is the name of a field and does end one.
-fn ends_a_name(p: &Parser, is_property: bool) -> bool {
+pub(super) fn ends_a_name(p: &Parser, is_property: bool) -> bool {
     match p.current() {
         Some(T![Ident]) => is_property || !select::is_clause_keyword(p),
         Some(T![Ampersand]) => p.current_text().chars().count() > 1,

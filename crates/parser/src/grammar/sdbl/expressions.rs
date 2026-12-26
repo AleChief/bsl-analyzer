@@ -1006,7 +1006,9 @@ fn column_or_function(p: &mut Parser) {
                         {
                             report_missing_cast_type(p);
                             // A stray comma before `КАК` is the same fault, not an argument.
-                            if p.nth_at_keyword(1, "AS") || p.nth_at_keyword(1, "КАК") {
+                            if p.at(T![Comma])
+                                && (p.nth_at_keyword(1, "AS") || p.nth_at_keyword(1, "КАК"))
+                            {
                                 recover_to_delimiter(p, false, at_closing_paren);
                             }
                         }

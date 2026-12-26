@@ -852,6 +852,25 @@ fn a_typo_instead_of_inner_end_keeps_outer_else_in_hir() {
 }
 
 #[test]
+fn an_unclosed_case_in_when_condition_keeps_outer_then_and_else_in_hir() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query(
+        "SELECT CASE WHEN CASE WHEN B THEN TRUE ELSE FALSE THEN 3 ELSE 4 END AS R FROM T",
+    );
+
+    let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("expected outer CASE: {:?}", hir.select.fields[0].expr);
+    };
+    assert_eq!(when_clauses.len(), 1, "{when_clauses:?}");
+    assert!(matches!(when_clauses[0].result, ExprHir::Literal { .. }), "{when_clauses:?}");
+    assert!(
+        matches!(else_expr.as_deref(), Some(ExprHir::Literal { .. })),
+        "expected outer ELSE literal, got {else_expr:?}"
+    );
+}
+
+#[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
 
