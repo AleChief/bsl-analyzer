@@ -26,12 +26,13 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use bsl_metadata::MdoType;
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::docs::{parse_type_expr, DocTypeExpr, TypeDoc};
 use hir_def::module_interface::MethodDecl;
-use hir_def::resolver::Resolver;
+use hir_def::resolver::{QualifiedMethodError, Resolver};
 use hir_def::{MethodId, MethodIdInput, ModuleId, Name, QualifiedName};
 use stdx::case::CaseExt;
 
@@ -115,6 +116,36 @@ impl SeeTargets for WorkspaceTargets<'_> {
         }
         let symbol = self.db.interface_method(resolution.method_id)?;
         Some((resolution.method_id, symbol))
+    }
+}
+
+/// Whether a reference standing in `from` names a value the project has: the result of a function,
+/// `Модуль.Функция` or, in an object's manager module, `Справочники.Валюты.Функция`, or a
+/// parameter of a method, `Модуль.Метод.Параметр`. A procedure alone returns nothing, so there is
+/// no type to name. The method need not be exported: the reference points a reader at it, not a
+/// call. A module nobody could read may hold the method, so it counts as named.
+pub fn reference_names_a_value(
+    db: &dyn HirDatabase,
+    from: ModuleId,
+    target: &QualifiedName,
+) -> bool {
+    let resolver = Resolver::with_workspace_scope(from);
+    let (resolution, param) = match target.segments() {
+        [module, method] => (resolver.resolve_qualified_method(db, module, method), None),
+        [kind, object, method] if MdoType::from_plural(kind.as_str()).is_some() => {
+            (resolver.resolve_three_level_method(db, kind, object, method), None)
+        }
+        [module, method, param] => {
+            (resolver.resolve_qualified_method(db, module, method), Some(param))
+        }
+        _ => return false,
+    };
+    match resolution {
+        Ok(found) => db.interface_method(found.method_id).is_some_and(|symbol| match param {
+            Some(param) => param_index(&symbol, param).is_some(),
+            None => symbol.is_function,
+        }),
+        Err(error) => error == QualifiedMethodError::BodyUnread,
     }
 }
 

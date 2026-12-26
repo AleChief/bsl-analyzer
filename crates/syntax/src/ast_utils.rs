@@ -372,7 +372,7 @@ pub fn extract_variable_comments_at_offset(
         }
     }
 
-    if let Some(trailing) = scan_variable_trailing_comment(file_text, var_end_offset) {
+    if let Some(trailing) = trailing_comment(file_text, var_end_offset) {
         comments.push(trailing);
     }
 
@@ -394,11 +394,13 @@ fn collect_variable_leading_comments(
     leading_comments(file_text, anchor, runs, LeadingScope::Variable, Layout::Trimmed)
 }
 
-fn scan_variable_trailing_comment(file_text: &str, var_end_offset: usize) -> Option<String> {
-    if var_end_offset >= file_text.len() {
+/// The text of the comment that follows `end_offset` on the same line, with nothing but blanks
+/// between them.
+pub fn trailing_comment(file_text: &str, end_offset: usize) -> Option<String> {
+    if end_offset >= file_text.len() {
         return None;
     }
-    let text_after = &file_text[var_end_offset..];
+    let text_after = &file_text[end_offset..];
     for (i, ch) in text_after.char_indices() {
         match ch {
             '\n' | '\r' => return None,
