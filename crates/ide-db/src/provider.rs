@@ -521,9 +521,9 @@ pub trait AnalysisProvider {
             .cloned()
     }
 
-    /// Whether a `см.` reference of several names, standing in the file, names a method of the
-    /// project. A provider that knows no other module finds none.
-    fn reference_names_a_method(&self, _file_id: FileId, _target: &hir::QualifiedName) -> bool {
+    /// Whether a `см.` reference of several names, standing in the file, names the result of a
+    /// function or a parameter of a method. A provider that knows no other module finds none.
+    fn reference_names_a_value(&self, _file_id: FileId, _target: &hir::QualifiedName) -> bool {
         false
     }
 

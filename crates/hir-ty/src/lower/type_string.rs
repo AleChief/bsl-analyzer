@@ -46,12 +46,12 @@ const PLAIN_WORD_TYPES: &[&str] = &[
 
 /// Whether the text of a comment beside a value declares the value's type, in the notation of
 /// documentation comments: `см. Модуль.Метод`, `СправочникОбъект.Валюты`, `Массив из Строка`,
-/// `ТаблицаЗначений - пояснение`. A reference counts when `names_a_method` finds its target.
+/// `ТаблицаЗначений - пояснение`. A reference counts when `names_a_value` finds its target.
 /// One word counts when it cannot be read as a remark: a type name of several words written
 /// together, or one of [`PLAIN_WORD_TYPES`]. So `Отбор` and `Файл` are remarks.
 pub fn comment_declares_a_type(
     comment: &str,
-    names_a_method: &dyn Fn(&QualifiedName) -> bool,
+    names_a_value: &dyn Fn(&QualifiedName) -> bool,
 ) -> bool {
     let (declaration, has_remark) = match comment.split_once(" - ") {
         Some((declaration, _)) => (declaration, true),
@@ -59,22 +59,23 @@ pub fn comment_declares_a_type(
     };
     let alternatives: Vec<&str> = split_type_alternatives(declaration)
         .into_iter()
-        .map(|name| name.trim_end_matches(['.', ':', ' ']))
+        // One full stop ends the comment, an ellipsis breaks a thought off.
+        .map(|name| name.strip_suffix('.').unwrap_or(name).trim_end_matches([':', ' ']))
         .collect();
     !alternatives.is_empty()
-        && alternatives.iter().all(|name| names_a_type(name, names_a_method))
+        && alternatives.iter().all(|name| names_a_type(name, names_a_value))
         && !(has_remark && alternatives.iter().all(|name| PLAIN_WORD_TYPES.contains(name)))
 }
 
-fn names_a_type(name: &str, names_a_method: &dyn Fn(&QualifiedName) -> bool) -> bool {
+fn names_a_type(name: &str, names_a_value: &dyn Fn(&QualifiedName) -> bool) -> bool {
     if let Some(target) = see_reference_target(name) {
         let segments = target.split('.').map(|segment| Name::new(segment.trim()));
-        return names_a_method(&QualifiedName::from_segments(segments));
+        return names_a_value(&QualifiedName::from_segments(segments));
     }
     if let Some((_, element)) = split_collection(name) {
         // Behind `Массив из` a type name of one ordinary word is no longer a remark.
         return parse_type_name(name) != TypeRef::Unknown
-            && (is_known_type_name(element) || names_a_type(element, names_a_method));
+            && (is_known_type_name(element) || names_a_type(element, names_a_value));
     }
     match parse_type_name(name) {
         TypeRef::Name(path) if path.len() > 1 => {

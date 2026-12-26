@@ -23,9 +23,9 @@ pub fn from_hir(range: LocalRange, ctx: &BodyContext) -> Option<Diagnostic<Local
     let text = ctx.root().text().to_string();
     // `Контекст = Контекст; // см. НовыйКонтекст` is written for the comment: this is how a
     // variable that has no declaration of its own is given a type.
-    let names_a_method = |target: &hir::QualifiedName| ctx.reference_names_a_method(target);
+    let names_a_value = |target: &hir::QualifiedName| ctx.reference_names_a_value(target);
     if comment_after(&text, range.in_root())
-        .is_some_and(|comment| hir::comment_declares_a_type(&comment, &names_a_method))
+        .is_some_and(|comment| hir::comment_declares_a_type(&comment, &names_a_value))
     {
         return None;
     }
@@ -169,14 +169,16 @@ mod tests {
         );
     }
 
-    /// The comments that leave `Значение = Значение;` reported, in a module that has the method
-    /// `НовыйКонтекст` beside a common module and a catalog manager module.
+    /// The comments that leave `Значение = Значение;` reported, in a module that has the function
+    /// `НовыйКонтекст` and the procedure `МестноеДействие` beside a common module and a catalog
+    /// manager module.
     fn reported<'a>(comments: &[&'a str]) -> Vec<&'a str> {
         let lines: String =
             comments.iter().map(|text| format!("\tЗначение = Значение; // {text}\n")).collect();
         let source = format!(
             "Процедура Проверить(Значение)\n{lines}КонецПроцедуры\n\n\
-             Функция НовыйКонтекст()\n\tВозврат Новый Структура;\nКонецФункции\n"
+             Функция НовыйКонтекст()\n\tВозврат Новый Структура;\nКонецФункции\n\n\
+             Процедура МестноеДействие()\nКонецПроцедуры\n"
         );
         let object = |kind: &str, name: &str, uuid: u8| {
             format!(
@@ -203,11 +205,15 @@ mod tests {
             ("Catalogs/Валюты.xml", object("Catalog", "Валюты", 5)),
             (
                 "CommonModules/ОбщийКонтекст/Ext/Module.bsl",
-                "Функция НовыйКонтекст(Знач Отборы) Экспорт\nКонецФункции\n".to_owned(),
+                "Функция НовыйКонтекст(Знач Отборы) Экспорт\nКонецФункции\n\n\
+                 Процедура Действие(Знач Отборы) Экспорт\nКонецПроцедуры\n"
+                    .to_owned(),
             ),
             (
                 "Catalogs/Валюты/Ext/ManagerModule.bsl",
-                "Функция НоваяВалюта() Экспорт\nКонецФункции\n".to_owned(),
+                "Функция НоваяВалюта() Экспорт\nКонецФункции\n\n\
+                 Процедура Действие() Экспорт\nКонецПроцедуры\n"
+                    .to_owned(),
             ),
             (unreadable, String::new()),
             (checked, source.clone()),
@@ -262,6 +268,20 @@ mod tests {
     }
 
     #[test]
+    fn test_a_reference_to_a_procedure_names_no_type() {
+        let procedures = [
+            "см. МестноеДействие",
+            "см. ОбщийКонтекст.Действие",
+            "см. Справочники.Валюты.Действие",
+            "см. ОбщийКонтекст.Действие - пояснение",
+            "Массив из см. МестноеДействие",
+        ];
+        assert_eq!(reported(&procedures), procedures);
+        // A procedure returns nothing, but its parameter has a type.
+        assert_eq!(reported(&["см. ОбщийКонтекст.Действие.Отборы"]), NOTHING);
+    }
+
+    #[test]
     fn test_a_reference_without_a_space_is_read() {
         assert_eq!(reported(&["см.НовыйКонтекст", "см.ОбщийКонтекст.НовыйКонтекст"]), NOTHING);
     }
@@ -289,6 +309,8 @@ mod tests {
             "Строка, Число - разобраться",
             "отбор; дата",
             "Дата; Отбор",
+            "Дата...",
+            "ТаблицаЗначений...",
             "ПростоПояснение",
         ];
         assert_eq!(reported(&words), words);

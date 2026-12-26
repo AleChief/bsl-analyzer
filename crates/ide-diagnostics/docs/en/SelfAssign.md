@@ -26,7 +26,7 @@ These count as a type:
 - a platform type name of several words written together: `ValueTable`, `CatalogObject`;
 - one capitalized word, if it is `String`, `Number`, `Date`, `Boolean`, `Undefined`, `Array`, `Structure` or `Map`;
 - a collection with the type of its element: `Array of String`, `Map of KeyAndValue`;
-- a `see` reference to an existing method: of this module (`see NewContext`), of a common module (`see Module.Method`), of a manager module (`see Catalogs.Currencies.Method`), or to a parameter of a common module's method (`see Module.Method.Parameter`).
+- a `see` reference to an existing function: of this module (`see NewContext`), of a common module (`see Module.Function`), of a manager module (`see Catalogs.Currencies.Function`), or to a parameter of a common module's method (`see Module.Method.Parameter`). A procedure returns nothing, so a reference to one names no type.
 
 Several types may be listed through a comma and explained after ` - `. When only one-word types are named there must be no explanation: `Date - fix later` is a note, not a type. Any other comment, including `Filter`, `see below` and `see README.md`, leaves the diagnostic in place.
 

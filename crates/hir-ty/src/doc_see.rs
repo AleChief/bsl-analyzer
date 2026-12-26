@@ -119,11 +119,12 @@ impl SeeTargets for WorkspaceTargets<'_> {
     }
 }
 
-/// Whether a reference standing in `from` names a method the project has: `Модуль.Метод`, a
-/// parameter of one, `Модуль.Метод.Параметр`, or a method of an object's manager module,
-/// `Справочники.Валюты.Метод`. The method need not be exported: the reference points a reader at
-/// it, not a call. A module nobody could read may hold the method, so it counts as named.
-pub fn reference_names_a_method(
+/// Whether a reference standing in `from` names a value the project has: the result of a function,
+/// `Модуль.Функция` or, in an object's manager module, `Справочники.Валюты.Функция`, or a
+/// parameter of a method, `Модуль.Метод.Параметр`. A procedure alone returns nothing, so there is
+/// no type to name. The method need not be exported: the reference points a reader at it, not a
+/// call. A module nobody could read may hold the method, so it counts as named.
+pub fn reference_names_a_value(
     db: &dyn HirDatabase,
     from: ModuleId,
     target: &QualifiedName,
@@ -139,12 +140,12 @@ pub fn reference_names_a_method(
         }
         _ => return false,
     };
-    match (resolution, param) {
-        (Ok(_), None) | (Err(QualifiedMethodError::BodyUnread), _) => true,
-        (Ok(found), Some(param)) => db
-            .interface_method(found.method_id)
-            .is_some_and(|symbol| param_index(&symbol, param).is_some()),
-        (Err(_), _) => false,
+    match resolution {
+        Ok(found) => db.interface_method(found.method_id).is_some_and(|symbol| match param {
+            Some(param) => param_index(&symbol, param).is_some(),
+            None => symbol.is_function,
+        }),
+        Err(error) => error == QualifiedMethodError::BodyUnread,
     }
 }
 
