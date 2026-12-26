@@ -529,6 +529,11 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
             handlers::type_name_compared_as_text::check_body,
         ));
     }
+    // A type comment `// см. Функция` in an extension body can reference a function defined only
+    // in the paired base module.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::SelfAssign) {
+        result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
+    }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
     result
 }

@@ -494,6 +494,29 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn reference_names_a_value(&self, file_id: FileId, target: &hir::QualifiedName) -> bool {
+        if let [method] = target.segments() {
+            if let Some(eid) = self.effective_for(file_id) {
+                return hir::module_interface_effective(self.db, eid)
+                    .find_methods(method)
+                    .into_iter()
+                    .any(|m| m.is_function);
+            }
+            if let Some(wid) = self.weaving_for(file_id) {
+                let in_ext = self
+                    .db
+                    .module_interface_ref(ModuleId::new(file_id))
+                    .find_methods(method)
+                    .into_iter()
+                    .any(|m| m.is_function);
+                return in_ext
+                    || self
+                        .db
+                        .module_interface_ref(ModuleId::new(wid.base_file(self.db)))
+                        .find_methods(method)
+                        .into_iter()
+                        .any(|m| m.is_function);
+            }
+        }
         hir::reference_names_a_value(self.db, ModuleId::new(file_id), target)
     }
 

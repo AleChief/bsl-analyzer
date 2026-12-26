@@ -20,6 +20,13 @@ pub const METADATA: DiagnosticMetadata = define_metadata! {
 };
 
 pub fn from_hir(range: LocalRange, ctx: &BodyContext) -> Option<Diagnostic<LocalRange>> {
+    let mut diagnostic = crate::simple_hir_diagnostic(
+        DiagnosticCode::SelfAssign,
+        "Присваивание переменной самой себе",
+        range,
+        ctx,
+    )?;
+
     let text = ctx.root().text().to_string();
     // `Контекст = Контекст; // см. НовыйКонтекст` is written for the comment: this is how a
     // variable that has no declaration of its own is given a type.
@@ -29,13 +36,6 @@ pub fn from_hir(range: LocalRange, ctx: &BodyContext) -> Option<Diagnostic<Local
     {
         return None;
     }
-
-    let mut diagnostic = crate::simple_hir_diagnostic(
-        DiagnosticCode::SelfAssign,
-        "Присваивание переменной самой себе",
-        range,
-        ctx,
-    )?;
 
     // A self-assignment is a no-op, so the fix removes its whole line — but only when the
     // line holds nothing else (no trailing comment or statement to preserve). Deletion is
@@ -50,9 +50,19 @@ pub fn from_hir(range: LocalRange, ctx: &BodyContext) -> Option<Diagnostic<Local
     Some(diagnostic)
 }
 
+pub(crate) fn check_body(ctx: &BodyContext, acc: &mut Vec<Diagnostic<LocalRange>>) {
+    for body_diag in &ctx.lower().diagnostics {
+        if let hir::BodyDiagnostic::SelfAssign { range } = body_diag {
+            if let Some(diag) = from_hir(*range, ctx) {
+                acc.push(diag);
+            }
+        }
+    }
+}
+
 /// The text of the comment that follows the statement on its line.
 fn comment_after(text: &str, range: TextRange) -> Option<String> {
-    let rest = text[usize::from(range.end())..].trim_start_matches([' ', '\t']);
+    let rest = text[usize::from(range.end())..].trim_start_matches([' ', '\t', '\u{00A0}']);
     let rest = rest.strip_prefix(';').unwrap_or(rest);
     syntax::ast_utils::trailing_comment(text, text.len() - rest.len())
 }
@@ -250,6 +260,9 @@ mod tests {
             "см.ниже",
             "см. НовыйКонтекст ниже",
             "Массив из см. ДругойКонтекст",
+            "Массив из см. НесуществующийXML",
+            "см. Закрытый.НовыйКонтекст ниже",
+            "см. Закрытый..Отборы",
         ];
         assert_eq!(reported(&missing), missing);
         assert_eq!(
@@ -312,6 +325,12 @@ mod tests {
             "Дата...",
             "ТаблицаЗначений...",
             "ПростоПояснение",
+            "ОбъектМетаданных не изменять",
+            "Расширение Формы пока не трогать",
+            "РегистрыСведений",
+            "DataProcessors",
+            "Дата; Строка",
+            "Строка;",
         ];
         assert_eq!(reported(&words), words);
         assert_eq!(
@@ -353,6 +372,9 @@ mod tests {
             "Структура из запроса",
             "Массив из формы",
             "Данные из Строка",
+            "Массив из задачи",
+            "Массив из роли",
+            "Массив из Расширение формы старой",
         ];
         assert_eq!(reported(&prose), prose);
     }
@@ -389,6 +411,9 @@ mod tests {
             "СправочникСсылка.Валюты.Код",
             "СправочникТабличнаяЧастьСтрока.Валюты",
             "СправочникВыборка.Валюты устарела",
+            "СправочникСсылка.Валюты...",
+            "СправочникСсылка..Валюты",
+            "ДокументТабличнаяЧастьСтрока.Заказ..Товары",
         ];
         assert_eq!(reported(&prose), prose);
     }
@@ -411,6 +436,64 @@ mod tests {
             let found = check_diagnostics_for(&code, DiagnosticCode::SelfAssign);
             assert_eq!(found.len(), 1, "{newline:?}");
         }
+    }
+
+    #[test]
+    fn test_comment_boundaries_follow_bsl_lexer_cr_and_nbsp() {
+        let code = "Процедура Проверить(А)\n\tА = А; // Дата\r\tБ = 1;\n\tА = А;\u{a0}// Дата\nКонецПроцедуры\n";
+        assert!(check_diagnostics_for(code, DiagnosticCode::SelfAssign).is_empty());
+    }
+
+    #[test]
+    fn test_conditional_same_name_declarations_resolve_function() {
+        let code = r#"#Если Клиент Тогда
+Процедура Контекст()
+КонецПроцедуры
+#Иначе
+Функция Контекст()
+	Возврат Новый Структура;
+КонецФункции
+Процедура Проверить(А)
+	А = А; // см. Контекст
+КонецПроцедуры
+#КонецЕсли
+"#;
+        assert!(check_diagnostics_for(code, DiagnosticCode::SelfAssign).is_empty());
+    }
+
+    #[test]
+    fn test_extension_sees_base_module_function_in_see_reference() {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module(
+            "Сервер",
+            "Процедура Цель(А) Экспорт\n\tБ = 1;\nКонецПроцедуры\n\n\
+             Функция НовыйКонтекст()\n\tВозврат Новый Структура;\nКонецФункции\n",
+        );
+        builder.add_extension("Расш", "");
+        let ext = "&ИзменениеИКонтроль(\"Цель\")\n\
+                   Процедура Расш_Цель(А)\n\
+                   \tБ = 1;\n\
+                   #Вставка\n\
+                   \tА = А; // см. НовыйКонтекст\n\
+                   #КонецВставки\n\
+                   КонецПроцедуры\n\n\
+                   &После(\"Цель\")\n\
+                   Процедура Расш_После(А)\n\
+                   \tА = А; // см. НовыйКонтекст\n\
+                   КонецПроцедуры\n";
+        let diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Сервер/Ext/Module.bsl",
+            ext,
+            builder.build(),
+            &[],
+            crate::DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert!(
+            !diags.iter().any(|d| d.code == DiagnosticCode::SelfAssign),
+            "unexpected SelfAssign: {diags:#?}"
+        );
     }
 
     #[test]

@@ -404,14 +404,15 @@ pub fn trailing_comment(file_text: &str, end_offset: usize) -> Option<String> {
     for (i, ch) in text_after.char_indices() {
         match ch {
             '\n' | '\r' => return None,
-            ' ' | '\t' => continue,
+            ' ' | '\t' | '\u{00A0}' => continue,
             '/' => {
                 let after_first = &text_after[i + ch.len_utf8()..];
                 if !after_first.starts_with('/') {
                     return None;
                 }
                 let after_slashes = &after_first['/'.len_utf8()..];
-                let line = after_slashes.lines().next().unwrap_or("").trim();
+                // BSL lexer ends a line comment on lone `\r` as well as `\n`.
+                let line = after_slashes.split(['\n', '\r']).next().unwrap_or("").trim();
                 if line.is_empty() {
                     return None;
                 }

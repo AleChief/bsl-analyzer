@@ -211,8 +211,7 @@ fn parse_return_line(line: &str) -> Option<TypeRef> {
     Some(parse_type_name(type_name))
 }
 
-/// Parses one type as documentation writes it.
-pub fn parse_type_name(name: &str) -> TypeRef {
+fn parse_type_name(name: &str) -> TypeRef {
     let trimmed = name.trim().trim_end_matches(':').trim_end();
     let trimmed = trimmed.strip_suffix('-').unwrap_or(trimmed).trim_end();
     if trimmed.is_empty() {
@@ -308,6 +307,21 @@ pub fn split_collection(name: &str) -> Option<(&str, &str)> {
         stdx::case::find_ignore_case(name, marker)
             .map(|at| (name[..at.start].trim(), name[at.end..].trim()))
     })
+}
+
+/// Whether `head` is one of the collection names recognised in `<коллекция> из <Тип>` doc types.
+pub fn is_doc_collection_head(head: &str) -> bool {
+    matches!(
+        head.fold_lower().as_str(),
+        "массив"
+            | "array"
+            | "фиксированныймассив"
+            | "fixedarray"
+            | "соответствие"
+            | "map"
+            | "структура"
+            | "structure"
+    )
 }
 
 fn parse_collection_of(name: &str) -> Option<TypeRef> {

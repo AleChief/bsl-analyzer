@@ -162,10 +162,7 @@ impl<'a> AnalysisContext<'a> {
     /// Whether a `см.` reference written in this file names a value: one name is the result of
     /// this module's function, several name one of another module of the project.
     pub fn reference_names_a_value(&self, target: &hir::QualifiedName) -> bool {
-        match target.segments() {
-            [method] => self.interface_method_named(method).is_some_and(|m| m.is_function),
-            _ => self.query(|p| p.reference_names_a_value(self.file_id, target)),
-        }
+        self.query(|p| p.reference_names_a_value(self.file_id, target))
     }
 
     /// The first module variable of this file's module named `name`.

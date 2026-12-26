@@ -3,7 +3,7 @@ use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::path::QualifiedName;
-use hir_def::ty::doc_types::{parse_type_name, see_reference_target, split_collection};
+use hir_def::ty::doc_types::{is_doc_collection_head, see_reference_target, split_collection};
 use hir_def::type_ref::TypeRef;
 use hir_def::Name;
 use stdx::case::CaseExt;
@@ -57,8 +57,9 @@ pub fn comment_declares_a_type(
         Some((declaration, _)) => (declaration, true),
         None => (comment, false),
     };
-    let alternatives: Vec<&str> = split_type_alternatives(declaration)
-        .into_iter()
+    let alternatives: Vec<&str> = declaration
+        .split(',')
+        .map(str::trim)
         // One full stop ends the comment, an ellipsis breaks a thought off.
         .map(|name| name.strip_suffix('.').unwrap_or(name).trim_end_matches([':', ' ']))
         .collect();
@@ -67,32 +68,47 @@ pub fn comment_declares_a_type(
         && !(has_remark && alternatives.iter().all(|name| PLAIN_WORD_TYPES.contains(name)))
 }
 
-fn names_a_type(name: &str, names_a_value: &dyn Fn(&QualifiedName) -> bool) -> bool {
-    if let Some(target) = see_reference_target(name) {
-        let segments = target.split('.').map(|segment| Name::new(segment.trim()));
-        return names_a_value(&QualifiedName::from_segments(segments));
-    }
-    if let Some((_, element)) = split_collection(name) {
-        // Behind `Массив из` a type name of one ordinary word is no longer a remark.
-        return parse_type_name(name) != TypeRef::Unknown
-            && (is_known_type_name(element) || names_a_type(element, names_a_value));
-    }
-    match parse_type_name(name) {
-        TypeRef::Name(path) if path.len() > 1 => {
-            let (prefix, names) = (path.first().as_str(), path.len() - 1);
-            crate::platform_type_name::is_metadata_value_type(prefix, names)
-                || names == 1
-                    && (metadata_kind_from_prefix(prefix).is_some()
-                        || is_defined_type_prefix(prefix))
+fn names_a_type(mut name: &str, names_a_value: &dyn Fn(&QualifiedName) -> bool) -> bool {
+    let mut in_collection = false;
+    while let Some((head, element)) = split_collection(name) {
+        if !is_doc_collection_head(head) {
+            return false;
         }
-        _ => PLAIN_WORD_TYPES.contains(&name) || is_compound_word(name) && is_known_type_name(name),
+        in_collection = true;
+        name = element;
+    }
+    if let Some(target) = see_reference_target(name) {
+        let segments: Vec<&str> = target.split('.').collect();
+        if !segments.iter().all(|segment| is_identifier_shaped(segment)) {
+            return false;
+        }
+        let path = QualifiedName::from_segments(segments.into_iter().map(Name::new));
+        return names_a_value(&path);
+    }
+    if name.contains('.') {
+        let segments: Vec<&str> = name.split('.').collect();
+        if segments.len() < 2 || !segments.iter().all(|segment| is_identifier_shaped(segment)) {
+            return false;
+        }
+        let (prefix, rest) = (segments[0], segments.len() - 1);
+        return crate::platform_type_name::is_metadata_value_type(prefix, rest)
+            || rest == 1
+                && (metadata_kind_from_prefix(prefix).is_some() || is_defined_type_prefix(prefix));
+    }
+    if in_collection {
+        // Behind `Массив из` a type name of one ordinary word is no longer a remark.
+        is_known_type_name(name)
+    } else {
+        PLAIN_WORD_TYPES.contains(&name) || is_compound_word(name) && is_known_type_name(name)
     }
 }
 
 fn is_known_type_name(name: &str) -> bool {
-    !TyLoweringContext::bare_name_is_unmodelled(name)
-        || PlatformData::instance().get_type(name).is_some()
-        || crate::platform_type_name::is_known_non_corpus_type_name(name)
+    is_identifier_shaped(name)
+        && (TypeRef::from_bare_name(name).is_some()
+            || metadata_kind_from_prefix(name).is_some()
+            || PlatformData::instance().get_type(name).is_some()
+            || crate::platform_type_name::is_known_non_corpus_type_name(name))
 }
 
 /// `ТаблицаЗначений`, `HTTPЗапрос`: several words written together, each from a capital letter.
@@ -322,9 +338,41 @@ mod tests {
             "см. ниже",
             "See below",
             "Массив из см. ДругаяТаблица",
+            "Массив из см. НесуществующийXML",
+            "ОбъектМетаданных не изменять",
+            "Расширение Формы пока не трогать",
+            "Проверить FormExtension",
+            "ОбъектМетаданных...",
+            "СправочникСсылка.Валюты...",
+            "СправочникСсылка..Валюты",
+            "ДокументТабличнаяЧастьСтрока.Заказ..Товары",
+            "Массив из СправочникСсылка.Валюты...",
+            "Массив из задачи",
+            "Массив из роли",
+            "Массив из Расширение формы старой",
+            "РегистрыСведений",
+            "DataProcessors",
+            "РегламентныеЗадания",
+            "Дата; Строка",
+            "Строка;",
+            ", Строка",
+            "Строка, ",
         ] {
             assert!(!declares(comment), "{comment}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_collection_comment_does_not_overflow_stack() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let text = "Массив из ".repeat(100_000) + "Строка";
+                assert!(comment_declares_a_type(&text, &|_| false));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]
