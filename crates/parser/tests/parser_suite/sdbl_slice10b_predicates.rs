@@ -490,7 +490,9 @@ const UNFINISHED: &[(&str, &str, SyntaxKind)] = &[
     // The missing `КОНЕЦ` stands at the same place and adds no error of its own.
     ("ВЫБОР КОГДА Т.Код = 1", "'ТОГДА' / 'THEN'", SyntaxKind::SDBL_WHEN_CLAUSE),
     ("ВЫБОР КОГДА Т.Код ЕСТЬ", "'NULL' после 'ЕСТЬ'", SyntaxKind::SDBL_WHEN_CLAUSE),
+    ("ВЫБОР КОГДА Т.Код = 1 ТОГДА 2", "'КОНЕЦ' / 'END'", SyntaxKind::SDBL_WHEN_CLAUSE),
     ("ВЫРАЗИТЬ(Т.Код)", "'КАК' / 'AS' и тип", SyntaxKind::SDBL_FUNCTION_CALL),
+    ("ВЫРАЗИТЬ(Т.Код НЕ)", "после 'НЕ' / 'NOT'", SyntaxKind::SDBL_FUNCTION_CALL),
     ("ВЫРАЗИТЬ()", "'КАК' / 'AS' и тип", SyntaxKind::SDBL_FUNCTION_CALL),
     ("CAST(T.Code NUMBER(10))", "'КАК' / 'AS' и тип", SyntaxKind::SDBL_FUNCTION_CALL),
     ("Т.Код НЕ = 1", "после 'НЕ' / 'NOT'", SyntaxKind::SDBL_COMPARISON_EXPR),
@@ -520,8 +522,146 @@ fn an_unfinished_condition_names_the_missing_word_once_and_keeps_the_tail() {
 }
 
 #[test]
+fn a_value_after_a_missing_then_is_the_result_of_the_branch() {
+    for value in [
+        "Т.Сумма",
+        "5",
+        "&Сумма",
+        "-5",
+        "(Т.Сумма + 1)",
+        "ЕСТЬNULL(Т.Сумма, 0)",
+        "ВЫБОР КОГДА Т.В = 1 ТОГДА 2 КОНЕЦ",
+        "",
+    ] {
+        for rest in ["ИНАЧЕ 0 КОНЕЦ", "КОНЕЦ", "КОГДА Т.Код = 2 ТОГДА 3 КОНЕЦ"]
+        {
+            let case = format!("ВЫБОР КОГДА Т.Код = 1 {value} {rest}");
+            let input = format!("ВЫБРАТЬ {case} КАК П ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1");
+            let parse = parse_sdbl(&input);
+            let messages: Vec<_> = parse.errors().iter().map(|e| e.message().to_string()).collect();
+            assert_eq!(messages.len(), 1, "{input}: {messages:?}");
+            assert!(messages[0].contains("'ТОГДА' / 'THEN'"), "{input}: {messages:?}");
+
+            let root = parse.syntax_node();
+            assert_eq!(root.text().to_string(), input);
+            let text_of = |kind| first_of_kind(&root, kind).text().to_string();
+            assert_eq!(text_of(SyntaxKind::SDBL_CASE_EXPR).trim_end(), case);
+            assert_eq!(text_of(SyntaxKind::SDBL_ALIAS).trim_end(), "КАК П", "{input}");
+            assert_eq!(text_of(SyntaxKind::SDBL_TABLE_REF).trim_end(), "Справочник.Валюты");
+            assert_eq!(text_of(SyntaxKind::SDBL_WHERE_CLAUSE), "ГДЕ Т.Б = 1", "{input}");
+        }
+    }
+}
+
+#[test]
+fn a_branch_broken_off_after_its_condition_takes_nothing_from_the_field() {
+    for case in ["ВЫБОР КОГДА Т.Код = 1", "(ВЫБОР КОГДА Т.Код = 1)", "CASE WHEN T.Code = 1"]
+    {
+        let input = format!("ВЫБРАТЬ {case} КАК П ИЗ Справочник.Валюты КАК Т");
+        let parse = parse_sdbl(&input);
+        assert_eq!(parse.errors().len(), 1, "{input}: {:?}", parse.errors());
+        let alias = first_of_kind(&parse.syntax_node(), SyntaxKind::SDBL_ALIAS);
+        assert_eq!(alias.text().to_string().trim_end(), "КАК П", "{input}");
+    }
+}
+
+/// Text that fits nowhere ends the `ВЫБОР` early. It is skipped with the error about the missing
+/// `КОНЕЦ`: read as an alias, its first word would take the rest of the query out of the tree.
+#[test]
+fn a_leftover_in_an_unclosed_case_keeps_the_rest_of_the_query() {
+    for (case, count) in [
+        ("ВЫБОР КОГДА Т.Код = 1 ТОГДА Т.Сумма 5 ИНАЧЕ 0 КОНЕЦ", 1),
+        ("ВЫБОР КОГДА Т.Код = 1 ТОГДА Т.Сумма Т.В ИНАЧЕ 0 КОНЕЦ", 1),
+        ("ВЫБОР КОГДА Т.Код = 1 ТОГДА 2", 1),
+        ("ВЫБОР КОГДА Т.Код = 1 Т.Сумма 5 ИНАЧЕ 0 КОНЕЦ", 2),
+        ("ВЫБОР КОГДА Т.Код = 1 Т.Сумма Т.В ИНАЧЕ 0 КОНЕЦ", 2),
+        ("CASE WHEN T.Code = 1 THEN T.Sum 5 ELSE 0 END", 1),
+    ] {
+        let input = format!("ВЫБРАТЬ {case} КАК П ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1");
+        let parse = parse_sdbl(&input);
+        let messages: Vec<_> = parse.errors().iter().map(|e| e.message().to_string()).collect();
+        assert_eq!(messages.len(), count, "{input}: {messages:?}");
+        assert!(messages[count - 1].contains("'КОНЕЦ' / 'END'"), "{input}: {messages:?}");
+
+        let root = parse.syntax_node();
+        assert_eq!(root.text().to_string(), input);
+        let text_of = |kind| first_of_kind(&root, kind).text().to_string();
+        assert_eq!(text_of(SyntaxKind::SDBL_ALIAS).trim_end(), "КАК П", "{input}");
+        assert_eq!(text_of(SyntaxKind::SDBL_TABLE_REF).trim_end(), "Справочник.Валюты");
+        assert_eq!(text_of(SyntaxKind::SDBL_WHERE_CLAUSE), "ГДЕ Т.Б = 1", "{input}");
+    }
+}
+
+/// What stands in place of the missing word belongs to no rule. It is the same fault, so
+/// skipping it adds no error at the same position.
+#[test]
+fn text_in_place_of_a_missing_word_is_not_a_second_error() {
+    for (condition, expected) in [
+        ("Т.Код ЕСТЬ 5", "'NULL' после 'ЕСТЬ'"),
+        ("T.Code IS NOT 5", "'NULL' после 'ЕСТЬ'"),
+        ("Т.Код МЕЖДУ 1 5", "'И' / 'AND'"),
+        ("Т.Код НЕ 5", "после 'НЕ' / 'NOT'"),
+        ("ВЫРАЗИТЬ(Т.Код, КАК СТРОКА(10))", "'КАК' / 'AS' и тип"),
+        ("ВЫРАЗИТЬ(Т.Код, СТРОКА(10))", "'КАК' / 'AS' и тип"),
+    ] {
+        for (before, after) in [
+            ("ВЫБРАТЬ Т.Код КАК П ИЗ Справочник.Валюты КАК Т ГДЕ ", ""),
+            ("ВЫБРАТЬ ", " КАК П ИЗ Справочник.Валюты КАК Т"),
+            ("ВЫБРАТЬ ВЫБОР КОГДА ", " ТОГДА 1 КОНЕЦ КАК П ИЗ Справочник.Валюты КАК Т"),
+        ] {
+            let input = format!("{before}{condition}{after}");
+            let parse = parse_sdbl(&input);
+            let messages: Vec<_> = parse.errors().iter().map(|e| e.message().to_string()).collect();
+            assert_eq!(messages.len(), 1, "{input}: {messages:?}");
+            assert!(messages[0].contains(expected), "{input}: {messages:?}");
+
+            let root = parse.syntax_node();
+            assert_eq!(root.text().to_string(), input);
+            let text_of = |kind| first_of_kind(&root, kind).text().to_string();
+            assert_eq!(text_of(SyntaxKind::SDBL_ALIAS).trim_end(), "КАК П", "{input}");
+            assert_eq!(text_of(SyntaxKind::SDBL_TABLE_REF).trim_end(), "Справочник.Валюты");
+        }
+    }
+    // A second argument is still read as one.
+    let parse = parse_sdbl("ВЫБРАТЬ ВЫРАЗИТЬ(Т.Код, СТРОКА(10)) КАК П ИЗ Т КАК Т");
+    assert_eq!(count_kind(&parse.syntax_node(), SyntaxKind::SDBL_FUNCTION_CALL), 2);
+    // The comma ends no filter, so everything behind it is one leftover.
+    let parse = parse_sdbl("ВЫБРАТЬ Т.Код КАК П ИЗ Т КАК Т ГДЕ Т.Код МЕЖДУ 1, 5");
+    assert_eq!(parse.errors().len(), 1, "{:?}", parse.errors());
+}
+
+#[test]
+fn a_fault_away_from_the_missing_word_is_still_reported() {
+    for (condition, count) in [
+        ("Т.Код = 1 5", 1),
+        ("Т.Код НЕ = 1 5", 2),
+        ("ВЫБОР КОГДА Т.Код = 1 ИНАЧЕ 2", 2),
+        ("ВЫБОР КОГДА Т.Код = 1 Т.Сумма", 2),
+    ] {
+        for input in [
+            format!("ВЫБРАТЬ Т.Код КАК П ИЗ Справочник.Валюты КАК Т ГДЕ {condition}"),
+            format!("ВЫБРАТЬ {condition} КАК П ИЗ Справочник.Валюты КАК Т"),
+        ] {
+            let parse = parse_sdbl(&input);
+            assert_eq!(parse.errors().len(), count, "{input}: {:?}", parse.errors());
+        }
+    }
+}
+
+/// The operand or the paren missing at the same place already has its own error.
+#[test]
+fn an_error_at_the_same_place_replaces_the_missing_word() {
+    for condition in ["Т.Код МЕЖДУ", "ВЫРАЗИТЬ(Т.Код"] {
+        let input = format!("ВЫБРАТЬ Т.Код КАК П ИЗ Справочник.Валюты КАК Т ГДЕ {condition}");
+        let parse = parse_sdbl(&input);
+        assert_eq!(parse.errors().len(), 1, "{input}: {:?}", parse.errors());
+    }
+}
+
+#[test]
 fn every_complete_form_beside_these_words_stays_clean() {
     for condition in [
+        "Т.Дата = ТЕКУЩАЯДАТА()",
         "Т.Код ЕСТЬ NULL",
         "Т.Код ЕСТЬ НЕ NULL",
         "НЕ Т.Код ЕСТЬ NULL",

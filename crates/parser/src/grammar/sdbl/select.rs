@@ -23,7 +23,8 @@ pub(super) fn eat_sdbl_keyword(p: &mut Parser, en: &str, ru: &str) -> bool {
 // Provenance: `docs/legal/sdbl-clean-room-slice12.md`, entry A6.
 // =====================================================================
 
-fn recover_field_to_alias_or_delimiter(p: &mut Parser) {
+pub(super) fn recover_field_to_alias_or_delimiter(p: &mut Parser) {
+    let report = !p.missing_word_reported_here();
     let err = p.start();
     let mut case_depth = 0i32;
     let mut paren_depth = 0i32;
@@ -146,8 +147,10 @@ fn recover_field_to_alias_or_delimiter(p: &mut Parser) {
         consumed_any = true;
     }
 
-    if consumed_any {
+    if consumed_any && report {
         p.error_custom_at_marker(err, "пропуск некорректного фрагмента");
+    } else if consumed_any {
+        err.complete(p, NodeKind::SdblError);
     } else {
         err.abandon(p);
     }

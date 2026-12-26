@@ -769,6 +769,55 @@ fn an_error_after_a_lone_not_is_not_an_operand() {
 }
 
 #[test]
+fn a_branch_without_then_keeps_its_value_and_the_rest_of_the_query() {
+    // Узел ошибки стоит между условием и значением: принятый за результат ветки, он
+    // вытеснял бы само значение.
+    use crate::hir::ExprHir;
+
+    let hir = lower_query(
+        "ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 Т.Сумма ИНАЧЕ 0 КОНЕЦ КАК П \
+         ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1",
+    );
+
+    assert_eq!(hir.from.len(), 1);
+    assert_eq!(hir.from[0].full_name, "Справочник.Валюты");
+    assert!(hir.where_clause.is_some());
+    let field = &hir.select.fields[0];
+    assert_eq!(field.alias.as_ref().map(|alias| alias.as_str()), Some("П"));
+    let ExprHir::Case { when_clauses, else_expr, .. } = &field.expr else {
+        panic!("ожидался ВЫБОР: {:?}", field.expr);
+    };
+    assert_eq!(when_clauses.len(), 1);
+    assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+    assert!(else_expr.is_some());
+}
+
+#[test]
+fn a_branch_without_a_value_is_not_a_branch() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 ИНАЧЕ 0 КОНЕЦ ИЗ Т КАК Т");
+
+    let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+    };
+    assert!(when_clauses.is_empty(), "{when_clauses:?}");
+    assert!(else_expr.is_some());
+}
+
+#[test]
+fn text_before_then_is_not_the_result_of_the_branch() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ ВЫБОР КОГДА Т.Код ЕСТЬ 5 ТОГДА Т.Сумма КОНЕЦ ИЗ Т КАК Т");
+
+    let ExprHir::Case { when_clauses, .. } = &hir.select.fields[0].expr else {
+        panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+    };
+    assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+}
+
+#[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
 

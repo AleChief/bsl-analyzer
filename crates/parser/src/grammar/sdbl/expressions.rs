@@ -773,7 +773,7 @@ fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKin
         }
 
         if !p.eat_keyword("NULL") {
-            p.error_custom_no_bump("ожидалось 'NULL' после 'ЕСТЬ' / 'IS'");
+            p.error_missing_word("ожидалось 'NULL' после 'ЕСТЬ' / 'IS'");
         }
 
         Some((m.complete(p, NodeKind::SdblIsNullExpr), NodeKind::SdblIsNullExpr))
@@ -785,7 +785,7 @@ fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKin
 
         if !p.at(T![KwAnd]) {
             if !p.has_error_since(checkpoint) {
-                p.error_custom_no_bump("ожидалось 'И' / 'AND' в выражении BETWEEN");
+                p.error_missing_word("ожидалось 'И' / 'AND' в выражении BETWEEN");
             }
             return Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr));
         }
@@ -859,7 +859,7 @@ fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKin
 /// `НЕ` stands here only before `В`, `МЕЖДУ` and `ПОДОБНО`. `НЕ ЕСТЬ` and `НЕ ССЫЛКА` are not
 /// among the documented forms, but no operator is missing there.
 fn report_missing_predicate(p: &mut Parser) {
-    p.error_custom_no_bump(
+    p.error_missing_word(
         "ожидалось 'В' / 'IN', 'МЕЖДУ' / 'BETWEEN' или 'ПОДОБНО' / 'LIKE' после 'НЕ' / 'NOT'",
     );
 }
@@ -869,7 +869,7 @@ fn is_cast_function(p: &Parser) -> bool {
 }
 
 fn report_missing_cast_type(p: &mut Parser) {
-    p.error_custom_no_bump("ожидалось 'КАК' / 'AS' и тип в 'ВЫРАЗИТЬ' / 'CAST'");
+    p.error_missing_word("ожидалось 'КАК' / 'AS' и тип в 'ВЫРАЗИТЬ' / 'CAST'");
 }
 
 fn parse_cast_type(p: &mut Parser) {
@@ -1010,6 +1010,10 @@ fn column_or_function(p: &mut Parser) {
                         // reported at this same place.
                         if is_cast && !p.has_error_since(checkpoint) && p.closing_paren_ahead() {
                             report_missing_cast_type(p);
+                            // A stray comma before `КАК` is the same fault, not an argument.
+                            if p.nth_at_keyword(1, "AS") || p.nth_at_keyword(1, "КАК") {
+                                recover_to_delimiter(p, false, at_closing_paren);
+                            }
                         }
                         if !p.at(T![Comma]) && !p.at(T![RParen]) {
                             recover_expression_tail(p, checkpoint);
@@ -1088,10 +1092,10 @@ fn case_expr(p: &mut Parser) {
     }
 
     let mut has_when = false;
-    let mut last_branch_has_then = true;
+    let mut last_branch_has_value = true;
     while p.at_keyword("WHEN") || p.at_keyword("КОГДА") {
         has_when = true;
-        last_branch_has_then = when_clause(p);
+        last_branch_has_value = when_clause(p);
     }
 
     if !has_when {
@@ -1101,19 +1105,20 @@ fn case_expr(p: &mut Parser) {
     if p.at_keyword("ELSE") || p.at_keyword("ИНАЧЕ") {
         p.bump();
         expression(p);
-        last_branch_has_then = true;
+        last_branch_has_value = true;
     }
 
     if p.at_keyword("END") || p.at_keyword("КОНЕЦ") {
         p.bump();
-    } else if last_branch_has_then {
-        p.error_custom("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
+    } else if last_branch_has_value {
+        p.error_missing_word("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
+        super::select::recover_field_to_alias_or_delimiter(p);
     }
 
     m.complete(p, NodeKind::SdblCaseExpr);
 }
 
-/// Returns whether the branch reached its `ТОГДА`. One that did not has been reported where
+/// Returns whether the branch reached its value. One that did not has been reported where
 /// it broke off, and a missing `КОНЕЦ` there would be a second error at the same place.
 fn when_clause(p: &mut Parser) -> bool {
     let m = p.start();
@@ -1125,14 +1130,19 @@ fn when_clause(p: &mut Parser) -> bool {
 
     if !p.at_keyword("THEN") && !p.at_keyword("ТОГДА") {
         if !p.has_error_since(checkpoint) {
-            p.error_custom_no_bump("ожидалось 'ТОГДА' / 'THEN' после условия 'КОГДА' / 'WHEN'");
+            p.error_missing_word("ожидалось 'ТОГДА' / 'THEN' после условия 'КОГДА' / 'WHEN'");
         }
-        m.complete(p, NodeKind::SdblWhenClause);
-        return false;
+        if !super::at_branch_value(p) {
+            m.complete(p, NodeKind::SdblWhenClause);
+            return false;
+        }
+        // The value goes on without its `ТОГДА`. Left here, it would end the `ВЫБОР`, and its
+        // first word would become the alias of the field.
+        expression(p);
     }
-    p.bump();
-
-    expression(p);
+    if p.eat_keyword("THEN") || p.eat_keyword("ТОГДА") {
+        expression(p);
+    }
 
     m.complete(p, NodeKind::SdblWhenClause);
     true

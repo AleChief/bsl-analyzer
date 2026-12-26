@@ -96,6 +96,8 @@ pub struct Parser<'a> {
     /// Significant-token position where an expression torn by an extension
     /// block or an unterminated `#Если` directive may continue.
     torn_tail_pos: Option<usize>,
+    /// Where [`Parser::error_missing_word`] last reported.
+    missing_word_pos: Option<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -128,6 +130,7 @@ impl<'a> Parser<'a> {
             statement_chain: None,
             unterminated_expr: false,
             torn_tail_pos: None,
+            missing_word_pos: None,
         }
     }
 
@@ -933,6 +936,17 @@ impl<'a> Parser<'a> {
         self.events[checkpoint..]
             .iter()
             .any(|event| matches!(event, Event::Error(_) | Event::ErrorWithSpan { .. }))
+    }
+
+    /// Reports a mandatory word missing here. What stands in its place may belong to no rule;
+    /// a skip that starts here covers the same fault and adds no error of its own.
+    pub(crate) fn error_missing_word(&mut self, msg: &'static str) {
+        self.missing_word_pos = Some(self.pos);
+        self.error_custom_no_bump(msg);
+    }
+
+    pub(crate) fn missing_word_reported_here(&self) -> bool {
+        self.missing_word_pos == Some(self.pos)
     }
 
     /// Подчёркивает уже открытый маркером участок и называет причину.

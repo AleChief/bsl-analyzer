@@ -52,13 +52,19 @@ impl LoweringContext<'_> {
                 crate::source_map::TokenCategory::SpecialKeyword,
             );
 
-            let mut when_children: Vec<_> =
-                when_node.children().map(|n| self.lower_expr(&n)).collect();
+            // An error node here marks the gap of a missing word, and what stands between the
+            // condition and `ТОГДА` is not the result.
+            let mut when_children: Vec<_> = when_node
+                .children()
+                .filter(|n| n.kind() != SyntaxKind::ERROR)
+                .map(|n| self.lower_expr(&n))
+                .collect();
 
             if when_children.len() >= 2 {
                 let condition = when_children.remove(0);
-                let result = when_children.remove(0);
-                when_clauses.push(crate::hir::WhenClause { condition, result });
+                if let Some(result) = when_children.pop() {
+                    when_clauses.push(crate::hir::WhenClause { condition, result });
+                }
             }
         }
 
