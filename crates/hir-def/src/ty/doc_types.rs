@@ -211,7 +211,8 @@ fn parse_return_line(line: &str) -> Option<TypeRef> {
     Some(parse_type_name(type_name))
 }
 
-fn parse_type_name(name: &str) -> TypeRef {
+/// Parses one type as documentation writes it.
+pub fn parse_type_name(name: &str) -> TypeRef {
     let trimmed = name.trim().trim_end_matches(':').trim_end();
     let trimmed = trimmed.strip_suffix('-').unwrap_or(trimmed).trim_end();
     if trimmed.is_empty() {
@@ -225,7 +226,7 @@ fn parse_type_name(name: &str) -> TypeRef {
     // == Неопределено`), narrowing the param to the `Неопределено` default and flagging
     // every real argument. `Any` dominates the union (`Неопределено | Any == Any`) so the
     // param stays permissive.
-    if is_see_reference(trimmed) {
+    if see_reference_target(trimmed).is_some() {
         return TypeRef::Any;
     }
 
@@ -283,10 +284,12 @@ fn parse_type_name(name: &str) -> TypeRef {
     }
 }
 
-fn is_see_reference(s: &str) -> bool {
+/// The text behind the marker of a `см. Модуль.Метод` / `See Module.Method` reference.
+pub fn see_reference_target(s: &str) -> Option<&str> {
     let s = s.trim_start();
     let head_end = s.find([' ', '.']).unwrap_or(s.len());
     matches!(s[..head_end].fold_lower().as_str(), "см" | "смотри" | "see")
+        .then(|| s[head_end..].trim_start_matches([' ', '.']))
 }
 
 fn is_identifier_like(s: &str) -> bool {
@@ -300,7 +303,7 @@ fn is_identifier_like(s: &str) -> bool {
 /// Splits `<коллекция> из <Тип>` into its head and tail. The two words are matched independently:
 /// documentation mixes the languages freely (`Structure из …`, `Массив of …`), and a form one
 /// parser recognises while the other does not silently costs the slot its documented fields.
-fn split_collection(name: &str) -> Option<(&str, &str)> {
+pub fn split_collection(name: &str) -> Option<(&str, &str)> {
     [" из ", " of "].iter().find_map(|marker| {
         stdx::case::find_ignore_case(name, marker)
             .map(|at| (name[..at.start].trim(), name[at.end..].trim()))

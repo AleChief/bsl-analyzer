@@ -521,6 +521,12 @@ pub trait AnalysisProvider {
             .cloned()
     }
 
+    /// Whether a `см.` reference of several names, standing in the file, names a method of the
+    /// project. A provider that knows no other module finds none.
+    fn reference_names_a_method(&self, _file_id: FileId, _target: &hir::QualifiedName) -> bool {
+        false
+    }
+
     /// The first module variable named `name`.
     fn interface_variable_named(
         &self,

@@ -26,12 +26,13 @@ use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use bsl_metadata::MdoType;
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::docs::{parse_type_expr, DocTypeExpr, TypeDoc};
 use hir_def::module_interface::MethodDecl;
-use hir_def::resolver::Resolver;
+use hir_def::resolver::{QualifiedMethodError, Resolver};
 use hir_def::{MethodId, MethodIdInput, ModuleId, Name, QualifiedName};
 use stdx::case::CaseExt;
 
@@ -115,6 +116,35 @@ impl SeeTargets for WorkspaceTargets<'_> {
         }
         let symbol = self.db.interface_method(resolution.method_id)?;
         Some((resolution.method_id, symbol))
+    }
+}
+
+/// Whether a reference standing in `from` names a method the project has: `Модуль.Метод`, a
+/// parameter of one, `Модуль.Метод.Параметр`, or a method of an object's manager module,
+/// `Справочники.Валюты.Метод`. The method need not be exported: the reference points a reader at
+/// it, not a call. A module nobody could read may hold the method, so it counts as named.
+pub fn reference_names_a_method(
+    db: &dyn HirDatabase,
+    from: ModuleId,
+    target: &QualifiedName,
+) -> bool {
+    let resolver = Resolver::with_workspace_scope(from);
+    let (resolution, param) = match target.segments() {
+        [module, method] => (resolver.resolve_qualified_method(db, module, method), None),
+        [kind, object, method] if MdoType::from_plural(kind.as_str()).is_some() => {
+            (resolver.resolve_three_level_method(db, kind, object, method), None)
+        }
+        [module, method, param] => {
+            (resolver.resolve_qualified_method(db, module, method), Some(param))
+        }
+        _ => return false,
+    };
+    match (resolution, param) {
+        (Ok(_), None) | (Err(QualifiedMethodError::BodyUnread), _) => true,
+        (Ok(found), Some(param)) => db
+            .interface_method(found.method_id)
+            .is_some_and(|symbol| param_index(&symbol, param).is_some()),
+        (Err(_), _) => false,
     }
 }
 

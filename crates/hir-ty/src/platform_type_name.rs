@@ -286,6 +286,43 @@ const RECORD_SUFFIXES: &[(&str, &str)] = &[
     ("МенеджерЗаписи", "RecordManager"),
 ];
 
+/// Metadata kinds with values of their own that [`MANAGER_NAMES`] does not list.
+const OTHER_VALUE_KINDS: &[(&str, &str)] = &[
+    ("Константа", "Constant"),
+    ("ЖурналДокументов", "DocumentJournal"),
+    ("ВнешняяОбработка", "ExternalDataProcessor"),
+    ("ВнешнийОтчет", "ExternalReport"),
+];
+
+/// What a metadata kind's name is followed by in the types of its values, and how many names
+/// come after the dot: the object, and the section too when the value belongs to one.
+const VALUE_SUFFIXES: &[(&str, &str, usize)] = &[
+    ("Ссылка", "Ref", 1),
+    ("Объект", "Object", 1),
+    ("Менеджер", "Manager", 1),
+    ("МенеджерЗначения", "ValueManager", 1),
+    ("Выборка", "Selection", 1),
+    ("Список", "List", 1),
+    ("ТабличнаяЧасть", "TabularSection", 2),
+    ("ТабличнаяЧастьСтрока", "TabularSectionRow", 2),
+];
+
+/// Whether `prefix`, followed by `names` more names, spells the type of a metadata object's
+/// value: `СправочникВыборка.Валюты`, `ДокументТабличнаяЧастьСтрока.Заказ.Товары`. The product
+/// of kinds and suffixes holds names the platform lacks, which is harmless in a doc comment.
+pub(crate) fn is_metadata_value_type(prefix: &str, names: usize) -> bool {
+    let managed = MANAGER_NAMES.iter().filter_map(|(_, ru, en)| {
+        Some((ru.strip_suffix("Менеджер")?, en.strip_suffix("Manager")?))
+    });
+    (names == 1 && is_register_record_family(prefix))
+        || managed.chain(OTHER_VALUE_KINDS.iter().copied()).any(|(kind_ru, kind_en)| {
+            VALUE_SUFFIXES.iter().any(|(ru, en, expected)| {
+                names == *expected
+                    && name_eq_ci(prefix, &format!("{kind_ru}{ru}"), &format!("{kind_en}{en}"))
+            })
+        })
+}
+
 /// True when `lc` (already lower-cased) ends in a latin XDTO/XML/DOM tag that is
 /// glued to a Cyrillic root — the shape of the platform serialisation/DOM types.
 fn has_cyrillic_rooted_suffix(lc: &str) -> bool {

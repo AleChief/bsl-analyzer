@@ -3,12 +3,13 @@ use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::path::QualifiedName;
+use hir_def::ty::doc_types::{parse_type_name, see_reference_target, split_collection};
 use hir_def::type_ref::TypeRef;
 use hir_def::Name;
 use stdx::case::CaseExt;
 
 use super::builtin_names::bare_name_to_typeid;
-use super::TyLoweringContext;
+use super::{is_defined_type_prefix, metadata_kind_from_prefix, TyLoweringContext};
 
 pub fn segment_is_valid_type(s: &str) -> bool {
     if s.is_empty() {
@@ -20,6 +21,85 @@ pub fn segment_is_valid_type(s: &str) -> bool {
 pub fn is_arbitrary_type_name(name: &str) -> bool {
     let trimmed = name.trim();
     trimmed.eq_ignore_ascii_case("Arbitrary") || trimmed.fold_lower() == "произвольный"
+}
+
+/// Types named by an ordinary word that a comment is still taken to declare. With nothing but such
+/// words before ` - ` the comment is a remark: `Дата - потом исправить` is about the date.
+const PLAIN_WORD_TYPES: &[&str] = &[
+    "Строка",
+    "Число",
+    "Дата",
+    "Булево",
+    "Неопределено",
+    "Массив",
+    "Структура",
+    "Соответствие",
+    "String",
+    "Number",
+    "Date",
+    "Boolean",
+    "Undefined",
+    "Array",
+    "Structure",
+    "Map",
+];
+
+/// Whether the text of a comment beside a value declares the value's type, in the notation of
+/// documentation comments: `см. Модуль.Метод`, `СправочникОбъект.Валюты`, `Массив из Строка`,
+/// `ТаблицаЗначений - пояснение`. A reference counts when `names_a_method` finds its target.
+/// One word counts when it cannot be read as a remark: a type name of several words written
+/// together, or one of [`PLAIN_WORD_TYPES`]. So `Отбор` and `Файл` are remarks.
+pub fn comment_declares_a_type(
+    comment: &str,
+    names_a_method: &dyn Fn(&QualifiedName) -> bool,
+) -> bool {
+    let (declaration, has_remark) = match comment.split_once(" - ") {
+        Some((declaration, _)) => (declaration, true),
+        None => (comment, false),
+    };
+    let alternatives: Vec<&str> = split_type_alternatives(declaration)
+        .into_iter()
+        .map(|name| name.trim_end_matches(['.', ':', ' ']))
+        .collect();
+    !alternatives.is_empty()
+        && alternatives.iter().all(|name| names_a_type(name, names_a_method))
+        && !(has_remark && alternatives.iter().all(|name| PLAIN_WORD_TYPES.contains(name)))
+}
+
+fn names_a_type(name: &str, names_a_method: &dyn Fn(&QualifiedName) -> bool) -> bool {
+    if let Some(target) = see_reference_target(name) {
+        let segments = target.split('.').map(|segment| Name::new(segment.trim()));
+        return names_a_method(&QualifiedName::from_segments(segments));
+    }
+    if let Some((_, element)) = split_collection(name) {
+        // Behind `Массив из` a type name of one ordinary word is no longer a remark.
+        return parse_type_name(name) != TypeRef::Unknown
+            && (is_known_type_name(element) || names_a_type(element, names_a_method));
+    }
+    match parse_type_name(name) {
+        TypeRef::Name(path) if path.len() > 1 => {
+            let (prefix, names) = (path.first().as_str(), path.len() - 1);
+            crate::platform_type_name::is_metadata_value_type(prefix, names)
+                || names == 1
+                    && (metadata_kind_from_prefix(prefix).is_some()
+                        || is_defined_type_prefix(prefix))
+        }
+        _ => PLAIN_WORD_TYPES.contains(&name) || is_compound_word(name) && is_known_type_name(name),
+    }
+}
+
+fn is_known_type_name(name: &str) -> bool {
+    !TyLoweringContext::bare_name_is_unmodelled(name)
+        || PlatformData::instance().get_type(name).is_some()
+        || crate::platform_type_name::is_known_non_corpus_type_name(name)
+}
+
+/// `ТаблицаЗначений`, `HTTPЗапрос`: several words written together, each from a capital letter.
+fn is_compound_word(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(char::is_uppercase)
+        && chars.clone().any(char::is_uppercase)
+        && chars.any(char::is_lowercase)
 }
 
 pub fn lower_param_type_string_typeid(db: &dyn TypeKernelDb, raw: &str) -> TypeId {
@@ -197,6 +277,53 @@ mod tests {
             lower_platform_type_name_typeid(&db, "Запрос"),
             db.platform_object("Запрос".to_string())
         );
+    }
+
+    #[test]
+    fn a_comment_declares_a_type_in_the_notation_of_documentation() {
+        let declares = |comment| {
+            comment_declares_a_type(comment, &|target| {
+                target.last().as_str().fold_lower() == "новаятаблица"
+            })
+        };
+        for comment in [
+            "см. УправлениеДоступом.НоваяТаблица",
+            "См. НоваяТаблица",
+            "см.НоваяТаблица",
+            "see CommonModule.НоваяТаблица.",
+            "СправочникОбъект",
+            "СправочникСсылка.Валюты - основная валюта",
+            "СправочникТабличнаяЧастьСтрока.Валюты.Состав",
+            "УдалениеОбъекта",
+            "Массив из СправочникСсылка.Валюты",
+            "Массив из см. НоваяТаблица",
+            "Соответствие из КлючИЗначение",
+            "Строка, Число",
+            "Строка.",
+            "Structure",
+        ] {
+            assert!(declares(comment), "{comment}");
+        }
+        for comment in [
+            "",
+            ".",
+            "см.",
+            "оставить",
+            "Установка модифицированности.",
+            "АПК:142",
+            "Строка, оставить",
+            "Строка - удалить",
+            "Отбор",
+            "дата",
+            "Таблица.Поле",
+            "СправочникСсылка.Валюты.Код",
+            "Соответствие из старой версии",
+            "см. ниже",
+            "See below",
+            "Массив из см. ДругаяТаблица",
+        ] {
+            assert!(!declares(comment), "{comment}");
+        }
     }
 
     #[test]
