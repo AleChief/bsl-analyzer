@@ -233,6 +233,20 @@ struct ReachingDef {
     possible_write: bool,
 }
 
+/// A changed method's return under effective inference: its type, and whether its body may
+/// return a value of no known type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveReturn {
+    pub ty: TypeId,
+    pub open: bool,
+}
+
+enum LoopRebind {
+    NoLoop,
+    Inside(StmtIdx),
+    Ambiguous,
+}
+
 /// The state of one [`InferenceContext::types_on_every_path`] query.
 ///
 /// A local read reached through several definitions is resolved once: copying a local
@@ -1327,7 +1341,7 @@ pub struct InferenceContext<'db> {
     /// body's (which `materialise_signature_enriched` would re-derive via the base-keyed
     /// `method_return_type_query`). `None` for ordinary modules and the first effective
     /// pass → byte-identical default behavior.
-    local_effective_returns: Option<Arc<FxHashMap<hir_def::MethodKey, TypeId>>>,
+    local_effective_returns: Option<Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>>,
 
     /// Paired base module of a configuration-*extension* module, present only when
     /// inferring an extension module's OWN bodies under weaving (`&Вместо`/`&Перед`/
@@ -1373,6 +1387,11 @@ pub struct InferenceContext<'db> {
     reaching_defs_since_cancel: Cell<usize>,
 
     return_expr_ids: Vec<ExprId>,
+
+    /// The user methods a call resolved to, keyed by the call's callee expression. The type of
+    /// such a call is the declared one, or the union of the types the body returns; whether the
+    /// call may yield a value outside it is asked of the methods when a verdict needs it.
+    user_call_targets: FxHashMap<ExprId, Vec<hir_def::MethodId>>,
 
     var_types: FxHashMap<NormName, TypeId>,
 
@@ -1615,10 +1634,70 @@ pub(crate) struct TextCompilation {
     pub(crate) choices: FxHashMap<hir_def::LocalRange, bool>,
     pub(crate) excluded: FxHashSet<StmtId>,
     pub(crate) declared_writes: FxHashSet<ExprId>,
+    base_local_names: Arc<FxHashSet<NormName>>,
+    declared_local_names: FxHashSet<NormName>,
 }
 
 fn torn_method_names(db: &dyn HirDatabase, file: FileId) -> &FxHashSet<NormName> {
     hir_def::module_interface::torn_method_names_query(db, base_db::FileIdInput::new(db, file))
+}
+
+fn local_write_names(body: &Body, writes: &FxHashSet<ExprId>) -> FxHashSet<NormName> {
+    writes
+        .iter()
+        .filter_map(|&id| match body.expr(id) {
+            Expr::Path(name) => Some(NormName::intern(name.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn non_val_param_names(body: &Body) -> FxHashSet<NormName> {
+    body.params()
+        .filter_map(|id| {
+            let binding = body.binding(id);
+            (!binding.is_val).then(|| NormName::intern(binding.name.as_str()))
+        })
+        .collect()
+}
+
+pub(crate) fn is_non_val_param(body: &Body, name: &str) -> bool {
+    let target = NormName::intern(name);
+    body.params().any(|id| {
+        let binding = body.binding(id);
+        !binding.is_val && NormName::intern(binding.name.as_str()) == target
+    })
+}
+
+fn implicit_local_names(
+    body: &Body,
+    locals: &FxHashMap<String, ImplicitLocalInfo>,
+    non_val_params: &FxHashSet<NormName>,
+) -> FxHashSet<NormName> {
+    let mut names = FxHashSet::default();
+    for info in locals.values() {
+        names.insert(NormName::intern(info.name.as_str()));
+        for assignment in &info.assignments {
+            if let Expr::Path(name) = body.expr(assignment.target) {
+                names.insert(NormName::intern(name.as_str()));
+            }
+        }
+    }
+    names.retain(|name| !non_val_params.contains(name));
+    names
+}
+
+pub(crate) fn unscoped_local_names(
+    body: &Body,
+    locals: &FxHashMap<String, ImplicitLocalInfo>,
+) -> FxHashSet<NormName> {
+    let non_val_params = non_val_param_names(body);
+    let mut names = implicit_local_names(body, locals, &non_val_params);
+    names.extend(body.bindings_iter().filter_map(|(_, binding)| {
+        let name = NormName::intern(binding.name.as_str());
+        (!non_val_params.contains(&name)).then_some(name)
+    }));
+    names
 }
 
 impl TextFlow {
@@ -1633,13 +1712,24 @@ impl TextFlow {
 
     // Decisions in separate directives are correlated by the environment.
     // Share a solve between environments that select the same paths.
-    pub(crate) fn compilations(&self, body: &Body, owner: DefWithBodyId) -> Vec<TextCompilation> {
+    pub(crate) fn compilations(
+        &self,
+        body: &Body,
+        owner: DefWithBodyId,
+        implicit_locals: &FxHashMap<String, ImplicitLocalInfo>,
+    ) -> Vec<TextCompilation> {
         if self.environments.is_some_and(|env| env.iter().all(|e| e.is_empty())) {
             return Vec::new();
         }
+        let non_val_params = non_val_param_names(body);
+        let mut base = local_write_names(body, &self.local_writes);
+        base.extend(implicit_local_names(body, implicit_locals, &non_val_params));
+        base.retain(|name| !non_val_params.contains(name));
+        let base_local_names = Arc::new(base);
         if !body.stmts_iter().any(|(_, stmt)| matches!(stmt, Stmt::PreprocIf(_))) {
             return vec![TextCompilation {
                 environments: self.environments.unwrap_or_default(),
+                base_local_names,
                 ..Default::default()
             }];
         }
@@ -1702,11 +1792,32 @@ impl TextFlow {
                     }
                 }
             }
+            let mut declared_local_names = local_write_names(body, &declared_writes);
+            declared_local_names.retain(|name| !non_val_params.contains(name));
             let mut environments = ModeMasks::default();
             environments[mode] = env;
-            result.push(TextCompilation { environments, choices, excluded, declared_writes });
+            result.push(TextCompilation {
+                environments,
+                choices,
+                excluded,
+                declared_writes,
+                base_local_names: Arc::clone(&base_local_names),
+                declared_local_names,
+            });
         }
         result
+    }
+
+    pub(crate) fn unscoped_compilation(
+        &self,
+        body: &Body,
+        implicit_locals: &FxHashMap<String, ImplicitLocalInfo>,
+    ) -> TextCompilation {
+        let non_val_params = non_val_param_names(body);
+        let mut base = unscoped_local_names(body, implicit_locals);
+        base.extend(local_write_names(body, &self.local_writes));
+        base.retain(|name| !non_val_params.contains(name));
+        TextCompilation { base_local_names: Arc::new(base), ..Default::default() }
     }
 
     // A user candidate identifies one declaration, not necessarily the one
@@ -1743,7 +1854,10 @@ impl TextFlow {
             EnvFlags::EMPTY
         };
         let mut copies = ModeMasks::default();
+        let mut possible_copies = ModeMasks::default();
+        let mut definite_writers = ModeMasks::default();
         let mut possible_writers = ModeMasks::default();
+        let mut missing_variants = ModeMasks::default();
         // Namesakes have contiguous ordinals. Reading those keys through the
         // first miss also observes a newly added variant without depending
         // on the whole interface of the target module.
@@ -1767,16 +1881,37 @@ impl TextFlow {
                 )
                 .unwrap_or(possible)
             };
-            for (mode, copy) in copies.iter_mut().enumerate() {
-                if variant.params.get(position).is_some_and(|param| param.is_val) {
-                    *copy = *copy | (variant.preproc_modes.definite[mode] & target);
-                } else {
-                    possible_writers[mode] =
-                        possible_writers[mode] | (variant.preproc_modes.possible[mode] & target);
+            for mode in 0..2 {
+                match variant.params.get(position) {
+                    Some(param) if param.is_val => {
+                        copies[mode] =
+                            copies[mode] | (variant.preproc_modes.definite[mode] & target);
+                        possible_copies[mode] =
+                            possible_copies[mode] | (variant.preproc_modes.possible[mode] & target);
+                    }
+                    Some(_) => {
+                        definite_writers[mode] = definite_writers[mode]
+                            | (variant.preproc_modes.definite[mode] & target);
+                        possible_writers[mode] = possible_writers[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                    }
+                    None => {
+                        missing_variants[mode] = missing_variants[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                        possible_writers[mode] = possible_writers[mode]
+                            | (variant.preproc_modes.possible[mode] & target);
+                    }
                 }
             }
         }
         if self.environments.is_none() {
+            let writes = definite_writers.iter().any(|env| !env.is_empty());
+            let copies_possible = possible_copies.iter().any(|env| !env.is_empty());
+            let has_missing = missing_variants.iter().any(|env| !env.is_empty());
+            if writes && !copies_possible && !has_missing && copies.iter().all(|env| env.is_empty())
+            {
+                return Rebinding::Certain;
+            }
             return if possible_writers.iter().all(|env| env.is_empty())
                 && copies.iter().any(|env| !env.is_empty())
             {
@@ -1784,6 +1919,33 @@ impl TextFlow {
             } else {
                 Rebinding::Unattested
             };
+        }
+        let mut certain = true;
+        let mut saw_caller = false;
+        for (mode, caller) in compilation.environments.into_iter().enumerate() {
+            if caller.is_empty() {
+                continue;
+            }
+            saw_caller = true;
+            if caller.intersects(possible_copies[mode]) || caller.intersects(missing_variants[mode])
+            {
+                certain = false;
+                continue;
+            }
+            let missing = caller.without(definite_writers[mode]);
+            if missing.is_empty() {
+                continue;
+            }
+            if !remote_callers.contains(missing)
+                || !definite_writers[mode].contains(EnvFlags::SERVER)
+                || possible_copies[mode].intersects(EnvFlags::SERVER)
+                || missing_variants[mode].intersects(EnvFlags::SERVER)
+            {
+                certain = false;
+            }
+        }
+        if saw_caller && certain {
+            return Rebinding::Certain;
         }
         // A caller lacking a local implementation may reach the server,
         // never an unrelated client or external connection implementation.
@@ -1862,6 +2024,10 @@ pub struct BodyInferenceResult {
     pub reaching_defs_work_spent: usize,
 
     pub(crate) return_expr_ids: Vec<ExprId>,
+    /// Some value the method returns may have no known type. The return type cannot say so: an
+    /// unknown arm is absorbed by the concrete arms of the union, so the result typed as one
+    /// reference may still hold whatever that arm produced.
+    pub(crate) open_result: bool,
 }
 
 impl BodyInferenceResult {
@@ -1888,6 +2054,7 @@ impl BodyInferenceResult {
             reaching_defs_incomplete: false,
             reaching_defs_work_spent: 0,
             return_expr_ids: Vec::new(),
+            open_result: false,
         }
     }
 }
@@ -2105,6 +2272,15 @@ impl InferOwnerResult {
         }
     }
 
+    /// Whether `name` is a local this body owns in `compilation`, by inference's own
+    /// criterion: an implicit local admitted by `assignment_can_declare_implicit_local`,
+    /// or a write inference attributed to a local of this body.
+    pub(crate) fn owns_local_name(&self, compilation: &TextCompilation, name: &str) -> bool {
+        let target = NormName::intern(name);
+        compilation.base_local_names.contains(&target)
+            || compilation.declared_local_names.contains(&target)
+    }
+
     pub fn binding_types(&self) -> &FxHashMap<BindingId, TypeId> {
         match self {
             InferOwnerResult::Method(r) => &r.binding_types,
@@ -2124,6 +2300,31 @@ impl InferOwnerResult {
             InferOwnerResult::Method(r) => &r.call_arg_bindings,
             InferOwnerResult::ModuleCode(r) => &r.call_arg_bindings,
         }
+    }
+
+    /// Callee ranges in this body whose call resolved to a user method, paired with that
+    /// method's declaring module.
+    pub fn user_call_modules(
+        &self,
+        source_map: &hir_def::BodySourceMap,
+    ) -> FxHashMap<hir_def::LocalRange, hir_def::ModuleId> {
+        let mut out = FxHashMap::default();
+        for binding in self.call_arg_bindings() {
+            let Some(range) = source_map.expr_range(binding.call_expr) else {
+                continue;
+            };
+            if let Some(module) =
+                binding.candidate.candidates.as_slice().iter().find_map(|sig| match sig.id {
+                    crate::call_resolution::CandidateId::User { method, .. } => {
+                        Some(hir_def::MethodId::from(method).module)
+                    }
+                    _ => None,
+                })
+            {
+                out.insert(range, module);
+            }
+        }
+        out
     }
 
     pub fn uncompiled_stmts(&self) -> &[StmtId] {
@@ -2913,6 +3114,7 @@ impl<'db> InferenceContext<'db> {
             checked_receivers: FxHashMap::default(),
             call_arg_bindings: Vec::new(),
             return_expr_ids: Vec::new(),
+            user_call_targets: FxHashMap::default(),
             body_env,
             checked_env: opts.checked_environments,
             in_uncompiled_branch: false,
@@ -3015,7 +3217,7 @@ impl<'db> InferenceContext<'db> {
     /// body's return. See [`Self::local_effective_returns`].
     pub fn set_local_effective_returns(
         &mut self,
-        returns: Arc<FxHashMap<hir_def::MethodKey, TypeId>>,
+        returns: Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>,
     ) {
         self.local_effective_returns = Some(returns);
     }
@@ -3067,6 +3269,12 @@ impl<'db> InferenceContext<'db> {
     /// materialised by the base-keyed `resolve_*` paths (which re-derive the base body).
     /// The declaration's identity, rather than its compilation context, owns that return.
     fn effective_local_return(&self, method_id: hir_def::MethodId) -> Option<TypeId> {
+        self.effective_local_entry(method_id)
+            .map(|entry| entry.ty)
+            .filter(|ret| !self.is_unknown(*ret))
+    }
+
+    fn effective_local_entry(&self, method_id: hir_def::MethodId) -> Option<EffectiveReturn> {
         let local = self
             .local_symbols
             .as_ref()
@@ -3076,11 +3284,7 @@ impl<'db> InferenceContext<'db> {
         if !local {
             return None;
         }
-        self.local_effective_returns
-            .as_ref()?
-            .get(&method_id.local_id)
-            .copied()
-            .filter(|ret| !self.is_unknown(*ret))
+        self.local_effective_returns.as_ref()?.get(&method_id.local_id).copied()
     }
 
     /// Lazily build both usage projections of the complete user global surface.
@@ -3296,6 +3500,8 @@ impl<'db> InferenceContext<'db> {
             })
             .collect::<Vec<_>>();
         let (method_id, signature) = signatures.first()?;
+        self.user_call_targets
+            .insert(callee, signatures.iter().map(|(method, _)| *method).collect());
         self.expr_types.insert(callee, self.db.unknown());
 
         // Two branches, and both must be served. The multi-variant one returns before any call
@@ -4458,6 +4664,7 @@ impl<'db> InferenceContext<'db> {
         let query_facts =
             if query_facts_incomplete { Default::default() } else { self.query_facts() };
         let local_writes = self.local_writes();
+        let open_result = self.returns_open_value();
         if self.global_exports.is_none()
             && self
                 .call_arg_bindings
@@ -4512,6 +4719,7 @@ impl<'db> InferenceContext<'db> {
             reaching_defs_incomplete,
             reaching_defs_work_spent,
             return_expr_ids: self.return_expr_ids,
+            open_result,
         }
     }
 
@@ -6049,6 +6257,321 @@ impl<'db> InferenceContext<'db> {
         })
     }
 
+    /// Whether the call whose callee is `callee` may yield a value of no known type: some user
+    /// method it resolved to takes its type from its body, and the body returns such a value on
+    /// some path. The type of the call says nothing of that value, so a receiver read from it is
+    /// no closed receiver.
+    fn call_result_open(&self, callee: ExprId) -> bool {
+        self.user_call_targets
+            .get(&callee)
+            .is_some_and(|targets| targets.iter().any(|method| self.method_result_open(*method)))
+    }
+
+    fn method_result_open(&self, method_id: hir_def::MethodId) -> bool {
+        match self.effective_local_entry(method_id) {
+            Some(entry) => entry.open,
+            None => crate::method_resolution::result_open_from_body(self.db, method_id),
+        }
+    }
+
+    fn is_expr_unknown(&self, expr: ExprId) -> bool {
+        self.expr_types.get(&expr).is_none_or(|ty| self.is_unknown(*ty))
+    }
+
+    fn is_dead_stmt(&self, stmt: StmtId) -> bool {
+        self.dead_stmts.contains(&stmt)
+            || self.body_stmt_scopes.get(&stmt).is_some_and(|scope| scope.dead_mode)
+    }
+
+    /// Whether the value of `expr` may be one of no known type, following the writes that reach
+    /// a local, a copy of one, a member or an element read from the value, and the arms of a
+    /// conditional expression.
+    ///
+    /// A call to a user method is as open as that method (and, for a member call, its receiver),
+    /// whatever provisional type it carries during recursion: structural walking before checking
+    /// `Unknown` keeps a provisional recursive `Unknown` in a local or member chain from latching
+    /// `open_result = true`. With `untyped`, a leaf expression inference could not type counts as
+    /// open too; without it only the result of an open call does, which is what a verdict about a
+    /// typed receiver needs.
+    // shortcut: uses Salsa-memoised non-executable `reaching_defs` (does not track Try/Except
+    // exception edges, CFG-unreachable writes after jumps, post-loop reads, or partial `x[i] = v`
+    // writes), upgrade in #1225 when an affordable executable-flow path is added.
+    fn value_may_be_open(
+        &mut self,
+        expr: ExprId,
+        untyped: bool,
+        member_read: bool,
+        seen: &mut FxHashSet<(ExprId, bool)>,
+    ) -> bool {
+        if !seen.insert((expr, member_read)) {
+            return false;
+        }
+        let node = self.body.expr(expr).clone();
+        match node {
+            Expr::Call { callee, .. }
+                if self.user_call_targets.contains_key(&ExprId::from_idx(callee)) =>
+            {
+                let callee_id = ExprId::from_idx(callee);
+                if self.call_result_open(callee_id) {
+                    return true;
+                }
+                match self.body.expr(callee_id).clone() {
+                    Expr::Field { base, .. } => {
+                        self.value_may_be_open(ExprId::from_idx(base), untyped, true, seen)
+                    }
+                    _ => false,
+                }
+            }
+            Expr::Field { base, .. } | Expr::Index { base, .. } => {
+                let base_id = ExprId::from_idx(base);
+                self.value_may_be_open(base_id, untyped, true, seen)
+                    || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
+            }
+            Expr::MethodCall { receiver, .. } => {
+                let recv_id = ExprId::from_idx(receiver);
+                self.value_may_be_open(recv_id, untyped, true, seen)
+                    || (untyped && !self.is_expr_unknown(recv_id) && self.is_expr_unknown(expr))
+            }
+            Expr::Call { callee, .. } => match self.body.expr_idx(callee).clone() {
+                Expr::Field { base, .. } => {
+                    let base_id = ExprId::from_idx(base);
+                    self.value_may_be_open(base_id, untyped, true, seen)
+                        || (untyped && !self.is_expr_unknown(base_id) && self.is_expr_unknown(expr))
+                }
+                _ => untyped && self.is_expr_unknown(expr),
+            },
+            Expr::Await { expr: inner } => {
+                self.value_may_be_open(ExprId::from_idx(inner), untyped, member_read, seen)
+            }
+            Expr::Ternary { then_expr, else_expr, .. } => {
+                let then_id = ExprId::from_idx(then_expr);
+                let else_id = ExprId::from_idx(else_expr);
+                self.value_may_be_open(then_id, untyped, member_read, seen)
+                    || self.value_may_be_open(else_id, untyped, member_read, seen)
+                    || (untyped
+                        && !self.is_expr_unknown(then_id)
+                        && !self.is_expr_unknown(else_id)
+                        && self.is_expr_unknown(expr))
+            }
+            Expr::Path(name) => {
+                if !untyped {
+                    // Checking a container's runtime type (`Структура`, `Массив`, `Соответствие`)
+                    // proves the container itself, not the types of its fields or elements.
+                    let closes_checked = |checked: TypeId| {
+                        !member_read
+                            || !match self.db.lookup_type(checked) {
+                                TypeKind::Structure(_)
+                                | TypeKind::Array(_)
+                                | TypeKind::Map(_)
+                                | TypeKind::ValueList(_)
+                                | TypeKind::ValueTable(_)
+                                | TypeKind::ValueTableRow(_) => true,
+                                TypeKind::PlatformObject(facet) => {
+                                    crate::method_lookup::is_platform_name_str(
+                                        facet.name.as_str(),
+                                        "СтрокаТаблицыЗначений",
+                                        "ValueTableRow",
+                                    )
+                                }
+                                _ => false,
+                            }
+                    };
+                    if self.checked_receivers.get(&expr).copied().is_some_and(closes_checked) {
+                        return false;
+                    }
+                    if let Some(ty) = self.expr_types.get(&expr).copied() {
+                        if self.type_checked_receiver(expr).is_some_and(|checked| {
+                            closes_checked(checked)
+                                && self.confirmed_by_type_check(ty, checked).is_some()
+                        }) {
+                            return false;
+                        }
+                    }
+                }
+                if !self.body_writes_name(&name) || self.reaching_defs_deferred {
+                    return untyped && self.is_expr_unknown(expr);
+                }
+                let use_stmt = self.enclosing_stmt_of(expr);
+                let defs = use_stmt.and_then(|stmt| {
+                    use hir_def::body::events::EvalPoint;
+                    let body_defs = self.reaching_defs()?;
+                    let raw =
+                        match body_defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(stmt)) {
+                            EvalPoint::Header(header) => {
+                                body_defs.defs_for_var_at_header(name.as_str(), header)?
+                            }
+                            EvalPoint::Stmt(_) => {
+                                body_defs.defs_for_var_at_stmt(name.as_str(), stmt)?
+                            }
+                        };
+                    Some(self.reaching_defs_of(raw))
+                });
+                let (Some(stmt), Some(mut defs)) = (use_stmt, defs) else {
+                    return untyped && self.is_expr_unknown(expr);
+                };
+                if let LoopRebind::Inside(innermost) =
+                    self.enclosing_loop_rebind(name.as_str(), stmt.to_idx())
+                {
+                    let covers = |s: StmtId| {
+                        crate::narrow::stmt_covers_stmt(&self.body, innermost, s.to_idx())
+                    };
+                    let target_name = NormName::intern(name.as_str());
+                    let overwritten_before_read = match self.body.stmt_idx(innermost) {
+                        Stmt::ForEach { body, .. } | Stmt::For { body, .. } => {
+                            self.overwritten_before_read_in_stmts(body, target_name, stmt.to_idx())
+                        }
+                        _ => false,
+                    };
+                    defs.retain(|def| def.possible_write || def.stmt.is_some_and(covers));
+                    if !overwritten_before_read && !self.is_dead_stmt(StmtId::from_idx(innermost)) {
+                        if let Stmt::ForEach { collection, .. } =
+                            self.body.stmt_idx(innermost).clone()
+                        {
+                            let coll_id = ExprId::from_idx(collection);
+                            if self.value_may_be_open(coll_id, untyped, true, seen) {
+                                return true;
+                            }
+                            if untyped && !self.is_expr_unknown(coll_id) {
+                                let coll_ty = self
+                                    .expr_types
+                                    .get(&coll_id)
+                                    .copied()
+                                    .unwrap_or_else(|| self.db.unknown());
+                                let elem_known = self
+                                    .register_records_element_ty(coll_id, coll_ty)
+                                    .or_else(|| {
+                                        crate::iteration_lookup::resolve_iter_element_ty(
+                                            self.db, coll_ty,
+                                        )
+                                    })
+                                    .is_some_and(|ty| !self.is_unknown(ty));
+                                if !elem_known {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                defs.into_iter().any(|def| match def.stmt {
+                    Some(stmt_id) => {
+                        if self.is_dead_stmt(stmt_id) {
+                            return false;
+                        }
+                        match self.body.stmt(stmt_id).clone() {
+                            Stmt::Assign { value, .. } => self.value_may_be_open(
+                                ExprId::from_idx(value),
+                                untyped,
+                                member_read,
+                                seen,
+                            ),
+                            _ => false,
+                        }
+                    }
+                    // A parameter or a declaration of no known type holds whatever the caller or
+                    // the initializer gave; one that never got a value holds `Неопределено`.
+                    None => {
+                        untyped
+                            && (def.possible_write
+                                || (def.binding.is_some()
+                                    && def.ty.is_none_or(|ty| self.is_unknown(ty))))
+                    }
+                })
+            }
+            _ => untyped && self.is_expr_unknown(expr),
+        }
+    }
+
+    /// Whether `target_name` is unconditionally assigned in `stmts` (or in the nested branch
+    /// covering `target_stmt`) before reaching `target_stmt` without a label intervening.
+    fn overwritten_before_read_in_stmts(
+        &self,
+        stmts: &[StmtIdx],
+        target_name: NormName,
+        target_stmt: StmtIdx,
+    ) -> bool {
+        let mut overwritten = false;
+        for &s in stmts {
+            if s == target_stmt {
+                return overwritten;
+            }
+            if crate::narrow::stmt_covers_stmt(&self.body, s, target_stmt) {
+                if overwritten {
+                    return true;
+                }
+                let nested: Option<&[StmtIdx]> = match self.body.stmt_idx(s) {
+                    Stmt::If(if_stmt) => [&if_stmt.then_branch[..]]
+                        .into_iter()
+                        .chain(if_stmt.elsif_branches.iter().map(|(_, b)| &b[..]))
+                        .chain(if_stmt.else_branch.as_deref())
+                        .find(|b| {
+                            b.iter().any(|&child| {
+                                crate::narrow::stmt_covers_stmt(&self.body, child, target_stmt)
+                            })
+                        }),
+                    Stmt::PreprocIf(pre) => [&pre.then_branch[..]]
+                        .into_iter()
+                        .chain(pre.elsif_branches.iter().map(|(_, _, b)| &b[..]))
+                        .chain(pre.else_branch.as_deref())
+                        .find(|b| {
+                            b.iter().any(|&child| {
+                                crate::narrow::stmt_covers_stmt(&self.body, child, target_stmt)
+                            })
+                        }),
+                    Stmt::While { body, .. }
+                    | Stmt::For { body, .. }
+                    | Stmt::ForEach { body, .. } => Some(&body[..]),
+                    Stmt::Try { body, except } => [&body[..], &except[..]].into_iter().find(|b| {
+                        b.iter().any(|&child| {
+                            crate::narrow::stmt_covers_stmt(&self.body, child, target_stmt)
+                        })
+                    }),
+                    _ => None,
+                };
+                return nested.is_some_and(|branch| {
+                    self.overwritten_before_read_in_stmts(branch, target_name, target_stmt)
+                });
+            }
+            if matches!(self.body.stmt_idx(s), Stmt::Label(_)) {
+                overwritten = false;
+            } else if !self.is_dead_stmt(StmtId::from_idx(s))
+                && matches!(
+                    self.body.stmt_idx(s),
+                    Stmt::Assign { target, .. }
+                        if matches!(
+                            self.body.expr_idx(*target),
+                            Expr::Path(lhs) if NormName::intern(lhs.as_str()) == target_name
+                        )
+                )
+            {
+                overwritten = true;
+            }
+        }
+        false
+    }
+
+    /// Whether this method may return a value of no known type: its return type is the union of
+    /// the types it returns that are known, and says nothing of the others.
+    fn returns_open_value(&mut self) -> bool {
+        if self.return_expr_ids.is_empty() {
+            return false;
+        }
+        let return_exprs = self.return_expr_ids.clone();
+        let mut seen = FxHashSet::default();
+        return_exprs.into_iter().any(|expr| {
+            if self.enclosing_stmt_of(expr).is_some_and(|stmt| self.is_dead_stmt(stmt)) {
+                return false;
+            }
+            self.value_may_be_open(expr, true, false, &mut seen)
+        })
+    }
+
+    /// Whether the receiver of a verdict may hold the result of a call that is open. Such a
+    /// receiver has the type of the values the call is known to give and may be anything else.
+    fn receiver_may_hold_open_result(&mut self, receiver: ExprId) -> bool {
+        !self.user_call_targets.is_empty()
+            && self.value_may_be_open(receiver, false, false, &mut FxHashSet::default())
+    }
+
     /// True when `receiver_expr` holds a metadata description with a closed member list on
     /// every path reaching it, and none of those descriptions has `field`.
     ///
@@ -6373,7 +6896,7 @@ impl<'db> InferenceContext<'db> {
     /// whose receiver chain starts at one.
     fn read_through_local(&self, expr: ExprId) -> bool {
         match self.body.expr(expr) {
-            Expr::Path(name) => self.body_writes_name(name, &name.as_str().fold_lower()),
+            Expr::Path(name) => self.body_writes_name(name),
             Expr::Field { base, .. } | Expr::Index { base, .. } => {
                 self.read_through_local(ExprId::from_idx(*base))
             }
@@ -6389,10 +6912,13 @@ impl<'db> InferenceContext<'db> {
     }
 
     /// Whether a value of `ty` cannot answer `field`: an empty value, or a metadata object whose
-    /// field set is closed and lacks it.
+    /// field set is closed and lacks it. Every alternative of a union must be such a value.
     fn value_certainly_lacks_field(&self, ty: TypeId, field: &hir_def::Name) -> bool {
         match self.db.lookup_type(ty) {
             TypeKind::Undefined | TypeKind::Null => true,
+            TypeKind::Union(arms) => {
+                arms.iter().all(|arm| self.value_certainly_lacks_field(*arm, field))
+            }
             TypeKind::MetadataRef(_) | TypeKind::ThisObject { .. } => {
                 let obj_resolver =
                     crate::object_resolver::DbObjectResolver::new(self.db, self.context_file_id);
@@ -6486,8 +7012,7 @@ impl<'db> InferenceContext<'db> {
                 if walk.active.contains(&expr) || walk.active.len() >= MAX_DEPTH {
                     return None;
                 }
-                let key = name.as_str().fold_lower();
-                if !self.body_writes_name(name, &key) {
+                if !self.body_writes_name(name) {
                     // Not a local: only the configuration root and an attested system
                     // enumeration, which the platform names globally, are the same on every
                     // path, unless the walk trusts the value's own inferred type.
@@ -6500,15 +7025,25 @@ impl<'db> InferenceContext<'db> {
                 let use_stmt = self.enclosing_stmt_of(expr)?;
                 let reaching = match walk.own_defs.clone() {
                     Some(defs) => {
-                        use hir_def::body::events::EvalPoint;
-                        let point =
-                            defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt));
-                        let mut found = match point {
-                            EvalPoint::Header(header) => {
-                                defs.defs_for_var_at_header(name.as_str(), header)?
-                            }
-                            EvalPoint::Stmt(_) => {
-                                defs.defs_for_var_at_stmt(name.as_str(), use_stmt)?
+                        let mut found = if walk.weigh_possible_writes {
+                            crate::possible_writes::defs_reaching_read(
+                                &self.body,
+                                &defs,
+                                name.as_str(),
+                                expr,
+                                use_stmt,
+                            )?
+                        } else {
+                            use hir_def::body::events::EvalPoint;
+                            let point =
+                                defs.events().point_of(expr).unwrap_or(EvalPoint::Stmt(use_stmt));
+                            match point {
+                                EvalPoint::Header(header) => {
+                                    defs.defs_for_var_at_header(name.as_str(), header)?
+                                }
+                                EvalPoint::Stmt(_) => {
+                                    defs.defs_for_var_at_stmt(name.as_str(), use_stmt)?
+                                }
                             }
                         };
                         // A path that never assigns the local gives no value of its own: what
@@ -6519,15 +7054,6 @@ impl<'db> InferenceContext<'db> {
                             });
                         }
                         if walk.weigh_possible_writes {
-                            found.extend(
-                                defs.possible_writes_at(point, name.as_str()).into_iter().filter(
-                                    |def| {
-                                        crate::possible_writes::may_write_before(
-                                            &self.body, &defs, def, expr,
-                                        )
-                                    },
-                                ),
-                            );
                             // A possible write can lead back to this read through the callee's
                             // receiver. A cycle supplies no proof that the write is harmless.
                             walk.active.push(expr);
@@ -6622,12 +7148,13 @@ impl<'db> InferenceContext<'db> {
 
     /// Whether the body declares `name` or writes it, i.e. whether it names a local rather
     /// than a global.
-    fn body_writes_name(&self, name: &hir_def::Name, key: &str) -> bool {
+    fn body_writes_name(&self, name: &hir_def::Name) -> bool {
+        let target = NormName::intern(name.as_str());
         self.body_declares_binding(name)
             || self.body.stmts_iter().any(|(_, stmt)| {
-                matches!(stmt, Stmt::Assign { target, .. }
-                    if matches!(self.body.expr_idx(*target), Expr::Path(written)
-                        if written.as_str().fold_lower() == key))
+                matches!(stmt, Stmt::Assign { target: lhs, .. }
+                    if matches!(self.body.expr_idx(*lhs), Expr::Path(written)
+                        if NormName::intern(written.as_str()) == target))
             })
     }
 
@@ -6655,21 +7182,14 @@ impl<'db> InferenceContext<'db> {
     /// Inside the innermost such loop the element and the writes made in that loop's body
     /// are what can reach; outside every such loop, a loop of the name may have left its
     /// last element behind, and nothing is vouched for.
-    fn loop_aware_definitions(
-        &self,
-        var_key: &str,
-        use_stmt: StmtIdx,
-        reaching: Vec<ReachingDef>,
-    ) -> Option<Vec<DefinitionSource>> {
+    fn enclosing_loop_rebind(&self, var_key: &str, use_stmt: StmtIdx) -> LoopRebind {
+        let target = NormName::intern(var_key);
         let loops: Vec<StmtIdx> = self
             .body
             .stmts_iter()
             .filter_map(|(id, stmt)| match stmt {
                 Stmt::For { var, .. } | Stmt::ForEach { var, .. }
-                    if stdx::case::eq_ignore_case(
-                        self.body.binding_idx(*var).name.as_str(),
-                        var_key,
-                    ) =>
+                    if NormName::intern(self.body.binding_idx(*var).name.as_str()) == target =>
                 {
                     Some(id.to_idx())
                 }
@@ -6677,7 +7197,7 @@ impl<'db> InferenceContext<'db> {
             })
             .collect();
         if loops.is_empty() {
-            return Some(reaching.iter().map(|def| self.definition_source(def)).collect());
+            return LoopRebind::NoLoop;
         }
 
         let covers = |outer: StmtIdx, inner: StmtIdx| {
@@ -6690,13 +7210,35 @@ impl<'db> InferenceContext<'db> {
             .copied()
             .filter(|loop_stmt| *loop_stmt != use_stmt && covers(*loop_stmt, use_stmt))
             .collect();
-        let innermost = enclosing
+        let Some(innermost) = enclosing
             .iter()
             .copied()
-            .find(|candidate| enclosing.iter().all(|other| covers(*other, *candidate)))?;
+            .find(|candidate| enclosing.iter().all(|other| covers(*other, *candidate)))
+        else {
+            return LoopRebind::Ambiguous;
+        };
         if loops.iter().any(|other| *other != innermost && covers(innermost, *other)) {
-            return None;
+            return LoopRebind::Ambiguous;
         }
+        LoopRebind::Inside(innermost)
+    }
+
+    fn loop_aware_definitions(
+        &self,
+        var_key: &str,
+        use_stmt: StmtIdx,
+        reaching: Vec<ReachingDef>,
+    ) -> Option<Vec<DefinitionSource>> {
+        let innermost = match self.enclosing_loop_rebind(var_key, use_stmt) {
+            LoopRebind::NoLoop => {
+                return Some(reaching.iter().map(|def| self.definition_source(def)).collect());
+            }
+            LoopRebind::Ambiguous => return None,
+            LoopRebind::Inside(innermost) => innermost,
+        };
+        let covers = |outer: StmtIdx, inner: StmtIdx| {
+            crate::narrow::stmt_covers_stmt(&self.body, outer, inner)
+        };
 
         let element = match self.body.stmt_idx(innermost) {
             Stmt::ForEach { collection, .. } => {
@@ -7692,6 +8234,8 @@ impl<'db> InferenceContext<'db> {
 
             Expr::Field { base, field } => {
                 let base_ty = self.infer_expr(ExprId::from_idx(*base));
+                let base_ty = crate::method_resolution::data_object_or_empty(self.db, base_ty)
+                    .unwrap_or(base_ty);
 
                 let resolver = self.get_resolver();
                 let obj_resolver =
@@ -7882,6 +8426,7 @@ impl<'db> InferenceContext<'db> {
                             || closed_attribute_collection
                             || closed_ordinary_controls
                             || closed_managed_items)
+                        && !self.receiver_may_hold_open_result(base_id)
                     {
                         self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedField {
                             expr: expr_id,
@@ -7909,10 +8454,11 @@ impl<'db> InferenceContext<'db> {
                     _ => None,
                 };
                 if let Some(name) = type_name {
-                    if matches!(
+                    let is_type_description = matches!(
                         name.as_str().fold_lower().as_str(),
                         "описаниетипов" | "typedescription"
-                    ) {
+                    );
+                    if is_type_description {
                         let arg_ids: Vec<ExprId> =
                             args.iter().copied().map(ExprId::from_idx).collect();
                         self.check_type_description_arguments(&arg_ids);
@@ -7942,6 +8488,9 @@ impl<'db> InferenceContext<'db> {
                             &ctors,
                             environment,
                         ) {
+                            if is_type_description {
+                                self.accept_type_list_as_source_description(&mut candidates, args);
+                            }
                             let min_platform = self.effective_min_platform();
                             if let Some(minimum) = min_platform {
                                 candidates.lower_to_platform(minimum);
@@ -8845,7 +9394,7 @@ impl<'db> InferenceContext<'db> {
 
     /// A common module named like the manager whose module this is still denotes
     /// the common module (it extends the global context), so a call through it is
-    /// not the self-qualified access that verdict names (itrous/bsl-analyzer#225).
+    /// not the self-qualified access that verdict names.
     fn in_manager_module(&self) -> bool {
         crate::this_object::resolve_this_manager_owner(self.db, &self.get_resolver()).is_some()
     }
@@ -8940,6 +9489,12 @@ impl<'db> InferenceContext<'db> {
                 self.expr_types.insert(base_id, receiver_ty);
             }
 
+            if let Some(value) =
+                crate::method_resolution::data_object_or_empty(self.db, receiver_ty)
+            {
+                receiver_ty = value;
+            }
+
             if !self.is_unknown(receiver_ty) {
                 self.report_self_qualified_manager_diagnostic(callee, base_id, receiver_ty);
             }
@@ -9015,8 +9570,16 @@ impl<'db> InferenceContext<'db> {
                         );
                     }
                 }
-                let return_ty =
-                    self.infer_qualified_call(&module, &method_name, args, callee, static_receiver);
+                let suppress_unresolved =
+                    !static_receiver && self.receiver_may_hold_open_result(base_id);
+                let return_ty = self.infer_qualified_call(
+                    &module,
+                    &method_name,
+                    args,
+                    callee,
+                    static_receiver,
+                    suppress_unresolved,
+                );
                 self.expr_types.insert(callee, self.db.unknown());
                 return return_ty;
             }
@@ -9043,7 +9606,7 @@ impl<'db> InferenceContext<'db> {
             ) {
                 crate::method_resolution::UserCallTarget::Method(hit) => {
                     let crate::method_resolution::UserCall { route, resolution, mdo_name } = hit;
-                    if !resolution.is_export {
+                    if !resolution.is_export && !self.receiver_may_hold_open_result(base_id) {
                         // The object route names the COERCED receiver, the other two
                         // the one as written; the spellings differ only on
                         // `ЭтотОбъект`/`ЭтотМенеджер`.
@@ -9074,6 +9637,7 @@ impl<'db> InferenceContext<'db> {
                         );
                     }
                     self.expr_types.insert(callee, self.db.unknown());
+                    self.user_call_targets.insert(callee, vec![resolution.method_id]);
                     let return_ty =
                         self.effective_local_return(resolution.method_id).unwrap_or_else(|| {
                             self.documented_return(resolution.method_id, resolution.return_type)
@@ -9213,7 +9777,8 @@ impl<'db> InferenceContext<'db> {
                             base_id,
                             receiver_ty,
                             &method_name,
-                        ) || self.branch_guard_rules_out_every_reaching_def(base_id))
+                        ) || self.branch_guard_rules_out_every_reaching_def(base_id)
+                            || self.receiver_may_hold_open_result(base_id))
                     {
                         // Inference is sequential, so at this use the variable
                         // carries the type of its textually-last assignment even
@@ -9623,6 +10188,35 @@ impl<'db> InferenceContext<'db> {
                 crate::metadata_path::MetadataPathFunction::TypeDescription,
                 arg,
             );
+        }
+    }
+
+    /// `Новый ОписаниеТипов("Строка", , , , <Квалификаторы>)`: with the added and the removed
+    /// types both omitted, the platform takes a list of types in the place of the source
+    /// description, although the help documents the list for the other form only. With either
+    /// of the two present it answers «Type mismatch» (run on 8.3.24 and 8.3.27).
+    fn accept_type_list_as_source_description(
+        &self,
+        candidates: &mut crate::call_resolution::CallCandidateSet,
+        args: &[ExprIdx],
+    ) {
+        let omitted = |position: usize| {
+            args.get(position)
+                .is_some_and(|arg| matches!(self.body.expr(ExprId::from_idx(*arg)), Expr::Missing))
+        };
+        if !omitted(1) || !omitted(2) {
+            return;
+        }
+        let lower =
+            |raw: &str| crate::lower::type_string::lower_param_type_string_typeid(self.db, raw);
+        let source_description = lower("ОписаниеТипов");
+        let accepted = self.db.union(vec![source_description, lower("Массив, Строка")]);
+        for candidate in candidates.signatures_mut() {
+            if let Some(first) = candidate.params.first_mut() {
+                if first.ty == source_description {
+                    first.ty = accepted;
+                }
+            }
         }
     }
 
@@ -10087,6 +10681,12 @@ impl<'db> InferenceContext<'db> {
         // body's return over the base-keyed query, so inserted code that consumes
         // a changed sibling's result types correctly.
         let effective_ret = self.effective_local_return(method.id);
+        let target_ids = if methods.is_empty() {
+            vec![method.id]
+        } else {
+            methods.iter().map(|m| m.id).collect()
+        };
+        self.user_call_targets.insert(callee, target_ids);
         let sig =
             crate::method_resolution::materialise_signature_enriched(self.db, method.id, &method);
         let return_ty = effective_ret.unwrap_or_else(|| self.documented_return(method.id, sig.ret));
@@ -10208,6 +10808,7 @@ impl<'db> InferenceContext<'db> {
         args: &[ExprId],
         call_expr: ExprId,
         static_receiver: bool,
+        suppress_unresolved: bool,
     ) -> TypeId {
         for arg in args {
             self.infer_expr(*arg);
@@ -10222,7 +10823,7 @@ impl<'db> InferenceContext<'db> {
             &resolver,
         ) {
             Ok(resolution) => {
-                if !resolution.is_export {
+                if !resolution.is_export && !suppress_unresolved {
                     self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
                         expr: call_expr,
                         receiver_name: module_name.clone(),
@@ -10239,20 +10840,40 @@ impl<'db> InferenceContext<'db> {
                     );
                 }
 
-                // `ОбщегоНазначения.ОбщийМодуль("Имя")` returns the named common module as a
-                // value. Its own inferred return is uninformative — `Unknown` from `Вычислить`,
+                // `ОбщегоНазначения.ОбщийМодуль("Имя")` (in English
+                // `Common.CommonModule("Name")` / `CommonUse.CommonModule("Name")`)
+                // returns the named common module as a value. Its own inferred return is
+                // uninformative — `Unknown` from `Вычислить`,
                 // or `Undefined` because the real БСП body has an `Иначе Модуль = Неопределено`
                 // arm that wins under flow-insensitive typing. Narrowing on either gives the
                 // receiver a `CommonModule` type for member resolution / hover / completion,
                 // without overriding a method that declares a genuinely useful return type.
                 let mut return_ty =
                     self.documented_return(resolution.method_id, resolution.return_type);
-                if (self.is_unknown(return_ty) || self.is_undefined(resolution.return_type))
-                    && method_name.as_str().fold_lower() == "общиймодуль"
+                let uninformative_return = self.is_unknown(return_ty)
+                    || (self.is_undefined(return_ty)
+                        && !method_resolution::has_explicit_documented_return(
+                            self.db,
+                            resolution.method_id,
+                        ));
+                let mut named_by_argument = false;
+                if uninformative_return
+                    && !self.body.is_torn_expression(call_expr)
+                    && !args.iter().any(|&arg| self.body.is_torn_expression(arg))
+                    && hir_def::common_module_ref::is_common_module_accessor_call(
+                        module_name,
+                        method_name,
+                    )
                 {
                     if let Some(ty) = self.common_module_type_from_args(args) {
                         return_ty = ty;
+                        named_by_argument = true;
                     }
+                }
+                // A module named by its argument is a known value, whatever the accessor's body
+                // returns on its other paths.
+                if !named_by_argument {
+                    self.user_call_targets.insert(call_expr, vec![resolution.method_id]);
                 }
                 let Ok(candidates) = crate::user_call_candidates::for_resolved_method(
                     self.db,
@@ -10305,12 +10926,14 @@ impl<'db> InferenceContext<'db> {
                 // `BodyUnread` travels on: inference records the outcome it actually
                 // reached, and whether an outcome is worth telling the user about is
                 // the diagnostics layer's call, not this one's.
-                self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
-                    expr: call_expr,
-                    receiver_name: module_name.clone(),
-                    method_name: method_name.clone(),
-                    kind,
-                });
+                if !suppress_unresolved {
+                    self.push_inference_diagnostic(InferenceDiagnostic::UnresolvedMethodCall {
+                        expr: call_expr,
+                        receiver_name: module_name.clone(),
+                        method_name: method_name.clone(),
+                        kind,
+                    });
+                }
 
                 self.db.unknown()
             }
@@ -10459,6 +11082,7 @@ impl<'db> InferenceContext<'db> {
                 args,
                 call_expr,
                 true,
+                false,
             ));
         }
 
@@ -10655,6 +11279,14 @@ pub(crate) fn argument_passing_of(
     let (binding, position) = bindings.iter().find_map(|binding| {
         binding.args.iter().position(|a| *a == arg).map(|position| (binding, position))
     })?;
+    argument_passing_in_binding_for_db(db, binding, position)
+}
+
+pub(crate) fn argument_passing_in_binding_for_db(
+    db: &dyn HirDatabase,
+    binding: &CallArgBinding,
+    position: usize,
+) -> Option<bsl_platform::ParamPassing> {
     argument_passing_in_binding(binding, position, |method, pos| {
         user_param_passing(db, method, pos)
     })
@@ -11161,7 +11793,7 @@ pub fn effective_changed_methods<'db>(
 pub fn effective_method_returns<'db>(
     db: &'db dyn HirDatabase,
     eid: EffectiveModuleId<'db>,
-) -> Arc<FxHashMap<hir_def::MethodKey, TypeId>> {
+) -> Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>> {
     effective_method_returns_with_query_facts(db, eid, false, 0)
 }
 
@@ -11170,18 +11802,21 @@ fn effective_method_returns_with_query_facts<'db>(
     eid: EffectiveModuleId<'db>,
     defer_query_facts: bool,
     work_limit: usize,
-) -> Arc<FxHashMap<hir_def::MethodKey, TypeId>> {
+) -> Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>> {
     effective_method_returns_and_incompleteness(db, eid, defer_query_facts, work_limit).0
 }
 
+// shortcut: single pass over changed methods only (matching the base one-level return bound);
+// propagating open results across unchanged wrappers and changed-body recursion is tracked in #1225.
 fn effective_method_returns_and_incompleteness<'db>(
     db: &'db dyn HirDatabase,
     eid: EffectiveModuleId<'db>,
     defer_query_facts: bool,
     work_limit: usize,
-) -> (Arc<FxHashMap<hir_def::MethodKey, TypeId>>, bool, usize) {
+) -> (Arc<FxHashMap<hir_def::MethodKey, EffectiveReturn>>, bool, usize) {
     let base_file = eid.base_file(db);
     let ext_file = eid.ext_file(db);
+    let base_module = hir_def::ModuleId::new(base_file);
     let bodies = hir_def::effective_module::module_bodies_effective(db, eid);
     let interface = hir_def::effective_module::module_interface_effective(db, eid);
     let changed = effective_changed_methods(db, eid);
@@ -11210,9 +11845,12 @@ fn effective_method_returns_and_incompleteness<'db>(
         incomplete |= result.reaching_defs_incomplete;
         spent = spent.saturating_add(result.reaching_defs_work_spent);
         remaining = remaining.saturating_sub(result.reaching_defs_work_spent);
-        let ret = body_return_type(db, &result);
-        if ret != db.unknown() {
-            returns.insert(local_id, ret);
+        let ty = body_return_type(db, &result);
+        let method_id = hir_def::MethodId { module: base_module, local_id };
+        let open = result.open_result
+            && !crate::method_resolution::documented_return_decides(db, method_id);
+        if ty != db.unknown() || open {
+            returns.insert(local_id, EffectiveReturn { ty, open });
         }
     }
     (Arc::new(returns), incomplete, spent)
@@ -11492,7 +12130,7 @@ fn weaving_proceed_facts_impl<'db>(
         let required = base_method.params.iter().rposition(|p| !p.has_default).map_or(0, |i| i + 1);
         facts.arities.insert(method.id.local_id, (required, total));
 
-        if defer_inference {
+        if defer_inference || crate::method_graph::return_type_depth_exceeded() {
             continue;
         }
         let base_input = hir_def::MethodIdInput::new(db, base_method.id);

@@ -8,6 +8,9 @@ use std::{
 use clap::ValueEnum;
 use ide_db::metadata;
 
+mod targets;
+use targets::{resolve_target_filter, select_only_externals_files, TargetFilter};
+
 struct BatchVfs(std::cell::RefCell<vfs::Vfs>);
 
 impl ide_host_core::VfsWrite for BatchVfs {
@@ -129,20 +132,31 @@ fn collect_bsl_files(source_roots: &[PathBuf]) -> Result<Vec<PathBuf>, walkdir::
     collect_bsl_files_in_scope(source_roots, &project_model::ExcludedPaths::default())
 }
 
-/// The analysis file universe: every module body under the source roots, first
-/// spelling wins across overlapping roots. A directory the project excluded is not
-/// entered, under whatever spelling the walk reaches it, and a file an exclusion
-/// pattern matches is left out.
+#[cfg(test)]
 fn collect_bsl_files_in_scope(
     source_roots: &[PathBuf],
     exclusions: &project_model::ExcludedPaths,
 ) -> Result<Vec<PathBuf>, walkdir::Error> {
+    Ok(collect_bsl_files_with_roots(source_roots, exclusions)?
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect())
+}
+
+/// The analysis file universe: every module body under the source roots paired with the
+/// index of the root that yielded it; first spelling wins across overlapping roots.
+/// A directory the project excluded is not entered, under whatever spelling the walk
+/// reaches it, and a file an exclusion pattern matches is left out.
+fn collect_bsl_files_with_roots(
+    source_roots: &[PathBuf],
+    exclusions: &project_model::ExcludedPaths,
+) -> Result<Vec<(usize, PathBuf)>, walkdir::Error> {
     let exclusions = exclusions.respelled_under(source_roots);
     let colliding_edt =
         project_model::source_set::CollidingEdtFilter::new_in_scope(source_roots, &exclusions);
     let mut bsl_files = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for root in source_roots {
+    for (root_idx, root) in source_roots.iter().enumerate() {
         let mut resolved = project_model::ResolvedDirs::default();
         let walk =
             walkdir::WalkDir::new(root).follow_links(true).into_iter().filter_entry(|entry| {
@@ -164,7 +178,7 @@ fn collect_bsl_files_in_scope(
             {
                 let path = entry.path().to_path_buf();
                 if seen.insert(path.clone()) {
-                    bsl_files.push(path);
+                    bsl_files.push((root_idx, path));
                 }
             }
         }
@@ -188,6 +202,8 @@ pub fn analyze(
     only_diagnostic: Option<String>,
     diff_filter_path: Option<PathBuf>,
     ignored_authors: Vec<String>,
+    targets: Vec<PathBuf>,
+    only_externals: bool,
     source_set: super::source_set::SourceSetArgs,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     analyze_salsa(
@@ -202,6 +218,8 @@ pub fn analyze(
         only_diagnostic,
         ScopeCliArgs { incremental, changed_files, git_diff, diff_filter: diff_filter_path },
         ignored_authors,
+        targets,
+        only_externals,
         source_set,
         None,
     )
@@ -223,6 +241,8 @@ pub fn diagnostics_baseline(
         None,
         ScopeCliArgs { incremental: false, changed_files: None, git_diff: None, diff_filter: None },
         Vec::new(),
+        Vec::new(),
+        false,
         super::source_set::SourceSetArgs::default(),
         Some(command),
     )
@@ -394,6 +414,55 @@ fn scope_from_git(
     ))
 }
 
+/// Default Rayon worker count when neither `--workers` nor `[analysis].workers` is set.
+///
+/// On Apple Silicon Macs, spawning Rayon workers across all P+E cores schedules large
+/// straggler modules onto slower E-cores and inflates CPU time with little wall-time gain,
+/// so default to the performance core count (`hw.perflevel0.logicalcpu`). Falls back to
+/// Rayon's default (all logical CPUs) when the sysctl is unavailable (e.g. Intel Macs) or
+/// on non-macOS platforms.
+#[cfg(target_os = "macos")]
+fn default_analysis_workers() -> Option<usize> {
+    let mut count: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `hw.perflevel0.logicalcpu` is a standard Darwin sysctl returning a `u32`
+    // performance-core count; `size` matches the destination buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.perflevel0.logicalcpu".as_ptr(),
+            (&mut count as *mut u32).cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u32>() && count > 0).then_some(count as usize)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn default_analysis_workers() -> Option<usize> {
+    None
+}
+
+fn rayon_env_workers() -> Option<usize> {
+    std::env::var("RAYON_NUM_THREADS").ok()?.parse::<usize>().ok().filter(|w| *w > 0)
+}
+
+fn resolve_analysis_workers(
+    cli_workers: Option<usize>,
+    config_workers: Option<usize>,
+    env_workers: Option<usize>,
+    platform_default: Option<usize>,
+) -> Option<usize> {
+    cli_workers.filter(|w| *w > 0).or_else(|| config_workers.filter(|w| *w > 0)).or_else(|| {
+        if env_workers.is_some() {
+            None
+        } else {
+            platform_default.filter(|w| *w > 0)
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn analyze_salsa(
     source_dir: PathBuf,
@@ -407,6 +476,8 @@ fn analyze_salsa(
     only_diagnostic: Option<String>,
     scope_args: ScopeCliArgs,
     ignored_authors: Vec<String>,
+    targets: Vec<PathBuf>,
+    only_externals: bool,
     source_set: super::source_set::SourceSetArgs,
     baseline_command: Option<super::diagnostics_baseline::DiagnosticsBaselineCommand>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -433,19 +504,6 @@ fn analyze_salsa(
     let profiling_enabled = only_diagnostic.is_some();
     let jsonl = matches!(format, OutputFormat::Jsonl);
 
-    // Configure the global rayon pool before any rayon use (metadata load and the
-    // per-chunk `par_iter` both draw from it): its workers analyse the files, so they
-    // get the same stack as the thread `run` executes on, and `--workers` sizes it.
-    // Must run before `load_metadata`, which initialises the pool on first parallel
-    // read; best-effort because the pool can only be built once per process.
-    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(crate::ANALYSIS_STACK_BYTES);
-    if let Some(w) = workers.filter(|w| *w > 0) {
-        pool = pool.num_threads(w);
-    }
-    if let Err(e) = pool.build_global() {
-        tracing::warn!("Failed to configure the analysis thread pool: {e}");
-    }
-
     tracing::info!("Analyzing project: {:?}", source_dir);
     tracing::info!("Reporters: {:?}", reporters);
     tracing::info!("Quiet mode: {}", quiet);
@@ -466,7 +524,7 @@ fn analyze_salsa(
     let output_dir = output_dir.unwrap_or_else(|| PathBuf::from("."));
 
     tracing::info!("Loading project configuration");
-    let (mut proj_config, config_dir) = if let Some(ref cfg) = config_path {
+    let (mut proj_config, discovered_config_path) = if let Some(ref cfg) = config_path {
         (project_model::ProjectConfig::load_from_file(cfg)?, None)
     } else {
         // `--source-dir` usually points at the configuration root inside a project
@@ -475,7 +533,7 @@ fn analyze_salsa(
         match project_model::ProjectConfig::discover(&source_dir)? {
             Some((config, path)) => {
                 tracing::info!(path = %path.display(), "Using project configuration");
-                (config, path.parent().map(Path::to_path_buf))
+                (config, Some(path))
             }
             None => {
                 tracing::info!("No project configuration found, using defaults");
@@ -484,11 +542,40 @@ fn analyze_salsa(
         }
     };
 
-    // A discovered config's relative paths mean "relative to the config file", wherever `-s` points.
-    let project_root = config_dir.unwrap_or_else(|| source_dir.clone());
+    // Configure the global rayon pool before any rayon use (metadata bootstrap and the
+    // per-chunk `par_iter` both draw from it): its workers analyse the files, so they
+    // get the same stack as the thread `run` executes on, and `--workers` /
+    // `[analysis].workers` / `RAYON_NUM_THREADS` / platform default sizes it.
+    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(crate::ANALYSIS_STACK_BYTES);
+    if let Some(w) = resolve_analysis_workers(
+        workers,
+        proj_config.analysis.workers,
+        rayon_env_workers(),
+        default_analysis_workers(),
+    ) {
+        pool = pool.num_threads(w);
+    }
+    if let Err(e) = pool.build_global() {
+        return Err(format!("failed to configure the analysis thread pool: {e}").into());
+    }
 
-    // Applied before anything reads the config: `configuration_path` and
-    // `load_metadata` below run on this value, and the path the first produces
+    // A discovered config's relative paths mean "relative to the config file", wherever `-s` points.
+    let project_root = discovered_config_path
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| source_dir.clone());
+
+    // Record whether the discovered config file itself declared a base root BEFORE
+    // applying CLI overrides, so an explicit `--configuration-root` on top of an empty
+    // parent `bsl-analyzer.toml` does not implicitly narrow away CLI `--external`/`--extension`
+    // roots outside `-s`.
+    let discovered_with_declared_root = project_root != source_dir
+        && (proj_config.configuration_root.is_some()
+            || proj_config.configuration_dependency.is_some());
+
+    // Applied before anything reads the config: `resolve_configuration_path` and
+    // database setup below run on this value, and the path the first produces
     // becomes the interned configuration input the diagnostics resolve through.
     super::source_set::rebase_override(
         source_set.resolve(&source_dir)?,
@@ -533,19 +620,32 @@ fn analyze_salsa(
             }
         }
     }
+
+    // Scope the file walk to the configuration source root (+ extension/external roots)
+    // instead of the raw `-s` dir, so vendored/build copies such as `.build/vendor` are
+    // not analyzed as a duplicate configuration. Built and validated before walking files
+    // and loading metadata so a conflicting `-s` or mistyped `--target` fails fast.
+    let mut project = project_model::Project::with_config(&project_root, proj_config.clone())?;
+    let target_filter = resolve_target_filter(
+        &source_dir,
+        &project_root,
+        &discovered_config_path,
+        discovered_with_declared_root,
+        source_set.no_externals,
+        &targets,
+        only_externals,
+        &mut proj_config,
+        &mut project,
+    )?;
+
     bsl_analyzer::help_bootstrap::bootstrap_for_config(&proj_config, &project_root);
 
     let scope = build_scope(&source_dir, &scope_args, proj_config.analysis.diff_base.as_deref())?;
     let author_filter =
         build_author_filter(&source_dir, &ignored_authors, &proj_config.analysis.ignored_authors)?;
 
-    let _metadata = proj_config.load_metadata(&project_root)?;
     let configuration_path = proj_config.resolve_configuration_path(&project_root)?;
 
-    // Scope the file walk to the configuration source root (+ extension roots)
-    // instead of the raw `-s` dir, so vendored/build copies such as
-    // `.build/vendor` are not analyzed as a duplicate configuration.
-    let project = project_model::Project::with_config(&project_root, proj_config.clone())?;
     project.warn_about_external_discovery_rejections();
     if baseline_command.is_some() && project.diagnostics_baseline()?.is_none() {
         return Err("[diagnostics.baseline].path is not configured".into());
@@ -592,12 +692,13 @@ fn analyze_salsa(
     // merge (`effective_target` → `pair_base_module_path`) — can pair an extension
     // module to its base. Mirrors the LSP workspace loader; without this
     // `all_config_paths` is empty and extension merging silently never activates.
-    db.set_workspace_configs_snapshot(ide_db::metadata::WorkspaceConfigsSnapshot::from_project(
-        &project,
-    ));
+    let workspace_configs = ide_db::metadata::WorkspaceConfigsSnapshot::from_project(&project);
+    let has_non_external_roots =
+        workspace_configs.has_base() || !project.extension_paths().is_empty();
+    db.set_workspace_configs_snapshot(workspace_configs);
 
     tracing::info!("Finding BSL files in {:?}", source_roots);
-    let bsl_files = collect_bsl_files_in_scope(&source_roots, project.source_exclusions())?;
+    let bsl_files = collect_bsl_files_with_roots(&source_roots, project.source_exclusions())?;
 
     tracing::info!(
         "Found {} BSL files across {} source root(s)",
@@ -606,35 +707,71 @@ fn analyze_salsa(
     );
 
     tracing::info!("Loading files into database");
-    let mut all_file_ids: Vec<(FileId, PathBuf)> = Vec::new();
+    let mut all_file_ids: Vec<(FileId, PathBuf)> = Vec::with_capacity(bsl_files.len());
+    let mut file_root_indices: Vec<usize> = Vec::with_capacity(bsl_files.len());
     let vfs = BatchVfs(std::cell::RefCell::new(vfs::Vfs::default()));
 
-    for path in &bsl_files {
+    for (root_idx, path) in &bsl_files {
         let file_id = vfs.0.borrow_mut().alloc_file_id(vfs::VfsPath::from(path.clone()));
         all_file_ids.push((file_id, path.clone()));
+        file_root_indices.push(*root_idx);
     }
 
-    let file_ids: Vec<(FileId, PathBuf)> = if let Some(ref scope) = scope {
-        let filtered: Vec<_> =
-            all_file_ids.iter().filter(|(_, path)| scope.is_file_in_scope(path)).cloned().collect();
+    let narrowed_by_target =
+        target_filter.as_ref().is_some_and(|filter| filter.narrows_project(has_non_external_roots));
+    let mut file_ids: Vec<(FileId, PathBuf)> = match target_filter.as_ref() {
+        Some(TargetFilter::Paths(filter)) => {
+            let filtered: Vec<_> = all_file_ids
+                .iter()
+                .zip(file_root_indices.iter())
+                .filter(|((_, path), &root_idx)| filter.matches(root_idx, path))
+                .map(|(entry, _)| entry.clone())
+                .collect();
+            if narrowed_by_target {
+                tracing::info!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                if !quiet && !jsonl {
+                    println!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                }
+            }
+            filtered
+        }
+        Some(TargetFilter::OnlyExternals) => {
+            let filtered = select_only_externals_files(
+                &project,
+                &source_roots,
+                &all_file_ids,
+                &file_root_indices,
+                scope.as_deref(),
+            );
+            if narrowed_by_target {
+                tracing::info!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                if !quiet && !jsonl {
+                    println!("Target scope: {} of {} files", filtered.len(), all_file_ids.len());
+                }
+            }
+            filtered
+        }
+        None => all_file_ids.clone(),
+    };
+
+    if let Some(ref scope) = scope {
+        let before = file_ids.len();
+        file_ids.retain(|(_, path)| scope.is_file_in_scope(path));
         tracing::info!(
             "Analysis scope (base '{}'): {} of {} files",
             scope.base_ref(),
-            filtered.len(),
-            all_file_ids.len()
+            file_ids.len(),
+            before
         );
         if !quiet && !jsonl {
             println!(
                 "Analysis scope (base '{}'): {} of {} files",
                 scope.base_ref(),
-                filtered.len(),
-                all_file_ids.len()
+                file_ids.len(),
+                before
             );
         }
-        filtered
-    } else {
-        all_file_ids.clone()
-    };
+    }
 
     let source_root_id = base_db::SourceRootId(0);
     db.set_source_root(source_root_id, ide_host_core::build_source_root(&[]));
@@ -646,13 +783,29 @@ fn analyze_salsa(
     // the project is still analyzed instead of aborting the run.
     let unreadable =
         ide_host_core::register_files_disk_backed(&mut db, source_root_id, &all_file_ids);
-    let unreadable_errors: std::collections::HashMap<PathBuf, String> = unreadable
-        .into_iter()
-        .map(|(path, error)| {
-            let message = format!("failed to read BSL file {}: {error}", path.display());
-            (path, message)
-        })
+    let protected_binary_modules: std::collections::HashSet<PathBuf> = all_file_ids
+        .iter()
+        .filter(|(file_id, _)| db.file_is_protected(*file_id))
+        .map(|(_, path)| path.clone())
         .collect();
+    let mut unreadable_errors = std::collections::HashMap::new();
+    for (path, error) in unreadable {
+        if protected_binary_modules.contains(&path) {
+            tracing::debug!(path = %path.display(), "skipping password-protected binary BSL module");
+            continue;
+        }
+        let message = format!("failed to read BSL file {}: {error}", path.display());
+        unreadable_errors.insert(path, message);
+    }
+    let (all_file_ids, file_ids) = if protected_binary_modules.is_empty() {
+        (all_file_ids, file_ids)
+    } else {
+        let keep = |(_, path): &(FileId, PathBuf)| !protected_binary_modules.contains(path);
+        (
+            all_file_ids.into_iter().filter(keep).collect(),
+            file_ids.into_iter().filter(keep).collect(),
+        )
+    };
     for (_, path) in &file_ids {
         if let Some(message) = unreadable_errors.get(path) {
             eprintln!("warning: {message}");
@@ -665,6 +818,15 @@ fn analyze_salsa(
 
         Arc::new(db.source_root_input(source_root_id).root(&db).file_set().clone())
     };
+    let has_nfd_paths = file_set_arc.has_non_nfc_paths()
+        || db
+            .try_source_root_input(base_db::METADATA_SOURCE_ROOT)
+            .is_some_and(|root| root.root(&db).file_set().has_non_nfc_paths());
+    if has_nfd_paths {
+        let notice = "project contains file or directory names in non-NFC Unicode (e.g. NFD on macOS APFS); names are matched in NFC while preserving on-disk paths";
+        tracing::warn!("{notice}");
+        eprintln!("warning: {notice}");
+    }
     ide::warm_batch_config_roots(&db, &file_ids);
 
     tracing::info!(
@@ -794,11 +956,22 @@ fn analyze_salsa(
     // its per-file work spreads over the pool. The candidates' trees fit the interactive
     // parse window, so only a deep trim drops them before the first chunk grows its own
     // working set.
-    let prime_bindings = config.any_enabled(ide::FOREIGN_HANDLER_BINDINGS_READERS);
-    let prime_notify_module_names = config.any_enabled(&[ide::DiagnosticCode::UnusedParameters]);
+    let has_form_target = file_ids.iter().any(|(_, path)| {
+        metadata::get_module_type_from_uri(&path.to_string_lossy())
+            == Some(bsl_metadata::ModuleType::FormModule)
+    });
+    let has_common_module_target = file_ids.iter().any(|(_, path)| {
+        metadata::get_module_type_from_uri(&path.to_string_lossy())
+            == Some(bsl_metadata::ModuleType::CommonModule)
+    });
+    let prime_bindings =
+        has_form_target && config.any_enabled(ide::FOREIGN_HANDLER_BINDINGS_READERS);
+    let prime_notify_module_names =
+        has_common_module_target && config.any_enabled(&[ide::DiagnosticCode::UnusedParameters]);
     // A panic here (a file changed under the run) resurfaces in the chunk, where the
     // asking file's own boundary reports it, as it would without the warm-up.
-    if (prime_bindings || prime_notify_module_names)
+    if !file_ids.is_empty()
+        && (prime_bindings || prime_notify_module_names)
         && catch_unwind(AssertUnwindSafe(|| {
             if prime_bindings {
                 db.prime_foreign_handler_bindings(source_root_id);
@@ -1056,7 +1229,7 @@ fn analyze_salsa(
         // understates the working set by an order of magnitude.
         if report_mem && chunk_idx + 1 == num_chunks {
             bsl_analyzer::mem_report::print_salsa_memory_report(
-                &db,
+                &mut db,
                 "PEAK (last chunk, pre-eviction)",
             );
             bsl_analyzer::mem_report::print_salsa_event_report(
@@ -1101,7 +1274,7 @@ fn analyze_salsa(
     }
 
     if report_mem {
-        bsl_analyzer::mem_report::print_salsa_memory_report(&db, "TROUGH (post-eviction)");
+        bsl_analyzer::mem_report::print_salsa_memory_report(&mut db, "TROUGH (post-eviction)");
         bsl_analyzer::mem_report::print_salsa_event_report(&db, "TROUGH (post-eviction)");
         // No per-key report here: eviction runs no new queries, so the hot keys are
         // identical to PEAK's, and the per-key decode is meaningful only at the peak
@@ -1153,10 +1326,12 @@ fn analyze_salsa(
         }
     }
 
+    let scope_active = scope.is_some() || narrowed_by_target;
+
     let baseline_summary = if baseline_command.is_none() {
         let presentation_filter = scope_args.incremental || only_diagnostic.is_some();
         let full = analysis_is_full(
-            scope.is_some(),
+            scope_active,
             scope_args.incremental,
             only_diagnostic.is_some(),
             author_filter.is_some(),
@@ -1166,23 +1341,23 @@ fn analyze_salsa(
         let coverage = if full {
             ide::diagnostics_baseline::DiagnosticsBaselineCoverage::Full
         } else {
-            let completed_files =
-                if scope.is_some() || author_filter.is_some() || presentation_filter {
-                    std::collections::BTreeSet::new()
-                } else {
-                    file_ids
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| {
-                            errors_list[*index].is_none()
-                                && completeness_list[*index]
-                                    .as_ref()
-                                    .is_none_or(|result| result.incomplete_reason().is_none())
-                        })
-                        .filter_map(|(_, (_, path))| path.strip_prefix(&source_dir).ok())
-                        .map(|path| path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
-                        .collect()
-                };
+            let completed_files = if scope_active || author_filter.is_some() || presentation_filter
+            {
+                std::collections::BTreeSet::new()
+            } else {
+                file_ids
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        errors_list[*index].is_none()
+                            && completeness_list[*index]
+                                .as_ref()
+                                .is_none_or(|result| result.incomplete_reason().is_none())
+                    })
+                    .filter_map(|(_, (_, path))| path.strip_prefix(&source_dir).ok())
+                    .map(|path| path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
+                    .collect()
+            };
             ide::diagnostics_baseline::DiagnosticsBaselineCoverage::Partial { completed_files }
         };
         let all_project_files = file_ids
@@ -1191,7 +1366,7 @@ fn analyze_salsa(
             .map(|path| path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/"))
             .collect();
         let can_prove_partition_completion =
-            scope.is_none() && !presentation_filter && author_filter.is_none();
+            !scope_active && !presentation_filter && author_filter.is_none();
         Some(super::diagnostics_baseline::classify_files_with_loaded(
             &project,
             &mut file_analyses,
@@ -1358,7 +1533,7 @@ fn analyze_salsa(
             unreadable: !unreadable_errors.is_empty(),
             cancelled: false,
             truncated: false,
-            out_of_scope: scope.is_some(),
+            out_of_scope: scope_active,
             stale: false,
             reload_incomplete: false,
             selected_diagnostic: only_diagnostic.is_some(),
@@ -1558,5 +1733,17 @@ mod analyze_walk_tests {
         assert_eq!(files.len(), 2, "{files:?}");
         assert!(files.iter().all(|path| !path.starts_with(root.join(".tmp"))));
         assert!(files.iter().any(|path| path.ends_with(".tmp2/Visible.bsl")));
+    }
+
+    #[test]
+    fn resolve_analysis_workers_prefers_cli_then_config_then_env_then_platform_default() {
+        assert_eq!(super::resolve_analysis_workers(Some(3), Some(5), Some(2), Some(4)), Some(3));
+        assert_eq!(super::resolve_analysis_workers(None, Some(5), Some(2), Some(4)), Some(5));
+        assert_eq!(super::resolve_analysis_workers(Some(0), Some(5), Some(2), Some(4)), Some(5));
+        assert_eq!(super::resolve_analysis_workers(None, Some(0), Some(2), Some(4)), None);
+        assert_eq!(super::resolve_analysis_workers(None, None, Some(1), Some(4)), None);
+        assert_eq!(super::resolve_analysis_workers(None, Some(0), None, Some(4)), Some(4));
+        assert_eq!(super::resolve_analysis_workers(None, None, None, Some(4)), Some(4));
+        assert_eq!(super::resolve_analysis_workers(None, None, None, None), None);
     }
 }

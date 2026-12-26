@@ -830,6 +830,15 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         hir::executed_query_texts(&self.db, method_id).into()
     }
 
+    fn query_literal_flow_facts(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> Option<std::sync::Arc<rustc_hash::FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>>
+    {
+        ide_db::SalsaProvider::new(&self.db, None).query_literal_flow_facts(file_id, owner)
+    }
+
     fn arg_diagnostics_of(
         &self,
         file_id: vfs::FileId,
@@ -1512,7 +1521,10 @@ pub(crate) fn check_cfe_at_with_db(
 
 /// [`check_cfe_at_with_db`], with `db_setup` run on the fresh database before any
 /// file is loaded — for project-level inputs such as `min_platform_version`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "each argument is an independent project-level input the callers vary"
+)]
 pub(crate) fn check_cfe_at_with_db_setup(
     caller_relative: &str,
     source: &str,

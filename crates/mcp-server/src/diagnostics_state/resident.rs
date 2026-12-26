@@ -88,7 +88,7 @@ fn retire_registration(
 /// indistinguishable from one that never left — and the short path would leave it
 /// with an id no `path_for_file` can resolve. Every step is idempotent, so paying the
 /// whole sequence costs nothing but is safe on the case that cannot be detected.
-pub(super) type HoleRetry = (Vec<(String, Option<u64>)>, Vec<String>, bool);
+pub(super) type HoleRetry = (Vec<(String, Option<u64>)>, Vec<String>, Vec<(String, u64)>, bool);
 
 pub(super) fn retry_resident_holes(
     resident: &mut DiagnosticsResident,
@@ -120,6 +120,8 @@ pub(super) fn retry_resident_holes(
 
     enum HoleProbe {
         Healed { key: String, text: String, fp: u64 },
+        AdmitProtected { key: String, fp: u64 },
+        Reclassified { key: String, protected: bool, fp: u64 },
         Vanished { key: String, origin: HoleOrigin },
     }
     // Preflight every read without waiting for a pause: a pause beginning between the
@@ -135,11 +137,35 @@ pub(super) fn retry_resident_holes(
                 if origin == HoleOrigin::Pending && !config_is_current {
                     continue;
                 }
-                let Ok(text) = String::from_utf8(bytes) else { continue };
-                let fp = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                probes.push(HoleProbe::Healed { key, text, fp });
+                match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        let fp = crate::graph::scan::fingerprint_of_read(path, text.as_bytes());
+                        probes.push(HoleProbe::Healed { key, text, fp });
+                    }
+                    Err(utf8_err) => {
+                        let raw = utf8_err.as_bytes();
+                        let protected = bsl_metadata::source_layout::is_protected_module_bytes(raw);
+                        let fp = crate::graph::scan::fingerprint_of_read(path, raw);
+                        if origin == HoleOrigin::Pending {
+                            if protected {
+                                probes.push(HoleProbe::AdmitProtected { key, fp });
+                            }
+                        } else if let Some(fid) = resident
+                            .vfs
+                            .with_write(|vfs| vfs.file_id(&VfsPath::new(PathBuf::from(&key))))
+                        {
+                            if base_db::SourceDatabase::file_is_protected(
+                                resident.db.database(),
+                                fid,
+                            ) != protected
+                            {
+                                probes.push(HoleProbe::Reclassified { key, protected, fp });
+                            }
+                        }
+                    }
+                }
             }
-            Ok(None) => return (Vec::new(), Vec::new(), false),
+            Ok(None) => return (Vec::new(), Vec::new(), Vec::new(), false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 probes.push(HoleProbe::Vanished { key, origin });
             }
@@ -147,6 +173,7 @@ pub(super) fn retry_resident_holes(
         }
     }
 
+    let mut reclassified = Vec::new();
     let effects = {
         let vfs = &resident.vfs;
         let db = &mut resident.db;
@@ -177,6 +204,33 @@ pub(super) fn retry_resident_holes(
                         source: Some(BatchTextSource::DiskOwned(text)),
                     });
                 }
+                HoleProbe::AdmitProtected { key, fp } => {
+                    let vfs_path = VfsPath::new(PathBuf::from(&key));
+                    let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+                    by_path.remove(&key);
+                    holes.insert(key.clone(), HoleOrigin::Admitted);
+                    reclassified.push((key, fp));
+                    return Some(SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(BatchTextSource::ProtectedBinary),
+                    });
+                }
+                HoleProbe::Reclassified { key, protected, fp } => {
+                    let vfs_path = VfsPath::new(PathBuf::from(&key));
+                    if let Some(file_id) = vfs.with_write(|vfs| vfs.file_id(&vfs_path)) {
+                        reclassified.push((key, fp));
+                        return Some(SourceBatchChange::Upsert {
+                            file_id,
+                            path: vfs_path,
+                            source: Some(if protected {
+                                BatchTextSource::ProtectedBinary
+                            } else {
+                                BatchTextSource::Unreadable
+                            }),
+                        });
+                    }
+                }
             }
         });
         apply_source_batch(db.database_mut(), crate::graph::input::GRAPH_SOURCE_ROOT, changes)
@@ -191,6 +245,7 @@ pub(super) fn retry_resident_holes(
         .iter()
         .map(|(key, _)| key)
         .chain(&vanished)
+        .chain(reclassified.iter().map(|(key, _)| key))
         .map(PathBuf::from)
         .filter(|p| project_model::is_substrate_listed_body_path(p))
         .collect();
@@ -201,9 +256,10 @@ pub(super) fn retry_resident_holes(
     let mut paths = effects.affected_paths;
     paths.extend(healed.iter().map(|(key, _)| PathBuf::from(key)));
     paths.extend(vanished.iter().map(PathBuf::from));
+    paths.extend(reclassified.iter().map(|(key, _)| PathBuf::from(key)));
     resident.db.publish_change(effects.changed_file_ids, paths, false);
 
-    (healed, vanished, metadata_refreshed)
+    (healed, vanished, reclassified, metadata_refreshed)
 }
 
 /// Whether a hole's path was already admitted into the resident that owns it.
@@ -416,6 +472,10 @@ impl DiagnosticsResident {
         self.db.analysis()
     }
 
+    pub(super) fn disk_missing_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        base_db::SourceDatabase::disk_missing_counter(self.db.analysis().database())
+    }
+
     /// Run `f` while `file_id` reads as `text`, and put the file back afterwards.
     ///
     /// The text is an in-memory overlay on the master handle: nothing touches the disk,
@@ -465,6 +525,11 @@ impl DiagnosticsResident {
     #[cfg(test)]
     pub(crate) fn db(&self) -> &RootDatabaseImpl {
         &self.db
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_mut(&mut self) -> &mut RootDatabaseImpl {
+        &mut self.db
     }
 
     /// Every served file, with the absolute path it was indexed under.
@@ -840,6 +905,16 @@ impl DiagnosticsResident {
         files: &[FileId],
         job: impl Fn(&Analysis, FileId) -> T,
     ) -> Vec<T> {
+        self.walk_files_in_chunks_with_probe(cancel, files, job, |_| {})
+    }
+
+    fn walk_files_in_chunks_with_probe<T>(
+        &mut self,
+        cancel: &RequestCancel,
+        files: &[FileId],
+        job: impl Fn(&Analysis, FileId) -> T,
+        mut before_trim: impl FnMut(&mut RootDatabaseImpl),
+    ) -> Vec<T> {
         let weighed: Vec<(FileId, u64)> = {
             let path_of: HashMap<FileId, &str> =
                 self.by_path.iter().map(|(path, id)| (*id, path.as_str())).collect();
@@ -863,6 +938,7 @@ impl DiagnosticsResident {
                     out.push(job(analysis, *file_id));
                 }
             });
+            before_trim(&mut self.db);
             self.trim_between_chunks();
             if multi_chunk {
                 profile::purge_allocator();
@@ -1546,11 +1622,16 @@ const SWEEP_THREAD_PREFIX: &str = "bsl-diag-fanout-";
 /// Named so a test can tell a dedicated worker from a shared one, and so a stack in a
 /// report names the pool that owns the frame. Sized BELOW the core count: the sweep is a
 /// batch job and must leave a core for the interactive requests it runs beside.
+/// Stack reservation for diagnostics fan-out workers; virtual headroom so deep AST/type
+/// walks on a workspace sweep do not abort on the default 2 MiB stack (#1174).
+const SWEEP_STACK_BYTES: usize = 16 * 1024 * 1024;
+
 fn build_sweep_pool() -> rayon::ThreadPool {
     let threads =
         std::thread::available_parallelism().map(|n| n.get().saturating_sub(1).max(1)).unwrap_or(1);
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
+        .stack_size(SWEEP_STACK_BYTES)
         .thread_name(|i| format!("{SWEEP_THREAD_PREFIX}{i}"))
         .build()
         .expect("a rayon pool with an explicit thread count")
@@ -1570,7 +1651,7 @@ fn build_sweep_pool() -> rayon::ThreadPool {
 #[cfg(test)]
 pub(super) mod sweep_probe {
     use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::ThreadId;
 
     #[derive(Default, Clone)]
@@ -1591,9 +1672,12 @@ pub(super) mod sweep_probe {
         deep_trims: Vec<usize>,
         /// Run once, when the build of the fold asks about its first file: the only
         /// point at which a test can act between the start of the build and its
-        /// per-file work.
-        at_fold_file: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        /// per-file work. The lock is held while the action runs, see
+        /// [`fold_file_asked`].
+        at_fold_file: Option<Arc<Mutex<Option<FoldFileAction>>>>,
     }
+
+    type FoldFileAction = Box<dyn FnOnce() + Send>;
 
     fn observed() -> &'static Mutex<HashMap<ThreadId, Observed>> {
         static OBSERVED: OnceLock<Mutex<HashMap<ThreadId, Observed>>> = OnceLock::new();
@@ -1627,9 +1711,16 @@ pub(super) mod sweep_probe {
 
     /// Called where the build of the fold asks whether to go on to its next file — on a
     /// pool worker, which has to be told which sweep it belongs to.
+    ///
+    /// The workers ask at the same time, and only one of them runs the action. The others
+    /// wait here until it is over: let through, they would get the answer from before the
+    /// action and read their files, as if the test had acted after the per-file work.
     pub(super) fn fold_file_asked(origin: ThreadId) {
-        let action = with_entry(origin, |entry| entry.at_fold_file.take());
-        if let Some(action) = action {
+        let Some(slot) = with_entry(origin, |entry| entry.at_fold_file.clone()) else {
+            return;
+        };
+        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(action) = slot.take() {
             action();
         }
     }
@@ -1667,8 +1758,11 @@ pub(super) mod sweep_probe {
             with_entry(self.origin, |entry| entry.deep_trims.clone())
         }
 
-        pub(crate) fn at_fold_file(&self, action: impl Fn() + Send + Sync + 'static) {
-            with_entry(self.origin, |entry| entry.at_fold_file = Some(std::sync::Arc::new(action)));
+        pub(crate) fn at_fold_file(&self, action: impl FnOnce() + Send + 'static) {
+            let action: FoldFileAction = Box::new(action);
+            with_entry(self.origin, |entry| {
+                entry.at_fold_file = Some(Arc::new(Mutex::new(Some(action))));
+            });
         }
     }
 
@@ -1778,18 +1872,6 @@ fn batch_needs_rebuild(
     })
 }
 
-fn read_disk_text_unless_paused_aliased(
-    canonical: &Path,
-    walked: &Path,
-) -> std::io::Result<Option<String>> {
-    match stdx::read_gate::read_unless_paused_aliased(canonical, walked)? {
-        Some(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
-        None => Ok(None),
-    }
-}
-
 /// Outcome of reconciling one drift batch into the resident.
 #[derive(Debug, PartialEq)]
 pub(super) enum ApplyResidentOutcome {
@@ -1803,10 +1885,11 @@ pub(super) enum ApplyResidentOutcome {
 
 enum PreparedFile {
     Add { path: String, revision: u64 },
+    AddProtected { path: String },
     AddHole { path: String },
     Remove { path: String },
-    Modify { path: String, file_id: FileId, revision: u64 },
-    ModifyUnreadable { path: String, file_id: FileId },
+    Modify { path: String, disk_path: PathBuf, file_id: FileId, revision: u64 },
+    ModifyUnreadable { path: String, disk_path: PathBuf, file_id: FileId, protected: bool },
 }
 
 /// Apply drifted XML metadata + modified BSL bodies to the resident under an
@@ -1866,6 +1949,15 @@ pub(super) fn apply_resident_changes(
             }
         }
     }
+    let disk_path_for = |path: &str| -> PathBuf {
+        resident
+            .by_path
+            .get(path)
+            .map(|&file_id| {
+                resident.vfs.with_write(|vfs| vfs.file_path(file_id).as_path().to_path_buf())
+            })
+            .unwrap_or_else(|| PathBuf::from(path))
+    };
     let paused = |path: &Path| {
         stdx::read_gate::is_paused(path)
             || path.to_str().is_some_and(|key| {
@@ -1877,7 +1969,8 @@ pub(super) fn apply_resident_changes(
     if stdx::read_gate::is_paused(resident.workspace_root())
         || config_tree_paused()
         || xml_paths.iter().any(|path| paused(path))
-        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
+        || added_bsl.iter().any(|path| paused(Path::new(path)))
+        || modified_bsl.iter().any(|path| paused(&disk_path_for(path)))
     {
         return ApplyResidentOutcome::Deferred;
     }
@@ -1894,17 +1987,32 @@ pub(super) fn apply_resident_changes(
         let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
         // Read BEFORE interning: a pending unreadable path has no FileId or FileSet entry, and
         // its next attempt still passes the admission gate.
-        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
-            Ok(Some(text)) => {
-                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                if fp_of(path) != Some(applied) {
-                    read_past_scan.push((path.clone(), Some(applied)));
+        match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+            Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    let applied =
+                        crate::graph::scan::fingerprint_of_read(Path::new(path), text.as_bytes());
+                    if fp_of(path) != Some(applied) {
+                        read_past_scan.push((path.clone(), Some(applied)));
+                    }
+                    prepared.push(PreparedFile::Add {
+                        path: path.clone(),
+                        revision: base_db::content_revision(&text),
+                    });
                 }
-                prepared.push(PreparedFile::Add {
-                    path: path.clone(),
-                    revision: base_db::content_revision(&text),
-                });
-            }
+                Err(utf8_err) => {
+                    let raw = utf8_err.as_bytes();
+                    let applied = crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
+                    if fp_of(path) != Some(applied) {
+                        read_past_scan.push((path.clone(), Some(applied)));
+                    }
+                    if bsl_metadata::source_layout::is_protected_module_bytes(raw) {
+                        prepared.push(PreparedFile::AddProtected { path: path.clone() });
+                    } else {
+                        prepared.push(PreparedFile::AddHole { path: path.clone() });
+                    }
+                }
+            },
             Ok(None) => return ApplyResidentOutcome::Deferred,
             Err(_) => prepared.push(PreparedFile::AddHole { path: path.clone() }),
         }
@@ -1917,27 +2025,142 @@ pub(super) fn apply_resident_changes(
         if stats.get(path).copied() == Some(fp) {
             continue;
         }
-        let Some(&file_id) = resident.by_path.get(path) else {
-            // `batch_needs_rebuild` admitted only bodies this batch or the resident holds, so
-            // a body missing from `by_path` is a hole.
-            assert!(resident.holes.contains_key(path), "batch preflight admitted an unknown path");
-            continue;
-        };
-        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
-        match read_disk_text_unless_paused_aliased(Path::new(path), walked) {
-            Ok(Some(text)) => {
-                let applied = crate::graph::scan::fingerprint_of_bytes(text.as_bytes());
-                if applied != fp {
-                    read_past_scan.push((path.clone(), Some(applied)));
+        if let Some(&file_id) = resident.by_path.get(path) {
+            let disk_path =
+                resident.vfs.with_write(|vfs| vfs.file_path(file_id).as_path().to_path_buf());
+            let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(&disk_path);
+            match stdx::read_gate::read_unless_paused_aliased(&disk_path, walked) {
+                Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        let applied =
+                            crate::graph::scan::fingerprint_of_read(&disk_path, text.as_bytes());
+                        if applied != fp {
+                            read_past_scan.push((path.clone(), Some(applied)));
+                        }
+                        prepared.push(PreparedFile::Modify {
+                            path: path.clone(),
+                            disk_path,
+                            file_id,
+                            revision: base_db::content_revision(&text),
+                        });
+                    }
+                    Err(utf8_err) => {
+                        let raw = utf8_err.as_bytes();
+                        let applied = crate::graph::scan::fingerprint_of_read(&disk_path, raw);
+                        if applied != fp {
+                            read_past_scan.push((path.clone(), Some(applied)));
+                        }
+                        let protected = bsl_metadata::source_layout::is_protected_module_bytes(raw);
+                        prepared.push(PreparedFile::ModifyUnreadable {
+                            path: path.clone(),
+                            disk_path,
+                            file_id,
+                            protected,
+                        });
+                    }
+                },
+                Ok(None) => return ApplyResidentOutcome::Deferred,
+                Err(_) => {
+                    prepared.push(PreparedFile::ModifyUnreadable {
+                        path: path.clone(),
+                        disk_path,
+                        file_id,
+                        protected: false,
+                    });
                 }
-                prepared.push(PreparedFile::Modify {
-                    path: path.clone(),
-                    file_id,
-                    revision: base_db::content_revision(&text),
-                });
             }
-            Ok(None) => return ApplyResidentOutcome::Deferred,
-            Err(_) => prepared.push(PreparedFile::ModifyUnreadable { path: path.clone(), file_id }),
+            continue;
+        }
+        let walked = all_aliases.get(path).map(PathBuf::as_path).unwrap_or(Path::new(path));
+        // `batch_needs_rebuild` admitted only bodies this batch or the resident holds, so
+        // a body missing from `by_path` is a hole. Respect `HoleOrigin`: only `Admitted`
+        // holes reuse their VFS FileId; `Pending` holes must be freshly admitted on heal
+        // or V8 protection without trusting any stale pre-delete VFS entry.
+        let origin = *resident.holes.get(path).expect("batch preflight admitted an unknown path");
+        match origin {
+            HoleOrigin::Admitted => {
+                let Some(file_id) =
+                    resident.vfs.with_write(|vfs| vfs.file_id(&VfsPath::new(PathBuf::from(path))))
+                else {
+                    continue;
+                };
+                match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+                    Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            let applied = crate::graph::scan::fingerprint_of_read(
+                                Path::new(path),
+                                text.as_bytes(),
+                            );
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            prepared.push(PreparedFile::Modify {
+                                path: path.clone(),
+                                disk_path: PathBuf::from(path),
+                                file_id,
+                                revision: base_db::content_revision(&text),
+                            });
+                        }
+                        Err(utf8_err) => {
+                            let raw = utf8_err.as_bytes();
+                            let applied =
+                                crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            let protected =
+                                bsl_metadata::source_layout::is_protected_module_bytes(raw);
+                            prepared.push(PreparedFile::ModifyUnreadable {
+                                path: path.clone(),
+                                disk_path: PathBuf::from(path),
+                                file_id,
+                                protected,
+                            });
+                        }
+                    },
+                    Ok(None) => return ApplyResidentOutcome::Deferred,
+                    Err(_) => {
+                        prepared.push(PreparedFile::ModifyUnreadable {
+                            path: path.clone(),
+                            disk_path: PathBuf::from(path),
+                            file_id,
+                            protected: false,
+                        });
+                    }
+                }
+            }
+            HoleOrigin::Pending => {
+                match stdx::read_gate::read_unless_paused_aliased(Path::new(path), walked) {
+                    Ok(Some(bytes)) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            let applied = crate::graph::scan::fingerprint_of_read(
+                                Path::new(path),
+                                text.as_bytes(),
+                            );
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            prepared.push(PreparedFile::Add {
+                                path: path.clone(),
+                                revision: base_db::content_revision(&text),
+                            });
+                        }
+                        Err(utf8_err) => {
+                            let raw = utf8_err.as_bytes();
+                            let applied =
+                                crate::graph::scan::fingerprint_of_read(Path::new(path), raw);
+                            if applied != fp {
+                                read_past_scan.push((path.clone(), Some(applied)));
+                            }
+                            if bsl_metadata::source_layout::is_protected_module_bytes(raw) {
+                                prepared.push(PreparedFile::AddProtected { path: path.clone() });
+                            }
+                        }
+                    },
+                    Ok(None) => return ApplyResidentOutcome::Deferred,
+                    Err(_) => {}
+                }
+            }
         }
     }
     // The reads above can take time; a pause that began after the last one must still
@@ -1945,7 +2168,8 @@ pub(super) fn apply_resident_changes(
     if stdx::read_gate::is_paused(resident.workspace_root())
         || config_tree_paused()
         || xml_paths.iter().any(|path| paused(path))
-        || added_bsl.iter().chain(modified_bsl).any(|path| paused(Path::new(path)))
+        || added_bsl.iter().any(|path| paused(Path::new(path)))
+        || modified_bsl.iter().any(|path| paused(&disk_path_for(path)))
     {
         return ApplyResidentOutcome::Deferred;
     }
@@ -1970,11 +2194,32 @@ pub(super) fn apply_resident_changes(
                     // cannot displace another id.
                     let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
                     by_path.insert(path.clone(), file_id);
-                    holes.remove(path.as_str());
+                    if holes.remove(path.as_str()).is_some() {
+                        moved = true;
+                        changed_membership_paths.push(PathBuf::from(&path));
+                    }
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
                         path: vfs_path,
                         source: Some(BatchTextSource::DiskRevision(revision)),
+                    });
+                }
+                PreparedFile::AddProtected { path } => {
+                    let vfs_path = VfsPath::new(path.clone());
+                    let file_id = vfs.with_write(|vfs| vfs.alloc_file_id(vfs_path.clone()));
+                    by_path.remove(&path);
+                    let newly_admitted = !matches!(
+                        holes.insert(path.clone(), HoleOrigin::Admitted),
+                        Some(HoleOrigin::Admitted)
+                    );
+                    moved |= newly_admitted;
+                    if newly_admitted {
+                        changed_membership_paths.push(PathBuf::from(&path));
+                    }
+                    source_changes.push(SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(BatchTextSource::ProtectedBinary),
                     });
                 }
                 PreparedFile::AddHole { path } => {
@@ -2005,23 +2250,31 @@ pub(super) fn apply_resident_changes(
                         source_changes.push(SourceBatchChange::Remove { file_id });
                     }
                 }
-                PreparedFile::Modify { path, file_id, revision } => {
+                PreparedFile::Modify { path, disk_path, file_id, revision } => {
+                    if holes.remove(&path).is_some() {
+                        by_path.insert(path.clone(), file_id);
+                        changed_membership_paths.push(disk_path.clone());
+                    }
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
-                        path: VfsPath::new(PathBuf::from(path)),
+                        path: VfsPath::new(disk_path),
                         source: Some(BatchTextSource::DiskRevision(revision)),
                     });
                 }
-                PreparedFile::ModifyUnreadable { path, file_id } => {
+                PreparedFile::ModifyUnreadable { path, disk_path, file_id, protected } => {
                     // Keep the FileSet registration but mark the body unreadable; this
                     // preserves the admitted module identity during retries.
                     by_path.remove(&path);
                     holes.insert(path.clone(), HoleOrigin::Admitted);
-                    became_holes.push(PathBuf::from(&path));
+                    became_holes.push(disk_path.clone());
                     source_changes.push(SourceBatchChange::Upsert {
                         file_id,
-                        path: VfsPath::new(PathBuf::from(path)),
-                        source: Some(BatchTextSource::Unreadable),
+                        path: VfsPath::new(disk_path),
+                        source: Some(if protected {
+                            BatchTextSource::ProtectedBinary
+                        } else {
+                            BatchTextSource::Unreadable
+                        }),
                     });
                 }
             }
@@ -2046,6 +2299,7 @@ pub(super) fn apply_resident_changes(
         .iter()
         .chain(removed_bsl)
         .map(PathBuf::from)
+        .chain(changed_membership_paths.iter().cloned())
         .filter(|p| project_model::is_substrate_listed_body_path(p))
         .filter(|p| config_roots.iter().any(|(_, root)| p.starts_with(root)))
         .filter(|p| changed_source_paths.contains(p))
@@ -2389,9 +2643,9 @@ mod tests {
         // The memo of one file's share of the fold, kept for the files that bind a handler.
         const FILE_BINDINGS: &str = "[hir_def::call_graph::ForeignHandlerBinding]";
         let file_shares = |state: &DiagnosticsState| {
-            let shares = state.read(|resident, _| {
+            let shares = state.read_mut(|resident, _| {
                 resident
-                    .db()
+                    .db_mut()
                     .memory_report()
                     .into_iter()
                     .filter(|(name, ..)| name.contains(FILE_BINDINGS))
@@ -3934,9 +4188,9 @@ mod trim_tests {
 
     /// Live memos of the ingredient whose output type name contains `output`: salsa
     /// names an ingredient's row by its output type, not by the query.
-    fn memos(resident: &DiagnosticsResident, output: &str) -> usize {
+    fn memos(resident: &mut DiagnosticsResident, output: &str) -> usize {
         resident
-            .db()
+            .db_mut()
             .memory_report()
             .into_iter()
             .filter(|(name, ..)| name.contains(output))
@@ -3946,13 +4200,12 @@ mod trim_tests {
 
     /// Heap bytes the resident's syntax trees hold. Eviction drops a memo's value and
     /// keeps its slot, so the live count never moves; the trees' heap does.
-    fn syntax_tree_bytes(resident: &DiagnosticsResident) -> usize {
-        heap_bytes(resident.db(), "syntax::Parse<")
+    fn syntax_tree_bytes(resident: &mut DiagnosticsResident) -> usize {
+        heap_bytes(resident.db_mut(), "syntax::Parse<")
     }
 
-    /// Heap bytes the memos of the ingredient named by `output` hold, read through any
-    /// handle: a clone shares the storage the report walks.
-    fn heap_bytes(db: &ide::RootDatabaseImpl, output: &str) -> usize {
+    /// Heap bytes the memos of the ingredient named by `output` hold.
+    fn heap_bytes(db: &mut ide::RootDatabaseImpl, output: &str) -> usize {
         db.memory_report()
             .into_iter()
             .filter(|(name, ..)| name.contains(output))
@@ -3990,10 +4243,9 @@ mod trim_tests {
                 file_id.map(|file_id| analysis.diagnostics(file_id, &config).len())
             });
         }
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
-            }));
+        let before = ready(state.read_mut(|resident, _| {
+            (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
+        }));
         assert_eq!(before.0, MODULES, "the control: every module was parsed");
         assert!(before.1 > 0, "the control: the trees hold heap");
 
@@ -4022,10 +4274,9 @@ mod trim_tests {
         workspace_with_modules(dir.path());
         let state = ready_state(dir.path());
 
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
-            }));
+        let before = ready(state.read_mut(|resident, _| {
+            (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
+        }));
         assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
 
         let after = ready(state.read_mut(|resident, _| {
@@ -4054,10 +4305,9 @@ mod trim_tests {
         workspace_with_modules(dir.path());
         let state = joined_state(dir.path());
 
-        let before =
-            ready(state.read(|resident, _| {
-                (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
-            }));
+        let before = ready(state.read_mut(|resident, _| {
+            (memos(resident, "ItemTree>"), memos(resident, "FileNameUsage>"))
+        }));
         assert_eq!(before, (0, 0), "the control: a fresh resident holds neither index");
 
         let after = ready(state.read_mut(|resident, _| {
@@ -4091,7 +4341,7 @@ mod trim_tests {
 
         // The control: one unchunked warm-up inside one read holds every tree.
         let state = joined_state(dir.path());
-        let (all, bytes_all) = ready(state.read(|resident, _| {
+        let (all, bytes_all) = ready(state.read_mut(|resident, _| {
             let all = module_ids(resident, dir.path(), WIDE);
             resident.analysis().warm_module_members(&all);
             (memos(resident, "syntax::Parse<"), syntax_tree_bytes(resident))
@@ -4239,13 +4489,13 @@ mod trim_tests {
         }))
     }
 
-    /// The chunked walk's three steps on one resident, with `sample` taken on the walk's
-    /// own handle after every file.
+    /// The chunked walk's three steps on one resident, with `sample` taken right after
+    /// each chunk's handle drops and before the inter-chunk trim.
     fn chunked_walk<T>(
         resident: &mut DiagnosticsResident,
         cancel: &RequestCancel,
         request: &ide::ReferencesRequest,
-        sample: impl Fn(&ide::RootDatabaseImpl) -> T,
+        mut sample: impl FnMut(&mut ide::RootDatabaseImpl) -> T,
     ) -> (ide::ReferencesResult, Vec<T>) {
         let ide::Anchored::Walk(walk) = resident.with_request_handle(cancel, |_, analysis| {
             ide::anchor_references(analysis.database(), request, &[])
@@ -4253,11 +4503,15 @@ mod trim_tests {
             panic!("the declared name anchors a walk");
         };
         let scanned = walk.scanned().to_vec();
-        let walked = resident.walk_files_in_chunks(cancel, &scanned, |analysis, file_id| {
-            let db = analysis.database();
-            (ide::walk_reference_file(db, file_id, walk.symbol(), request), sample(db))
-        });
-        let (per_file, samples): (Vec<_>, Vec<T>) = walked.into_iter().unzip();
+        let mut samples = Vec::new();
+        let per_file = resident.walk_files_in_chunks_with_probe(
+            cancel,
+            &scanned,
+            |analysis, file_id| {
+                ide::walk_reference_file(analysis.database(), file_id, walk.symbol(), request)
+            },
+            |db| samples.push(sample(db)),
+        );
         let result = resident.with_request_handle(cancel, |_, analysis| {
             ide::finish_references(
                 analysis.database(),
@@ -4270,9 +4524,9 @@ mod trim_tests {
 
     /// Inside the chunked walk, never more than the interactive window plus one chunk of
     /// syntax trees is held, and the trim comes once per chunk, not oftener. Sampled
-    /// INSIDE the walk, after every file: the walk trims after its last chunk too, and a
-    /// reading taken after it could not tell a trim between chunks from one trim at the
-    /// end — or from one chunk.
+    /// at the end of every chunk before its trim: the walk trims after its last chunk
+    /// too, and a reading taken after it could not tell a trim between chunks from one
+    /// trim at the end — or from one chunk.
     #[test]
     #[cfg_attr(
         windows,
@@ -4290,11 +4544,11 @@ mod trim_tests {
         // The control: the serial walk inside one read holds every tree until the read
         // ends.
         let state = joined_state(dir.path());
-        let (scanned, parse_all) = ready(state.read(|resident, _| {
+        let (scanned, parse_all) = ready(state.read_mut(|resident, _| {
             let result = resident.analysis().attached(|analysis| {
                 ide::find_references_by_name(analysis.database(), &request, &[])
             });
-            (result.files_scanned, heap_bytes(resident.db(), "syntax::Parse<"))
+            (result.files_scanned, heap_bytes(resident.db_mut(), "syntax::Parse<"))
         }));
         assert_eq!(scanned, CANDIDATES, "the control: every caller and the declaration");
         assert!(parse_all > 0, "the control: the trees hold heap");
@@ -4310,7 +4564,7 @@ mod trim_tests {
             chunked_walk(resident, &cancel, &request, |db| heap_bytes(db, "syntax::Parse<"))
         }));
         assert_eq!(result.files_scanned, CANDIDATES);
-        assert_eq!(samples.len(), CANDIDATES, "one sample per file entered");
+        assert_eq!(samples.len(), CANDIDATES.div_ceil(CHUNK), "one pre-trim sample per chunk");
         let parse_peak = samples.iter().copied().max().unwrap();
         // The modules are alike, so the memos weigh alike: the peak stands at the end
         // of a chunk, when the window kept by the previous trim and the whole chunk are
@@ -4325,7 +4579,7 @@ mod trim_tests {
         // the request pays for them again. The peak alone cannot tell them apart — it
         // stands at the end of the first chunk, before any trim — but the end of the
         // second chunk holds the window the first trim kept plus that whole chunk.
-        let after_two_chunks = samples[2 * CHUNK - 1];
+        let after_two_chunks = samples[1];
         assert!(
             after_two_chunks >= parse_all * (PARSE_WINDOW + CHUNK - CHUNK / 10) / CANDIDATES,
             "the walk trims once per sweep chunk, on the interactive caps: \
@@ -4474,9 +4728,9 @@ mod trim_tests {
         let state = joined_state(dir.path());
         let (inferred, inference_all, inference_kept) = ready(state.read_mut(|resident, _| {
             let inferred = infer_all(resident);
-            let inference_all = heap_bytes(resident.db(), INFERENCE);
+            let inference_all = heap_bytes(resident.db_mut(), INFERENCE);
             resident.trim_between_chunks();
-            (inferred, inference_all, heap_bytes(resident.db(), INFERENCE))
+            (inferred, inference_all, heap_bytes(resident.db_mut(), INFERENCE))
         }));
         assert_eq!(inferred, METHODS, "the control: every method of the stand is inferred");
         assert!(inference_all > 0, "the control: the inference holds heap");
@@ -4489,11 +4743,11 @@ mod trim_tests {
         let (inference_swept, inference_again) = ready(state.read_mut(|resident, _| {
             infer_all(resident);
             resident.trim_swept();
-            let inference_swept = heap_bytes(resident.db(), INFERENCE);
+            let inference_swept = heap_bytes(resident.db_mut(), INFERENCE);
 
             infer_all(resident);
             resident.trim_between_chunks();
-            (inference_swept, heap_bytes(resident.db(), INFERENCE))
+            (inference_swept, heap_bytes(resident.db_mut(), INFERENCE))
         }));
         // The methods are alike, so their inference weighs alike — within one of slack.
         assert!(
@@ -4585,7 +4839,7 @@ mod trim_tests {
         let state = joined_state(dir.path());
         let params = callers_params();
 
-        let before = ready(state.read(|resident, _| memos(resident, "syntax::Parse<")));
+        let before = ready(state.read_mut(|resident, _| memos(resident, "syntax::Parse<")));
         let cancelled = RequestCancel::default();
         cancelled.cancel_all();
         let unwound = salsa::Cancelled::catch(AssertUnwindSafe(|| {
@@ -4598,7 +4852,7 @@ mod trim_tests {
             matches!(unwound, Err(salsa::Cancelled::Local)),
             "a pre-cancelled call unwinds with the request's own cancellation"
         );
-        let after = ready(state.read(|resident, _| memos(resident, "syntax::Parse<")));
+        let after = ready(state.read_mut(|resident, _| memos(resident, "syntax::Parse<")));
         assert_eq!(after, before, "a pre-cancelled walk memoises no syntax tree");
 
         let answer = ready(state.read_mut(|resident, _| {

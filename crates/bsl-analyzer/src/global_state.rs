@@ -429,11 +429,11 @@ pub struct GlobalState {
     /// Cached filter for colliding EDT BSL bodies, rebuilt on project load/reload
     /// and marker changes so per-keystroke LSP handlers do zero directory scans.
     pub(crate) colliding_edt_filter: Arc<project_model::source_set::CollidingEdtFilter>,
-    /// Snapshot of each source root's `(format, has_both_markers, is_extension)` at the last
-    /// project load, used to detect live marker switches (Designer <-> EDT <-> colliding or
-    /// main <-> extension) without reloading on ordinary edits to `Configuration.xml`/`.mdo`.
-    pub(crate) root_layout_signature:
-        Vec<(PathBuf, Option<bsl_metadata::SourceFormat>, bool, Option<bool>)>,
+    /// Snapshot of each source root's `(format, has_both_markers, is_extension)` and the
+    /// auto-discovered extension set at the last project load, used to detect live marker
+    /// switches (Designer <-> EDT <-> colliding, main <-> extension, or `PROJECT.PMF`
+    /// `Base-Project` edits) without reloading on ordinary metadata edits.
+    pub(crate) root_layout_signature: crate::workspace::RootLayoutSignature,
     /// Documents the client opened while `[source].exclude` covered their path. A path the
     /// client names is a path the user is looking at, so the buffer is analysed; the
     /// exclusion still keeps the directory out of the index, which never learns of the
@@ -670,6 +670,13 @@ pub struct GlobalState {
     pub(crate) pending_paused_watch_only: Vec<paths::AbsPathBuf>,
     /// A project-config reload (didSave, config-file change) deferred by a source pause.
     pub(crate) pending_paused_config_reload: bool,
+    /// Counts actual `reload_project_config` attempts (excluding deferred unreadable-root
+    /// skips) so `RescanRequired` can tell whether `prune_missing_closed_files` already
+    /// attempted a reload.
+    pub(crate) config_reload_attempts: u64,
+    /// A full workspace rescan requested by the VFS loader (e.g. after a watch recovered
+    /// from an unobserved window) that was deferred because a source pause covers the workspace.
+    pub(crate) pending_paused_rescan: bool,
     /// A shared-view config application skipped by a source pause.
     pub(crate) pending_paused_view_config: bool,
 
@@ -795,7 +802,7 @@ impl GlobalState {
             project: None,
             source_exclusions: Default::default(),
             colliding_edt_filter: Default::default(),
-            root_layout_signature: Vec::new(),
+            root_layout_signature: crate::workspace::RootLayoutSignature::default(),
             client_named_excluded: Default::default(),
             config_extends_paths: Vec::new(),
             diagnostics_baseline: Arc::new(
@@ -891,6 +898,8 @@ impl GlobalState {
             open_disk_existing: std::collections::HashSet::new(),
             pending_paused_watch_only: Vec::new(),
             pending_paused_config_reload: false,
+            config_reload_attempts: 0,
+            pending_paused_rescan: false,
             pending_paused_view_config: false,
             pending_paused_load_finish: None,
             pending_paused_metadata_rename_rescan: false,
@@ -2437,7 +2446,9 @@ mod vfs_race_tests {
                     loader::Entry::Directories(dirs) => {
                         dirs.include.iter().map(|p| p.to_string()).collect::<Vec<_>>()
                     }
-                    loader::Entry::Files(_) | loader::Entry::WatchOnlyFiles(_) => Vec::new(),
+                    loader::Entry::Files(_)
+                    | loader::Entry::WatchOnlyFiles(_)
+                    | loader::Entry::WatchOnlyDirs(_) => Vec::new(),
                 })
                 .collect()
         };

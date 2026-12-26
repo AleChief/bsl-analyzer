@@ -46,6 +46,8 @@ pub(crate) struct ProjectSnapshot {
     /// back onto the roots it left behind (github#184). See
     /// [`crate::change_hub::next_topology_epoch`].
     pub declaration_epoch: u64,
+    /// Whether extension auto-discovery is active (`extensions` not explicitly fixed in config).
+    pub auto_discover_extensions: bool,
     /// Whether these roots are a VALIDATED declaration or the restricted fallback below.
     ///
     /// A fallback declares nothing. It is what the loader does when it cannot read the
@@ -94,6 +96,7 @@ impl ProjectSnapshot {
                     excluded: excluded.to_vec(),
                     user_excluded: project_model::ExcludedPaths::default(),
                     declaration_epoch: crate::change_hub::next_topology_epoch(),
+                    auto_discover_extensions: false,
                     validated: false,
                 }
             }
@@ -127,6 +130,7 @@ impl ProjectSnapshot {
             excluded: excluded.to_vec(),
             user_excluded: project.source_exclusions().clone(),
             declaration_epoch: crate::change_hub::next_topology_epoch(),
+            auto_discover_extensions: project.auto_discovers_topology(),
             validated: true,
         }
     }
@@ -257,6 +261,8 @@ pub(crate) struct GraphBatchSnapshot {
     /// The walked spelling of each scanned canonical path, kept so a batch read honours
     /// a pause covering the root the scan reached the link through.
     walked: FxHashMap<PathBuf, PathBuf>,
+    /// Shared directory-to-configuration-root cache across all batches of one build.
+    dir_config_root_cache: Arc<ide::DirConfigRootCache>,
 }
 
 impl GraphBatchSnapshot {
@@ -344,7 +350,12 @@ impl GraphBatchSnapshot {
             .with_unreadable_files(unreadable)
             .with_disk_aliases(walked.clone()),
         );
-        Self { source_root: build_source_root(&universe.files), file_content, walked }
+        Self {
+            source_root: build_source_root(&universe.files),
+            file_content,
+            walked,
+            dir_config_root_cache: Arc::new(ide::DirConfigRootCache::default()),
+        }
     }
 
     #[cfg(test)]
@@ -369,7 +380,12 @@ impl GraphBatchSnapshot {
             )
             .with_unreadable_files(unreadable),
         );
-        Self { source_root: build_source_root(files), file_content, walked: FxHashMap::default() }
+        Self {
+            source_root: build_source_root(files),
+            file_content,
+            walked: FxHashMap::default(),
+            dir_config_root_cache: Arc::new(ide::DirConfigRootCache::default()),
+        }
     }
 
     fn install(&self, db: &mut RootDatabaseImpl) {
@@ -514,6 +530,9 @@ fn db_for_files_inner(
         }
     }
     db.set_workspace_configs_snapshot(configs.clone());
+    if let Some(snapshot) = snapshot {
+        db.set_dir_config_root_cache(Arc::clone(&snapshot.dir_config_root_cache));
+    }
     ide::warm_batch_config_roots(&db, batch_files);
     BatchLoad { db, unread }
 }
@@ -557,20 +576,29 @@ pub(crate) fn db_for_files_lazy_with_aliases(
     config_cache: Option<&Arc<ide::GraphConfigCache>>,
     aliases: &std::collections::HashMap<PathBuf, PathBuf>,
 ) -> BatchLoad {
+    db_for_files_lazy_with_hashes(source_root, all_files, configs, config_cache, aliases).0
+}
+
+pub(crate) fn db_for_files_lazy_with_hashes(
+    source_root: &SourceRoot,
+    all_files: &[(FileId, PathBuf)],
+    configs: &ide::WorkspaceConfigsSnapshot,
+    config_cache: Option<&Arc<ide::GraphConfigCache>>,
+    aliases: &std::collections::HashMap<PathBuf, PathBuf>,
+) -> (BatchLoad, std::collections::HashMap<PathBuf, [u8; 32]>) {
     let mut db = RootDatabaseImpl::default();
     if let Some(cache) = config_cache {
         db.set_graph_config_cache(Arc::clone(cache));
     }
     db.set_source_root(GRAPH_SOURCE_ROOT, source_root.clone());
-    let unread = ide_host_core::register_files_disk_backed_aliased(
-        &mut db,
-        GRAPH_SOURCE_ROOT,
-        all_files,
-        aliases,
-    )
-    .into_iter()
-    .map(|(path, _err)| path)
-    .collect();
+    let ide_host_core::DiskBackedRegistration { unreadable, hashes } =
+        ide_host_core::register_files_disk_backed_aliased_with_hashes(
+            &mut db,
+            GRAPH_SOURCE_ROOT,
+            all_files,
+            aliases,
+        );
+    let unread = unreadable.into_iter().map(|(path, _err)| path).collect();
     db.set_frozen_file_content(Arc::new(
         FrozenFileContentSnapshot::new(
             Arc::new(FxHashMap::default()),
@@ -579,7 +607,7 @@ pub(crate) fn db_for_files_lazy_with_aliases(
         .with_disk_aliases(aliases.clone()),
     ));
     db.set_workspace_configs_snapshot(configs.clone());
-    BatchLoad { db, unread }
+    (BatchLoad { db, unread }, hashes)
 }
 
 /// Walk the configuration source and extension directories, load every `.bsl`

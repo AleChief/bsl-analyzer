@@ -40,7 +40,9 @@ pub use common_attribute::{
     kind_takes_common_attributes, CommonAttribute, CommonAttributeField, CommonAttributeSet,
     CommonAttributeUse, ObjectCommonAttributes,
 };
-pub use common_module::{CommonModule, CommonModuleBuilder};
+pub use common_module::{
+    CommonModule, CommonModuleBuilder, ComposedCommonModule, DeclaredModuleFlags,
+};
 pub use configuration::Configuration;
 pub use defined_type::{DefinedType, DefinedTypeBuilder};
 pub use dimension::{Dimension, DimensionBuilder};
@@ -50,8 +52,11 @@ pub use enums::{
 pub use error::{MetadataError, Result};
 pub use event_subscription::{EventSubscription, EventSubscriptionHandler};
 pub use external_object::{
-    discover_external_object_structure, external_object_xml, load_external_object,
-    ExternalObjectKind,
+    classify_external_root_in, discover_external_object_structure, external_collection_kind,
+    external_object_module_candidates, external_object_module_path_from_descriptor,
+    external_object_owner_name_candidates, external_object_xml, is_edt_external_descriptor_path,
+    load_external_object, resolve_external_object_descriptor_in, ExternalObjectKind,
+    ExternalRootProblem,
 };
 pub use form::{
     Form, FormAdditionalColumns, FormAttribute, FormAttributeColumn, FormElement, FormElementKind,
@@ -84,8 +89,8 @@ pub use loader::{
     DiscoveredScheduledJob, DiscoveredSubsystem, DiscoveredWebService,
 };
 pub use metadata_object::{
-    is_document_standard_attribute_name, is_standard_attribute_name, Attribute, AttributeType,
-    MdoType, MetadataObject, Name, PlatformValueType,
+    is_document_standard_attribute_name, is_standard_attribute_for, is_standard_attribute_name,
+    Attribute, AttributeType, MdoType, MetadataObject, Name, PlatformValueType,
 };
 pub use metadata_resolver::{
     resolve_defined_type_terminal, MetadataResolver, QueryMetadataResolver,
@@ -99,7 +104,7 @@ pub use roxmltree;
 pub use scheduled_job::{ScheduledJob, ScheduledJobHandler};
 pub use scoped_fs::ScopedFs;
 pub use source_layout::{RootDescriptor, SourceFormat};
-pub use subsystem::Subsystem;
+pub use subsystem::{subsystem_address_from_path, Subsystem};
 pub use tabular_section::{TabularSection, TabularSectionAttribute};
 pub use traits::{MdObject, Module};
 pub use uuid::Uuid;

@@ -75,15 +75,19 @@ pub fn prepare_metadata_rename_plan(
     );
     let mut prepared_ids = Vec::new();
     for source_root in [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT] {
-        if let Some(input) = db.try_source_root_input(source_root) {
-            prepared_ids.extend(input.root(db).iter());
-        }
-    }
-    if prepared_ids
-        .iter()
-        .any(|file_id| !snapshot.files.iter().any(|file| file.file_id == Some(*file_id)))
-    {
-        plan.problems.push(MetadataPlanProblem::UnindexedSource);
+        let Some(input) = db.try_source_root_input(source_root) else { continue };
+        let resident_root = input.root(db);
+        let missing = resident_root
+            .iter()
+            .filter(|file_id| !snapshot.files.iter().any(|file| file.file_id == Some(*file_id)))
+            .take(max_files.max(1));
+        plan.problems.extend(missing.map(|file_id| {
+            let path = resident_root.file_set().path_for_file(&file_id);
+            MetadataPlanProblem::UnindexedSource(
+                path.map(|path| path.as_path().to_path_buf()).unwrap_or_default(),
+            )
+        }));
+        prepared_ids.extend(resident_root.iter());
     }
     let owner_path = MetadataSymbolPath {
         owner_kind: plan.path.owner_kind,
@@ -113,11 +117,13 @@ pub fn prepare_metadata_rename_plan(
         ) {
             continue;
         }
-        let Some(file_id) = file.file_id.filter(|id| prepared_ids.contains(id)) else {
-            plan.problems.push(MetadataPlanProblem::UnindexedSource);
+        let Some(root) = snapshot.roots.iter().find(|root| root.id == file.root_id) else {
             continue;
         };
-        let Some(root) = snapshot.roots.iter().find(|root| root.id == file.root_id) else {
+        let Some(file_id) = file.file_id.filter(|id| prepared_ids.contains(id)) else {
+            plan.problems.push(MetadataPlanProblem::UnindexedSource(
+                root.source_path.join(&file.relative_path),
+            ));
             continue;
         };
         let context = db.metadata_symbol_roots_for_file(file_id, plan.path.owner_kind);
@@ -271,6 +277,7 @@ pub fn prepare_metadata_rename_plan(
                                 }
                             }
                         }
+                        XmlReferenceAnchor::ChildSubsystem { .. } => {}
                         XmlReferenceAnchor::FormValue(attribute) => {
                             let names = reference
                                 .members
@@ -387,6 +394,10 @@ fn destination_name_conflicts(
         Ok(identity) => return Ok(identity != plan.target),
         Err(MetadataIdentityError::MissingDeclaration) => {}
         Err(reason) => return Err(reason),
+    }
+    if destination.members.last().is_some_and(|member| member.kind == "EnumValue") {
+        return Ok(stdx::case::eq_ignore_case(&plan.new_name, "ПустаяСсылка")
+            || stdx::case::eq_ignore_case(&plan.new_name, "EmptyRef"));
     }
     if !destination.members.last().is_some_and(|member| {
         matches!(member.kind.as_str(), "Attribute" | "Dimension" | "Resource" | "TabularSection")
@@ -535,6 +546,7 @@ fn xml_queries(
             });
         }
         let mut target_ranges = Vec::new();
+        let mut changed_target_ranges = Vec::new();
         let mut container_ranges = Vec::new();
         for reference in package.source_map.metadata_references() {
             let path = MetadataSymbolPath {
@@ -555,11 +567,21 @@ fn xml_queries(
                 continue;
             }
             if let Ok(identity) = db.metadata_identity(file_id, &path) {
-                if &identity == container_identity {
+                if !reference.is_expression_object_ref && &identity == container_identity {
                     container_ranges.push(reference.range);
                 }
                 if identity == plan.target {
                     target_ranges.push(reference.range);
+                    if !query
+                        .text
+                        .get(
+                            usize::from(reference.range.start())
+                                ..usize::from(reference.range.end()),
+                        )
+                        .is_some_and(|old| stdx::case::eq_ignore_case(old, new_name))
+                    {
+                        changed_target_ranges.push(reference.range);
+                    }
                 }
             } else {
                 plan.problems.push(MetadataPlanProblem::Xml {
@@ -571,6 +593,7 @@ fn xml_queries(
         let policy = crate::metadata_rename::query_output::metadata_query_output_policy(
             &package,
             &target_ranges,
+            &changed_target_ranges,
             &container_ranges,
             plan.path.members.is_empty(),
         );

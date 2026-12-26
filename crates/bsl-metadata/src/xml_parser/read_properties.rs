@@ -7,47 +7,123 @@ use crate::read_properties::{
 };
 
 use super::helpers::{child_text, child_u32, find_child};
-use super::type_parser::{parse_edt_type_description, parse_type_xml};
+use super::type_parser::parse_type_xml;
 
-pub(crate) fn parse_edt_localized(node: roxmltree::Node<'_, '_>) -> Option<LocalizedString> {
+pub(crate) fn parse_edt_localized_with_completeness(
+    node: roxmltree::Node<'_, '_>,
+) -> (Option<LocalizedString>, Option<bool>) {
     let mut result = LocalizedString::new();
-    let mut saw_any = false;
+    let mut saw_any_tag = false;
+    let mut skipped_malformed = false;
     for syn in node.children().filter(|n| n.is_element() && n.tag_name().name() == "synonym") {
-        saw_any = true;
-        let lang = child_text(syn, "key")?.trim();
+        saw_any_tag = true;
+        let Some(lang) = child_text(syn, "key").map(str::trim).filter(|s| !s.is_empty()) else {
+            skipped_malformed = true;
+            continue;
+        };
         let value = child_text(syn, "value").unwrap_or_default().to_string();
         if result.insert(lang.to_string(), value).is_some() {
-            return None;
+            return (None, Some(false));
         }
     }
-    saw_any.then_some(result)
+    if !saw_any_tag {
+        return (None, None);
+    }
+    let synonym = (!result.is_empty()).then_some(result);
+    (synonym, Some(!skipped_malformed))
 }
 
 pub(crate) fn parse_edt_read_properties(root: roxmltree::Node<'_, '_>) -> ObjectReadProperties {
-    let synonym = parse_edt_localized(root);
-    let synonym_complete = synonym.as_ref().map(|_| true);
+    use super::helpers::{
+        edt_child_text, edt_child_text_or_default, edt_extension_node, edt_extension_prop_active,
+        edt_find_child, parse_edt_extension_ownership,
+    };
+    use super::type_parser::parse_edt_effective_type;
+
+    let (belonging, _) = parse_edt_extension_ownership(root);
+    let is_own = belonging == crate::ObjectBelonging::Own;
+    let ext = edt_extension_node(root);
+    let prop_active = |tag: &str| is_own || edt_extension_prop_active(ext, tag);
+    let kind = root.tag_name().name();
+
+    let (synonym, synonym_complete) = parse_edt_localized_with_completeness(root);
+    let hierarchical_node = edt_find_child(root, "hierarchical");
+    let hierarchical = match hierarchical_node.and_then(|n| n.text()).map(str::trim) {
+        Some("true" | "1") => Some(true),
+        Some("false" | "0") => Some(false),
+        None if hierarchical_node.is_none()
+            && prop_active("hierarchical")
+            && matches!(kind, "Catalog" | "ChartOfCharacteristicTypes" | "ChartOfAccounts") =>
+        {
+            Some(false)
+        }
+        _ => None,
+    };
+    let hierarchy_type = edt_child_text_or_default(
+        root,
+        "hierarchyType",
+        prop_active("hierarchyType") && kind == "Catalog",
+        "HierarchyFoldersAndItems",
+    );
+    let code_type = edt_child_text_or_default(
+        root,
+        "codeType",
+        prop_active("codeType") && matches!(kind, "Catalog" | "ChartOfCalculationTypes"),
+        "Number",
+    );
+    let code_length_node = edt_find_child(root, "codeLength");
+    let code_length =
+        code_length_node.and_then(|n| n.text()).and_then(|s| s.trim().parse().ok()).or_else(|| {
+            (code_length_node.is_none()
+                && prop_active("codeLength")
+                && matches!(
+                    kind,
+                    "Catalog"
+                        | "ChartOfAccounts"
+                        | "ChartOfCharacteristicTypes"
+                        | "ChartOfCalculationTypes"
+                        | "ExchangePlan"
+                ))
+            .then_some(0)
+        });
+    let periodicity = edt_child_text_or_default(
+        root,
+        "informationRegisterPeriodicity",
+        prop_active("informationRegisterPeriodicity") && kind == "InformationRegister",
+        "Nonperiodical",
+    );
+    let write_mode = edt_child_text_or_default(
+        root,
+        "writeMode",
+        prop_active("writeMode") && kind == "InformationRegister",
+        "Independent",
+    );
+    // An adopted document without the tag inherits the base value, unless its `<extension>`
+    // marks the property as controlled: then the omitted tag means the default.
+    let posting = (kind == "Document")
+        .then(|| {
+            edt_child_text_or_default(root, "posting", prop_active("posting"), "Allow")
+                .filter(|value| matches!(value.as_str(), "Allow" | "Deny"))
+        })
+        .flatten();
     let mut result = ObjectReadProperties {
         synonym,
         synonym_complete,
-        hierarchical: match child_text(root, "hierarchical") {
-            Some("true" | "1") => Some(true),
-            Some("false" | "0") => Some(false),
-            _ => None,
-        },
-        hierarchy_type: child_text(root, "hierarchyType").map(str::to_owned),
-        code_type: child_text(root, "codeType").map(str::to_owned),
-        code_length: child_u32(root, "codeLength"),
-        code_allowed_length: child_text(root, "codeAllowedLength").map(str::to_owned),
-        periodicity: child_text(root, "informationRegisterPeriodicity").map(str::to_owned),
-        write_mode: child_text(root, "writeMode").map(str::to_owned),
-        characteristic_value_type: (root.tag_name().name() == "ChartOfCharacteristicTypes")
-            .then(|| {
-                find_child(root, "type").and_then(|node| parse_edt_type_description(node).ok())
-            })
+        hierarchical,
+        hierarchy_type,
+        code_type,
+        code_length,
+        code_allowed_length: edt_child_text(root, "codeAllowedLength").map(str::to_owned),
+        periodicity,
+        write_mode,
+        posting,
+        characteristic_value_type: (kind == "ChartOfCharacteristicTypes")
+            .then(|| parse_edt_effective_type(root, "type", "typeExtension").ok().flatten())
             .flatten(),
         ..ObjectReadProperties::default()
     };
-    collect_edt_members(root, &[], &mut result.members);
+    let mut choices = FxHashSet::default();
+    collect_edt_members(root, &[], &mut result.members, &mut choices);
     result
 }
 
@@ -72,8 +148,8 @@ fn collect_edt_members(
     node: roxmltree::Node<'_, '_>,
     parent: &[String],
     members: &mut Vec<MemberReadProperties>,
+    choices: &mut FxHashSet<Arc<super::form_inspection::ChoiceProperties>>,
 ) {
-    let default_choice = Arc::new(super::form_inspection::ChoiceProperties::default());
     for child in node.children().filter(|n| n.is_element()) {
         let Some(kind_name) = edt_member_kind_name(child.tag_name().name()) else {
             continue;
@@ -83,18 +159,25 @@ fn collect_edt_members(
         };
         let mut path = parent.to_vec();
         path.extend([kind_name.to_string(), name.to_string()]);
-        let synonym = parse_edt_localized(child);
-        let synonym_complete = synonym.as_ref().map(|_| true);
+        let (synonym, synonym_complete) = parse_edt_localized_with_completeness(child);
+        let choice = super::form_inspection::ChoiceProperties::from_edt_node(child, "");
+        let choice = if let Some(shared) = choices.get(&choice) {
+            Arc::clone(shared)
+        } else {
+            let choice = Arc::new(choice);
+            choices.insert(Arc::clone(&choice));
+            choice
+        };
         members.push(MemberReadProperties {
             path: path.clone(),
             synonym,
             synonym_complete,
             use_mode: child_text(child, "use").map(str::to_owned),
             fill_value: find_child(child, "fillValue").map(parse_value),
-            choice: Arc::clone(&default_choice),
+            choice,
         });
         if kind_name == "TabularSection" {
-            collect_edt_members(child, &path, members);
+            collect_edt_members(child, &path, members, choices);
         }
     }
 }
@@ -159,6 +242,21 @@ pub(crate) fn parse_read_properties(mdo: roxmltree::Node<'_, '_>) -> ObjectReadP
         code_allowed_length: child_text(props, "CodeAllowedLength").map(str::to_owned),
         periodicity: child_text(props, "InformationRegisterPeriodicity").map(str::to_owned),
         write_mode: child_text(props, "WriteMode").map(str::to_owned),
+        posting: (mdo.tag_name().name() == "Document")
+            .then(|| {
+                props
+                    .children()
+                    .find(|n| {
+                        n.is_element()
+                            && n.tag_name().namespace() == props.tag_name().namespace()
+                            && n.tag_name().name() == "Posting"
+                    })
+                    .and_then(|n| n.text())
+                    .map(str::trim)
+                    .filter(|value| matches!(*value, "Allow" | "Deny"))
+                    .map(str::to_owned)
+            })
+            .flatten(),
         characteristic_value_type: (mdo.tag_name().name() == "ChartOfCharacteristicTypes")
             .then(|| find_child(props, "Type").and_then(|node| parse_type_xml(node).ok()))
             .flatten(),
@@ -360,6 +458,87 @@ mod tests {
                 assert_eq!(value.read_properties().write_mode.as_deref(), Some(write));
                 assert_eq!(value.read_properties().periodicity.as_deref(), Some(periodicity));
             }
+        }
+    }
+
+    #[test]
+    fn source_read_properties_document_posting_is_declared_or_unknown() {
+        for (posting, expected) in [
+            ("<Posting>Allow</Posting>", Some("Allow")),
+            ("<Posting>Deny</Posting>", Some("Deny")),
+            ("<Posting> Allow </Posting>", Some("Allow")),
+            ("<Posting>   </Posting>", None),
+            ("<Posting>Future</Posting>", None),
+            (
+                r#"<v:Posting xmlns:v="urn:vendor">Allow</v:Posting><Posting>Deny</Posting>"#,
+                Some("Deny"),
+            ),
+            ("", None),
+        ] {
+            let value = parse_document_xml(&object("Document", posting, "")).unwrap();
+            assert_eq!(value.read_properties.posting.as_deref(), expected, "{posting}");
+        }
+        let catalog = parse_catalog_xml(&object("Catalog", "<Posting>Deny</Posting>", "")).unwrap();
+        assert_eq!(catalog.read_properties.posting, None);
+    }
+
+    #[test]
+    fn edt_posting_default_applies_to_own_documents_only() {
+        let edt = |kind: &str, body: &str| {
+            format!(
+                r#"<mdclass:{kind} xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Sample</name>{body}</mdclass:{kind}>"#
+            )
+        };
+        let adopted = "<objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>00000000-0000-0000-0000-000000000002</extendedConfigurationObject>";
+        for (body, expected) in [
+            ("<posting>Deny</posting>".to_string(), Some("Deny")),
+            ("<posting>   </posting>".to_string(), None),
+            ("<posting>Future</posting>".to_string(), None),
+            (String::new(), Some("Allow")),
+            (adopted.to_string(), None),
+            (format!("{adopted}<posting>Deny</posting>"), Some("Deny")),
+            (format!("{adopted}<posting>Future</posting>"), None),
+        ] {
+            let value = parse_document_xml(&edt("Document", &body)).unwrap();
+            assert_eq!(value.read_properties.posting.as_deref(), expected, "{body}");
+        }
+        for body in ["", "<posting>Deny</posting>"] {
+            let catalog = parse_catalog_xml(&edt("Catalog", body)).unwrap();
+            assert_eq!(catalog.read_properties.posting, None, "{body}");
+        }
+    }
+
+    #[test]
+    fn adopted_document_overrides_posting_only_when_it_declares_one() {
+        let designer = |posting: &str| object("Document", posting, "");
+        let edt = |body: &str| {
+            format!(
+                r#"<mdclass:Document xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="00000000-0000-0000-0000-000000000001"><name>Sample</name>{body}</mdclass:Document>"#
+            )
+        };
+        let target = "00000000-0000-0000-0000-000000000001";
+        let designer_adopts = |posting: &str| {
+            designer(&format!("<ObjectBelonging>Adopted</ObjectBelonging><ExtendedConfigurationObject>{target}</ExtendedConfigurationObject>{posting}"))
+        };
+        let edt_adopts = |posting: &str| {
+            edt(&format!("<objectBelonging>Adopted</objectBelonging><extendedConfigurationObject>{target}</extendedConfigurationObject>{posting}"))
+        };
+        for (base, overlay, expected) in [
+            (designer("<Posting>Deny</Posting>"), designer_adopts(""), "Deny"),
+            (designer("<Posting>Deny</Posting>"), edt_adopts(""), "Deny"),
+            (edt(""), designer_adopts(""), "Allow"),
+            (edt(""), designer_adopts("<Posting>Deny</Posting>"), "Deny"),
+            (designer("<Posting>Allow</Posting>"), edt_adopts("<posting>Deny</posting>"), "Deny"),
+            (edt("<posting>Deny</posting>"), designer_adopts("<Posting>Allow</Posting>"), "Allow"),
+            (
+                designer("<Posting>Deny</Posting>"),
+                edt_adopts("<extension><posting>Extended</posting></extension>"),
+                "Allow",
+            ),
+        ] {
+            let mut effective = parse_document_xml(&base).unwrap().read_properties;
+            effective.apply_overlay(&parse_document_xml(&overlay).unwrap().read_properties);
+            assert_eq!(effective.posting.as_deref(), Some(expected), "{base} + {overlay}");
         }
     }
 

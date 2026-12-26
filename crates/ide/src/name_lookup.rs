@@ -1124,89 +1124,9 @@ fn from_module_index(db: &RootDatabaseImpl, merge: &Merge<'_>) -> Vec<NameCandid
     out
 }
 
-/// Configuration objects and common modules, from the metadata listing of every
-/// registered root (base first, then extensions — the same order navigation
-/// uses — then external objects, which are listed under their own kind).
-fn from_metadata_listing(db: &RootDatabaseImpl, merge: &Merge<'_>) -> Vec<NameCandidate> {
-    let mut out = Vec::new();
-    let paths = db.all_config_paths();
-    let base_first = paths
-        .iter()
-        .filter(|(label, _)| label.is_none())
-        .chain(paths.iter().filter(|(label, _)| label.is_some()));
-
-    for (_label, root) in base_first {
-        let root = root.to_string_lossy();
-        let Some(listing) = db.metadata_listing(root.as_ref()) else { continue };
-
-        for entry in listing.entries(db).iter() {
-            db.unwind_if_revision_cancelled();
-            let Some(tier) = merge.tier(&entry.name) else { continue };
-            out.push(
-                NameCandidate::new(
-                    &entry.name,
-                    NameCategory::MetadataObject,
-                    tier,
-                    ProviderId::MetadataListing,
-                )
-                .with_symbol(format!("{}.{}", entry.kind.russian_name(), entry.name))
-                .with_place(NamePlace::whole_file(entry.main)),
-            );
-        }
-
-        for entry in listing.common_modules(db).iter() {
-            db.unwind_if_revision_cancelled();
-            let Some(tier) = merge.tier(&entry.name) else { continue };
-            // The module body is the useful destination; its XML is the fallback
-            // for a module whose `.bsl` could not be read.
-            let file_id = entry.module_file.unwrap_or(entry.main);
-            let mut candidate = NameCandidate::new(
-                &entry.name,
-                NameCategory::CommonModule,
-                tier,
-                ProviderId::MetadataListing,
-            )
-            .with_place(NamePlace::whole_file(file_id));
-            // `symbol_info` reaches a common module through the path-derived
-            // module index, which only knows modules that have a readable body.
-            // A protected module — listed in the XML, no `.bsl` beside it — is
-            // real, findable and openable, and naming it as a `symbol` would
-            // hand out a key the card refuses.
-            if entry.module_file.is_some() {
-                candidate = candidate.with_symbol(&entry.name);
-            }
-            out.push(candidate);
-        }
-
-        // Objects with no BSL-addressable spelling: found by name and opened by
-        // location, but never handed to `symbol_info`, which would refuse them.
-        for (name, file_id) in listing
-            .roles(db)
-            .iter()
-            .map(|e| (&e.name, e.main))
-            .chain(listing.subsystems(db).iter().map(|e| (&e.name, e.main)))
-            .chain(listing.event_subscriptions(db).iter().map(|e| (&e.name, e.main)))
-            .chain(listing.scheduled_jobs(db).iter().map(|e| (&e.name, e.main)))
-            .chain(listing.defined_types(db).iter().map(|e| (&e.name, e.main)))
-            .chain(listing.http_services(db).iter().map(|e| (&e.name, e.main)))
-            .chain(listing.web_services(db).iter().map(|e| (&e.name, e.main)))
-            .chain(listing.integration_services(db).iter().map(|e| (&e.name, e.main)))
-        {
-            db.unwind_if_revision_cancelled();
-            let Some(tier) = merge.tier(name) else { continue };
-            out.push(
-                NameCandidate::new(
-                    name,
-                    NameCategory::MetadataObject,
-                    tier,
-                    ProviderId::MetadataListing,
-                )
-                .with_place(NamePlace::whole_file(file_id)),
-            );
-        }
-    }
-    out
-}
+mod metadata_listing;
+use metadata_listing::from_metadata_listing;
+pub(crate) use metadata_listing::qualified_id_aliases;
 
 /// Platform members. There is no name index to consult — the singleton exposes
 /// whole collections and nothing narrower — so this is a linear scan, the same
@@ -2367,6 +2287,19 @@ mod tests {
         assert_eq!(shouted.symbol, ru.symbol);
         assert_eq!(ru.match_tier, NameMatchTier::Exact);
         assert_eq!(en.match_tier, NameMatchTier::CaseInsensitive);
+    }
+
+    #[test]
+    fn pattern_type_method_resolves_by_bare_english_name_as_exact() {
+        let db = build(&[]);
+        let query =
+            NameQuery::new("FindByCode", 50).with_categories(&[NameCategory::PlatformMember]);
+        let found = look(&db, &query)
+            .candidates
+            .into_iter()
+            .find(|c| c.display == "НайтиПоКоду")
+            .expect("`FindByCode` must resolve to НайтиПоКоду");
+        assert_eq!(found.match_tier, NameMatchTier::Exact);
     }
 
     /// Same as `the_platform_answers_on_a_host_that_has_built_nothing`, which asks the help

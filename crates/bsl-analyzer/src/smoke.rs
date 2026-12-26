@@ -447,8 +447,8 @@ pub(crate) fn bootstrap_smoke(args: &SmokeArgs) -> Result<SmokeBootstrap, String
                     vfs.register_watch_only(vfs::VfsPath::new(path.as_path()));
                 }
             }
-            // Batch smoke loads a snapshot once; live removals don't apply.
-            loader::Message::RemovedRecursive { .. } => {}
+            // Batch smoke loads a snapshot once; live removals and rescans don't apply.
+            loader::Message::RemovedRecursive { .. } | loader::Message::RescanRequired => {}
         }
     }
 
@@ -470,7 +470,25 @@ fn run_boot(args: &SmokeArgs) -> Result<BootResult, String> {
 fn stream_loader_batch(state: &mut GlobalState, files: Vec<(paths::AbsPathBuf, Option<Vec<u8>>)>) {
     const VFS_WRITE_MINI_BATCH: usize = 16;
 
-    let decoded = crate::loader_decode::decode_files(files, true);
+    let mut accepted = Vec::with_capacity(files.len());
+    let mut protected_paths: Vec<vfs::VfsPath> = Vec::new();
+    for (path, contents) in files {
+        let std_path: &std::path::Path = path.as_ref();
+        if project_model::is_bsl_source_path(std_path)
+            && contents
+                .as_deref()
+                .is_some_and(bsl_metadata::source_layout::is_protected_module_bytes)
+        {
+            if state.skipped_bsl.remove(&path) {
+                state.degraded_files_count = state.skipped_bsl.len();
+            }
+            protected_paths.push(vfs::VfsPath::new(std_path));
+            continue;
+        }
+        accepted.push((path, contents));
+    }
+
+    let decoded = crate::loader_decode::decode_files(accepted, true);
     let mut converted: Vec<(vfs::VfsPath, Option<Arc<str>>)> = Vec::with_capacity(decoded.len());
     for (path, contents_str) in decoded {
         let std_path: &std::path::Path = path.as_ref();
@@ -501,6 +519,28 @@ fn stream_loader_batch(state: &mut GlobalState, files: Vec<(paths::AbsPathBuf, O
         for (vfs_path, contents_str) in chunk {
             vfs.set_file_contents(vfs_path.clone(), contents_str.clone());
         }
+    }
+
+    if !protected_paths.is_empty() {
+        let changes: Vec<_> = {
+            let mut vfs = state.vfs.write();
+            protected_paths
+                .into_iter()
+                .map(|vfs_path| {
+                    let file_id = vfs.alloc_file_id(vfs_path.clone());
+                    ide_host_core::SourceBatchChange::Upsert {
+                        file_id,
+                        path: vfs_path,
+                        source: Some(ide_host_core::BatchTextSource::ProtectedBinary),
+                    }
+                })
+                .collect()
+        };
+        ide_host_core::apply_source_batch(
+            state.analysis_host.raw_database_mut(),
+            base_db::BSL_SOURCE_ROOT,
+            changes,
+        );
     }
 }
 
@@ -846,7 +886,7 @@ fn run_session_edit_loop(
 
     // Per-ingredient live-slot counts as (post_warm, max, last).
     let mut counts: std::collections::HashMap<String, (usize, usize, usize)> =
-        crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database())
+        crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database_mut())
             .into_iter()
             .map(|(name, c, ..)| (name.to_string(), (c, c, c)))
             .collect();
@@ -886,7 +926,7 @@ fn run_session_edit_loop(
 
         if (r + 1) % SESSION_EDIT_SNAPSHOT_EVERY == 0 || r + 1 == rounds {
             for (name, c, ..) in
-                crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database())
+                crate::mem_report::salsa_memory_rows(state.analysis_host.raw_database_mut())
             {
                 let entry = counts.entry(name.to_string()).or_insert((0, 0, 0));
                 entry.1 = entry.1.max(c);
@@ -1018,7 +1058,7 @@ fn run_session(args: &SmokeArgs) -> Result<SessionResult, String> {
     // Peak working set: every open file's features computed, nothing evicted yet.
     let rss_warm_bytes = read_rss_bytes();
     let ingredient_counts = {
-        let db = ctx.state.analysis_host.raw_database();
+        let db = ctx.state.analysis_host.raw_database_mut();
         crate::mem_report::print_salsa_memory_report(
             db,
             "session post-warm / peak (working set populated)",
@@ -1046,7 +1086,7 @@ fn run_session(args: &SmokeArgs) -> Result<SessionResult, String> {
     let (edit_rounds, interned_trend) = run_session_edit_loop(&mut ctx.state, &files, &cfg);
     let rss_post_edits_bytes = (edit_rounds > 0).then(read_rss_bytes).flatten();
     if edit_rounds > 0 {
-        let db = ctx.state.analysis_host.raw_database();
+        let db = ctx.state.analysis_host.raw_database_mut();
         let label = format!("session post-edits ({edit_rounds} didChange rounds)");
         crate::mem_report::print_salsa_memory_report(db, &label);
         crate::mem_report::print_salsa_event_report(db, &label);
@@ -1074,7 +1114,7 @@ fn run_session(args: &SmokeArgs) -> Result<SessionResult, String> {
     std::thread::sleep(std::time::Duration::from_secs(2));
     let rss_post_trim_bytes = read_rss_bytes();
     crate::mem_report::print_salsa_memory_report(
-        ctx.state.analysis_host.raw_database(),
+        ctx.state.analysis_host.raw_database_mut(),
         "session post-trim (enforce_lru + green-node cache cleared)",
     );
     crate::mem_report::print_salsa_event_report(
@@ -1473,5 +1513,37 @@ mod tests {
         let dp = run_deps(&args).expect("deps on synthetic workspace should succeed");
         assert!(dp.roots_sampled >= 1);
         assert!(dp.cold_ms_p50 <= dp.cold_ms_p95);
+    }
+
+    #[test]
+    fn run_boot_accepts_protected_binary_module_without_degradation() {
+        let tmp = stdx::test_temp::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::fs::write(
+            root.join("Configuration.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><Configuration uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Test</Name></Properties><ChildObjects><CommonModule>Секрет</CommonModule></ChildObjects></Configuration></MetaDataObject>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("CommonModules/Секрет/Ext")).unwrap();
+        std::fs::write(
+            root.join("CommonModules/Секрет.xml"),
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20"><CommonModule uuid="00000000-0000-0000-0000-000000000002"><Properties><Name>Секрет</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>"#,
+        )
+        .unwrap();
+        let mut payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        std::fs::write(root.join("CommonModules/Секрет/Ext/Module.bsl"), &payload).unwrap();
+
+        let args = SmokeArgs {
+            source_dir: root.to_path_buf(),
+            scenarios: vec![Scenario::Boot],
+            budgets: Budgets::default(),
+            json: false,
+        };
+        let boot = run_boot(&args).expect("smoke boot should succeed with V8 protected module");
+        assert_eq!(
+            boot.degraded_files_count, 0,
+            "password-protected V8 module must not be counted as degraded in smoke boot"
+        );
     }
 }

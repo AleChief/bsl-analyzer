@@ -648,6 +648,8 @@ exclude_globs = [
 --external <NAME=PATH>                   внешняя обработка/отчёт, повторяемый
 --external-depends-on <NAME=DEP[,DEP…]>  повторяемый; NAME= — только база
 --no-externals                           анализировать без внешних обработок
+--only-externals                         анализировать только активные внешние обработки/отчёты в контексте конфигурации (только `analyze`, конфликтует с `--target` и `--no-externals`)
+--target <PATH>                          ограничить прогон диагностик указанными путями (только `analyze`, повторяемый)
 ```
 
 Пример:
@@ -659,6 +661,54 @@ bsl-analyzer-app analyze -s /проект \
   --extension TESTS=src/cfe/TESTS \
   --extension-depends-on TESTS=yaxunit
 ```
+
+### Выборочный анализ подкаталога или внешней обработки
+
+Флаги `--configuration-root`, `--extension` и `--external` описывают **состав
+проекта** (чтобы внешние обработки и расширения видели метаданные основной
+конфигурации), поэтому сами по себе они анализируют все корни проекта.
+
+Чтобы прогнать диагностики только по части проекта, сохраняя полный контекст
+метаданных и межмодульного разрешения основной конфигурации:
+
+- **Подкаталог внутри проекта с `bsl-analyzer.toml` (`[source].root`)** —
+  передайте его в `-s`:
+
+  ```bash
+  bsl-analyzer analyze -s src/epf/ПроверкаПослеМиграции -o /tmp/out -r json
+  bsl-analyzer analyze -s src/cf/CommonModules/МойМодуль --format jsonl
+  ```
+
+  Анализатор найдёт родительский `bsl-analyzer.toml`, загрузит метаданные
+  основной конфигурации и ограничит прогон диагностик путём `-s`. Если `-s`
+  указывает на каталог выгрузки EPF/ERF вне настроенных `externals` (например,
+  вложенная `src/epf/managed/...` или при `externals = []`), он автоматически
+  подключится к базовой конфигурации проекта. Посторонний каталог вне корней
+  проекта (или исключённый в `[source].exclude`) завершается явной ошибкой
+  конфликта вместо молчаливого сканирования всей конфигурации.
+
+- **Все активные внешние обработки/отчёты в контексте конфигурации** — передайте
+  флаг `--only-externals` (конфликтует с `--target` и `--no-externals`):
+
+  ```bash
+  bsl-analyzer analyze -s . --configuration-root src/cf --no-extensions \
+    --external "ПроверкаПослеМиграции=/tmp/ext_ppm" \
+    --only-externals --format console
+  ```
+
+- **Внешняя обработка вне репозитория или явный набор целей** — передайте
+  повторяемый флаг `--target <PATH>` (каталог или отдельный `.bsl`-файл;
+  относительные пути считаются от `-s`):
+
+  ```bash
+  bsl-analyzer analyze -s . --configuration-root src/cf --no-extensions \
+    --external "ПроверкаПослеМиграции=/tmp/ext_ppm" \
+    --target /tmp/ext_ppm --format console
+  ```
+
+  Несуществующий путь, файл не-BSL, исключённый путь или путь вне корней
+  проекта отклоняются с ошибкой до загрузки метаданных. `--target` сочетается
+  с `--git-diff` / `--changed-files` / `--diff-filter` по пересечению.
 
 Флаги замещают поля секции `[source]` **независимо**: заданный `--extension` не
 трогает корень из файла, и наоборот. Не заданное флагом поле остаётся таким,
@@ -756,7 +806,14 @@ bsl-analyzer-app analyze -s /проект \
 [analysis]
 diff_base = "vendor"
 ignored_authors = ["Фирма 1С"]
+workers = 6
 ```
+
+- `workers` — число рабочих потоков Rayon для CLI `analyze` по умолчанию
+  (приоритет: `--workers` > `[analysis].workers` > `RAYON_NUM_THREADS` >
+  платформенное значение по умолчанию: число P-ядер `hw.perflevel0.logicalcpu`
+  на Apple Silicon macOS и все логические ядра на остальных платформах).
+  Наследуется через `extends`. В JSON-конфигах ключ пишется как `analysis.workers`.
 
 - `diff_base` — git-ref, относительно которого считается diff
   (`merge-base(diff_base, HEAD)` против рабочей копии, включая

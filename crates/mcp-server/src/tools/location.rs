@@ -286,6 +286,12 @@ reason_code! {
     /// the configuration it was written for: its calls into that configuration
     /// are reported as unresolved.
     OwningConfigurationMissing => "owning_configuration_missing";
+    /// Unresolved calls through variable or dynamic receivers are omitted from
+    /// the static call graph; callers/callees may be incomplete.
+    UnresolvedDynamicCalls => "unresolved_dynamic_calls";
+    /// SDBL query text is assembled dynamically (placeholders, `СтрЗаменить`, or
+    /// separate-statement concatenation), so static `query_ref` edges may be incomplete.
+    DynamicQueryText => "dynamic_query_text";
 }
 
 /// The accepted values of one field, `a | b | c`, for a tool's `schema` action to publish.
@@ -512,6 +518,51 @@ impl Freshness {
         }
         value
     }
+}
+
+/// The published shape of a location block, for the tools that declare their output schema.
+///
+/// A second spelling of what [`Location::to_value`] writes, and the danger in that is
+/// exactly the drift it exists to catch: a schema that agreed with the writer only on the
+/// day it was written would validate a document example against a shape nothing serves.
+/// [`wire_location_matches_what_the_contract_serializes`] holds the two together — the
+/// writer's own output has to parse into this type with no key left over and none missing,
+/// so a renamed or added key fails here rather than in a client.
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WireLocation {
+    /// Which root the `path` is relative to. Empty string for the configuration root.
+    pub root_id: String,
+    /// Path relative to ITS OWN root, `/`-separated.
+    pub path: String,
+    /// The symbol's own span, absent when the answer only knows the file.
+    pub range: Option<WirePositionRange>,
+    /// The whole node the symbol belongs to, absent for the same reason.
+    pub enclosing_range: Option<WirePositionRange>,
+    /// The module this place belongs to, when the producer holds both halves.
+    pub module: Option<WireModuleRef>,
+    /// The unit `range` characters are counted in. Always `"utf-16"`.
+    pub position_encoding: String,
+    /// Version of the location block itself. Always `"1"`.
+    pub schema_version: String,
+}
+
+/// A span inside a file: 0-based, end-exclusive, characters in UTF-16 code units.
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WirePositionRange {
+    pub start_line: u32,
+    pub start_character: u32,
+    pub end_line: u32,
+    pub end_character: u32,
+}
+
+/// The module a place belongs to.
+#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WireModuleRef {
+    pub kind: String,
+    pub name: String,
 }
 
 #[cfg(test)]
@@ -904,49 +955,4 @@ mod tests {
         assert_eq!(value["topology_fingerprint"], "0a1b2c3d4e5f6071");
         assert_eq!(value["stale"], false);
     }
-}
-
-/// The published shape of a location block, for the tools that declare their output schema.
-///
-/// A second spelling of what [`Location::to_value`] writes, and the danger in that is
-/// exactly the drift it exists to catch: a schema that agreed with the writer only on the
-/// day it was written would validate a document example against a shape nothing serves.
-/// [`wire_location_matches_what_the_contract_serializes`] holds the two together — the
-/// writer's own output has to parse into this type with no key left over and none missing,
-/// so a renamed or added key fails here rather than in a client.
-#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WireLocation {
-    /// Which root the `path` is relative to. Empty string for the configuration root.
-    pub root_id: String,
-    /// Path relative to ITS OWN root, `/`-separated.
-    pub path: String,
-    /// The symbol's own span, absent when the answer only knows the file.
-    pub range: Option<WirePositionRange>,
-    /// The whole node the symbol belongs to, absent for the same reason.
-    pub enclosing_range: Option<WirePositionRange>,
-    /// The module this place belongs to, when the producer holds both halves.
-    pub module: Option<WireModuleRef>,
-    /// The unit `range` characters are counted in. Always `"utf-16"`.
-    pub position_encoding: String,
-    /// Version of the location block itself. Always `"1"`.
-    pub schema_version: String,
-}
-
-/// A span inside a file: 0-based, end-exclusive, characters in UTF-16 code units.
-#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WirePositionRange {
-    pub start_line: u32,
-    pub start_character: u32,
-    pub end_line: u32,
-    pub end_character: u32,
-}
-
-/// The module a place belongs to.
-#[derive(Debug, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct WireModuleRef {
-    pub kind: String,
-    pub name: String,
 }
