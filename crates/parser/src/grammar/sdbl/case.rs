@@ -15,7 +15,8 @@ enum Target {
 
 pub(super) fn case_expr(p: &mut Parser) {
     let m = p.start();
-    let is_nested = p.case_depth() > 0;
+    let outer_cases_in_group = p.outer_cases_in_group();
+    let is_nested = outer_cases_in_group > 0;
     let outer_expects_then = p.outer_expects_then();
 
     p.bump();
@@ -52,9 +53,10 @@ pub(super) fn case_expr(p: &mut Parser) {
             }
             // Inside a nested `ВЫБОР`, a `КОГДА`/`ИНАЧЕ` resumes the enclosing `ВЫБОР`. A `ТОГДА`
             // when nested inside a `КОГДА` condition also resumes the enclosing `ВЫБОР`, unless
-            // a second unmatched `КОНЕЦ` stands further on (so the inner `ВЫБОР` has its own
-            // `КОНЕЦ` and this `ТОГДА` is stray inside it).
-            let outer_then_resumes = outer_expects_then && at_then(p) && !has_second_end_ahead(p);
+            // enough unmatched `КОНЕЦ` tokens stand ahead for all enclosing `ВЫБОР`s in this group
+            // plus this inner one (meaning this `ТОГДА` is stray inside a closed inner `ВЫБОР`).
+            let outer_then_resumes =
+                outer_expects_then && at_then(p) && !has_own_end_ahead(p, outer_cases_in_group);
             let outer_resumes = is_nested
                 && (p.at_keyword("WHEN")
                     || p.at_keyword("КОГДА")
@@ -76,7 +78,7 @@ pub(super) fn case_expr(p: &mut Parser) {
                     }
                 }
             }
-            let at_brace_extension = p.at(T![LBrace]) && p.ahead(1, select::is_clause_keyword);
+            let at_brace_extension = p.at(T![LBrace]) && has_closing_brace_ahead(p);
             let field_goes_on = p.at(T![Comma])
                 || at_alias(p, 0)
                 || at_implicit_alias(p)
@@ -170,20 +172,35 @@ fn tokens_before(p: &mut Parser, target: Target) -> Option<usize> {
     (found != u32::MAX && (found as usize) < end).then(|| found as usize - start)
 }
 
-/// Whether at least two unmatched `END`/`КОНЕЦ` tokens stand ahead at this level: one to close
-/// the current nested `ВЫБОР` and another for the enclosing `ВЫБОР`.
-fn has_second_end_ahead(p: &mut Parser) -> bool {
-    let Some(first_end) = tokens_before(p, Target::End) else {
-        return false;
-    };
-    let next_pos = p.token_pos() + first_end + 1;
+/// Whether at least `outer_cases_in_group + 1` unmatched `END`/`КОНЕЦ` tokens stand ahead at
+/// this group level: enough for every enclosing `ВЫБОР` plus the current inner one.
+fn has_own_end_ahead(p: &mut Parser, outer_cases_in_group: usize) -> bool {
+    let mut pos = p.token_pos();
     let end = p.end();
-    if next_pos >= end {
+    let in_group = p.open_group_count() > 0;
+    for _ in 0..=outer_cases_in_group {
+        if pos >= end {
+            return false;
+        }
+        let scan = p.sdbl_case_scan(pos, build_case_scan);
+        let found = if in_group { scan.end_in_group } else { scan.end_top };
+        if found == u32::MAX || (found as usize) >= end {
+            return false;
+        }
+        pos = found as usize + 1;
+    }
+    true
+}
+
+/// Whether the `{` at the cursor has a matching `}` before the end of the current slice/statement.
+fn has_closing_brace_ahead(p: &mut Parser) -> bool {
+    let pos = p.token_pos();
+    let end = p.end();
+    if pos >= end {
         return false;
     }
-    let scan = p.sdbl_case_scan(next_pos, build_case_scan);
-    let second = if p.open_group_count() > 0 { scan.end_in_group } else { scan.end_top };
-    second != u32::MAX && (second as usize) < end
+    let close = p.sdbl_case_scan(pos, build_case_scan).brace_close;
+    close != u32::MAX && (close as usize) < end
 }
 
 #[derive(Clone, Copy)]
@@ -203,9 +220,10 @@ enum Role {
 fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
     let total = p.end();
     let mut jumps = vec![u32::MAX; total];
+    let mut brace_closes = vec![u32::MAX; total];
     let mut roles = vec![Role::Other; total];
     let mut paren_stack: Vec<(usize, usize)> = Vec::new();
-    let mut brace_paren_bases: Vec<usize> = Vec::new();
+    let mut brace_stack: Vec<(usize, usize)> = Vec::new();
     let mut case_stack: Vec<usize> = Vec::new();
     let mut after_a_dot = false;
     let mut after_a_receiver = false;
@@ -219,16 +237,17 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
         *role = match kind {
             T![Semicolon] => {
                 paren_stack.clear();
-                brace_paren_bases.clear();
+                brace_stack.clear();
                 case_stack.clear();
                 Role::Stop
             }
             T![LBrace] => {
-                brace_paren_bases.push(paren_stack.len());
+                brace_stack.push((pos, paren_stack.len()));
                 Role::Other
             }
             T![RBrace] => {
-                if let Some(base) = brace_paren_bases.pop() {
+                if let Some((open_brace, base)) = brace_stack.pop() {
+                    brace_closes[open_brace] = pos as u32;
                     paren_stack.truncate(base);
                 }
                 Role::Other
@@ -238,7 +257,7 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
                 Role::LParen
             }
             T![RParen] => {
-                let brace_base = brace_paren_bases.last().copied().unwrap_or(0);
+                let brace_base = brace_stack.last().map_or(0, |&(_, base)| base);
                 if paren_stack.len() > brace_base {
                     if let Some((open, saved_cases)) = paren_stack.pop() {
                         jumps[open] = pos as u32;
@@ -246,7 +265,7 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
                         closed_a_paren = true;
                     }
                     Role::RParen
-                } else if brace_paren_bases.is_empty() {
+                } else if brace_stack.is_empty() {
                     Role::RParen
                 } else {
                     Role::Other
@@ -304,13 +323,14 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
     let mut scan = vec![CaseScan::NONE; total + 1];
     for pos in (0..total).rev() {
         let next = scan[pos + 1];
-        scan[pos] = match roles[pos] {
+        let mut entry = match roles[pos] {
             Role::Stop => CaseScan::NONE,
             Role::RParen => CaseScan {
                 word_top: next.word_top,
                 end_top: next.end_top,
                 word_in_group: u32::MAX,
                 end_in_group: u32::MAX,
+                brace_close: u32::MAX,
             },
             Role::LParen => {
                 let close = jumps[pos];
@@ -330,7 +350,13 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
             }
             Role::CaseEnd => {
                 let at = pos as u32;
-                CaseScan { word_top: at, word_in_group: at, end_top: at, end_in_group: at }
+                CaseScan {
+                    word_top: at,
+                    word_in_group: at,
+                    end_top: at,
+                    end_in_group: at,
+                    brace_close: u32::MAX,
+                }
             }
             Role::CaseWord => {
                 let at = pos as u32;
@@ -339,10 +365,13 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
                     word_in_group: at,
                     end_top: next.end_top,
                     end_in_group: next.end_in_group,
+                    brace_close: u32::MAX,
                 }
             }
             Role::Other => next,
         };
+        entry.brace_close = brace_closes[pos];
+        scan[pos] = entry;
     }
     scan.pop();
     scan

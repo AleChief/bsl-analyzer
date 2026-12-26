@@ -9,6 +9,7 @@ pub(crate) struct CaseScan {
     pub(crate) word_in_group: u32,
     pub(crate) end_top: u32,
     pub(crate) end_in_group: u32,
+    pub(crate) brace_close: u32,
 }
 
 impl CaseScan {
@@ -17,6 +18,7 @@ impl CaseScan {
         word_in_group: u32::MAX,
         end_top: u32::MAX,
         end_in_group: u32::MAX,
+        brace_close: u32::MAX,
     };
 }
 
@@ -39,8 +41,10 @@ impl<'a> Parser<'a> {
         self.end
     }
 
-    pub(crate) fn case_depth(&self) -> u32 {
-        self.case_depth
+    /// Number of enclosing `CASE` expressions open in the same paren/brace group.
+    pub(crate) fn outer_cases_in_group(&self) -> usize {
+        let cur = self.open_group_count();
+        self.open_cases.iter().rev().take_while(|&&group| group == cur).count()
     }
 
     pub(crate) fn outer_expects_then(&self) -> bool {
@@ -49,9 +53,9 @@ impl<'a> Parser<'a> {
 
     pub(crate) fn in_case(&mut self, rule: impl FnOnce(&mut Self)) {
         let prev_expects_then = std::mem::replace(&mut self.case_outer_expects_then, false);
-        self.case_depth += 1;
+        self.open_cases.push(self.open_group_count());
         rule(self);
-        self.case_depth -= 1;
+        self.open_cases.pop();
         self.case_outer_expects_then = prev_expects_then;
     }
 

@@ -699,6 +699,17 @@ fn an_implicit_alias_after_an_unclosed_case_survives() {
     let bare_ext = parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 {ВЫБРАТЬ Т.А} ИЗ Т КАК Т");
     assert_eq!(count_kind(&bare_ext.syntax_node(), SyntaxKind::SDBL_QUERY_EXTENSION), 1);
 
+    // An unclosed stray `{` right before `ИЗ` is skipped so `FROM` and `WHERE` survive.
+    let stray_brace =
+        parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 { ИЗ Таблица КАК Т ГДЕ Т.Б = 1");
+    assert_eq!(
+        (
+            count_kind(&stray_brace.syntax_node(), SyntaxKind::SDBL_FROM_CLAUSE),
+            count_kind(&stray_brace.syntax_node(), SyntaxKind::SDBL_WHERE_CLAUSE),
+        ),
+        (1, 1)
+    );
+
     // Dangling dot before explicit `AS End` still preserves the field alias.
     let dangling = parse_sdbl("SELECT CASE WHEN B THEN T. AS End FROM T");
     assert_eq!(count_kind(&dangling.syntax_node(), SyntaxKind::SDBL_ALIAS), 1);
@@ -719,6 +730,11 @@ fn a_fault_inside_a_nested_case_keeps_the_outer_else() {
     );
     assert_eq!(in_cond.errors().len(), 1, "{:?}", in_cond.errors());
     assert_eq!(count_kind(&in_cond.syntax_node(), SyntaxKind::SDBL_CASE_EXPR), 2);
+
+    let doubly_nested = parse_sdbl(
+        "SELECT CASE WHEN A THEN CASE WHEN CASE WHEN B THEN TRUE ELSE FALSE THEN 3 ELSE &Fallback END ELSE 5 END AS R FROM T",
+    );
+    assert_eq!(count_kind(&doubly_nested.syntax_node(), SyntaxKind::SDBL_PARAMETER), 1);
 
     let stray_inner_then = parse_sdbl(
         "SELECT CASE WHEN CASE WHEN B THEN TRUE THEN FALSE END THEN 3 ELSE 4 END AS R FROM T",

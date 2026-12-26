@@ -99,8 +99,8 @@ pub struct Parser<'a> {
     torn_tail_pos: Option<usize>,
     /// Where [`Parser::error_missing_word`] last reported.
     missing_word_pos: Option<usize>,
-    /// Nesting depth of SDBL `CASE … END` expressions currently being parsed.
-    case_depth: u32,
+    /// `open_group_count()` at each open SDBL `CASE … END` expression.
+    open_cases: Vec<u32>,
     /// Whether the immediately enclosing `CASE` is reading a `WHEN` condition (expecting `THEN`).
     case_outer_expects_then: bool,
     /// Lazily built O(1) lookup table for SDBL `CASE` recovery scans.
@@ -138,7 +138,7 @@ impl<'a> Parser<'a> {
             unterminated_expr: false,
             torn_tail_pos: None,
             missing_word_pos: None,
-            case_depth: 0,
+            open_cases: Vec::new(),
             case_outer_expects_then: false,
             sdbl_case_scan: std::cell::OnceCell::new(),
         }
@@ -1139,7 +1139,7 @@ impl<'a> Parser<'a> {
         let groups = (self.paren_depth, self.brace_depth);
         let deepest_nesting = self.deepest_nesting;
         let missing_word_pos = self.missing_word_pos;
-        let case_depth = self.case_depth;
+        let open_cases_len = self.open_cases.len();
         let case_outer_expects_then = self.case_outer_expects_then;
         let innermost_open = self.open_nodes.last().copied();
 
@@ -1160,7 +1160,7 @@ impl<'a> Parser<'a> {
         (self.paren_depth, self.brace_depth) = groups;
         self.deepest_nesting = deepest_nesting;
         self.missing_word_pos = missing_word_pos;
-        self.case_depth = case_depth;
+        self.open_cases.truncate(open_cases_len);
         self.case_outer_expects_then = case_outer_expects_then;
         if let (Some(open), Some(before)) = (self.open_nodes.last_mut(), innermost_open) {
             *open = before;
