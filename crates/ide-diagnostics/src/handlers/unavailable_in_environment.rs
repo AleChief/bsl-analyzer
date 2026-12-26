@@ -952,7 +952,7 @@ EndProcedure
     }
 
     /// Значение системного перечисления доступно там же, где само перечисление.
-    /// Контроль — перечисление, которого в веб-клиенте нет вовсе.
+    /// Контроль — перечисления, которых на клиенте нет.
     #[test]
     fn system_enum_values_available_where_the_enum_is() {
         let fixture = r#"
@@ -962,38 +962,32 @@ EndProcedure
     Режим = РежимРедактированияКолонки.Непосредственно;
     Рамка = ТипРамкиЭлементаУправления.БезРамки;
     Единица = ТипЕдиницыШкалыВремени.День;
+    Ширина = АвтоШиринаВТаблице.ПоДанным;
     Mode = ColumnEditMode.Directly;
 КонецПроцедуры
 
 &НаКлиенте
 Процедура НастроитьНаКлиенте()
     Режим = РежимРедактированияКолонки.Непосредственно;
-    Метод = МетодШифрованияZIP.AES128;
-    Способ = СпособПолученияКомпонентСвязностиРасчетаСистемЛинейныхУравнений.КомпонентыСильнойСвязности;
-    Поиск = ПоложениеСтрокиПоиска.Верх;
+    Группировка = ГруппировкаПодчиненныхЭлементовФормы.Вертикальная;
     Поиск = ПоложениеСтрокиПоиска.ПотянутьСверху;
     Страницы = ОтображениеСтраницФормы.Пролистывание;
+    Ширина = АвтоШиринаВТаблице.ПоДанным;
+    Метод = МетодШифрованияZIP.AES128;
+    Способ = СпособПолученияКомпонентСвязностиРасчетаСистемЛинейныхУравнений.КомпонентыСильнойСвязности;
 КонецПроцедуры
 "#;
         let diags = env_diags(fixture);
-        assert!(
-            diags.iter().any(|d| d.0.starts_with("Тип 'МетодШифрованияZIP' недоступен")),
-            "the client-side control must be flagged, got: {diags:?}"
-        );
-        let absent = ["КомпонентыСильнойСвязности", "ПотянутьСверху", "Пролистывание"];
-        for name in absent {
+        for absent in [
+            "МетодШифрованияZIP",
+            "СпособПолученияКомпонентСвязностиРасчетаСистемЛинейныхУравнений",
+        ] {
             assert!(
-                diags.iter().any(|d| d.0.starts_with(&format!("Свойство '{name}' недоступно"))),
-                "{name}: a value the client does not have must be flagged, got: {diags:?}"
+                diags.iter().any(|d| d.0.starts_with(&format!("Тип '{absent}' недоступен"))),
+                "{absent}: an enumeration the client does not have must be flagged, got: {diags:?}"
             );
         }
-        assert!(
-            diags.iter().all(|d| {
-                let refused = ["МетодШифрованияZIP", "AES128", "СпособПолученияКомпонентСвязности"];
-                absent.iter().chain(&refused).any(|name| d.0.contains(name))
-            }),
-            "values of enumerations available there must stay silent, got: {diags:?}"
-        );
+        assert_eq!(diags.len(), 2, "every other value must stay silent, got: {diags:?}");
     }
 
     #[test]
