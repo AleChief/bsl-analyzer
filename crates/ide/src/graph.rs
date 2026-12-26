@@ -18,17 +18,21 @@ use std::sync::Arc;
 use stdx::case::CaseExt;
 
 use bsl_metadata::MdoType;
+
+mod completeness;
 use code_chunk::{base_chunk_name, ChunkKind, Chunker};
 use hir::call_graph::{EdgeKind, MethodDispatch};
 use hir::graph_index::{
-    display_scope, encode_scope, form_qualified_prefix, form_scope, project_batch_call_edges,
-    project_batch_call_edges_with_query_refs, project_batch_form_edges, project_batch_query_edges,
+    display_scope, encode_scope, form_qualified_prefix, form_scope, mdo_qualified_name,
+    project_batch_call_edges_with_query_refs, project_batch_form_edges,
     project_collected_batch_query_edges, project_form_binding_edges,
     project_workspace_catalog_edges, project_workspace_register_records_edges,
-    project_workspace_role_edges, project_workspace_subscription_edges,
-    project_workspace_subsystem_edges, screen_batch_notify_projection, EdgeRow, GraphBuildState,
-    GraphIndex, GraphRowEncoder, NodeRow,
+    project_workspace_role_edges, project_workspace_scheduled_job_edges_with_unresolved,
+    project_workspace_subscription_edges_with_unresolved, project_workspace_subsystem_edges,
+    screen_batch_notify_projection, EdgeRow, GraphBuildState, GraphIndex, GraphRowEncoder, NodeRow,
 };
+#[cfg(test)]
+use hir::graph_index::{project_batch_call_edges, project_batch_query_edges};
 use hir::{
     module_key_for_path, ConfigsDatabase, DefDatabase, GraphNode, MethodId, ModuleId, ModuleIndex,
     ModuleKey, Semantics, WorkspaceCallEdge, WorkspaceCallGraph,
@@ -495,7 +499,8 @@ impl Analysis {
             reads.push(format!("{}.{}.{}", ty.russian_name(), obj, attr));
         }
         reads.sort();
-        reads.dedup();
+        let mut seen_reads = FxHashSet::default();
+        reads.retain(|r| seen_reads.insert(r.fold_lower()));
 
         Some(GraphContext {
             dispatch: dispatch_labels(facts.dispatch),
@@ -592,6 +597,12 @@ pub struct GraphBuildSummary {
     /// reverse index that lets an incremental rebuild find callers that would newly
     /// resolve when a target module gains (or exports) a method.
     pub unresolved_calls: Vec<(String, String, String)>,
+    /// Unresolved calls through variable or dynamic receivers, as
+    /// `(caller_node_id, method_lower, caller_file, count)`.
+    pub dynamic_calls: Vec<(String, String, String, u32)>,
+    /// Nodes whose SDBL query text is dynamically assembled (`#placeholder`, `СтрЗаменить`,
+    /// or separate-statement concatenation), as `(node_id, file)`.
+    pub dynamic_queries: Vec<(String, String)>,
 }
 
 /// A per-batch persistence sink: it receives one batch's freshly-encoded node and
@@ -1326,12 +1337,6 @@ pub fn build_workspace_graph_rows(
         sink(&aux_nodes, &edge_rows)
     };
 
-    // `paths`-derived scope/file for an unresolved-call ref's target/caller modules.
-    let scope_of = |m: ModuleId| -> Option<String> {
-        paths.get(&m.file_id).and_then(|p| module_key_for_path(p)).map(|k| encode_scope(&k))
-    };
-    let file_of = |m: ModuleId| -> Option<String> { paths.get(&m.file_id).cloned() };
-
     // Per-method outbound facts for the fused chunk context, accumulated from the
     // SAME projected edges the graph persists (so the rendered context is byte-
     // identical to the stored-graph renderer). Lightweight — names and read strings,
@@ -1340,6 +1345,8 @@ pub fn build_workspace_graph_rows(
     let mut method_edge_facts: FxHashMap<MethodId, MethodEdgeFacts> = FxHashMap::default();
 
     let mut unresolved_calls: Vec<(String, String, String)> = Vec::new();
+    let mut dynamic_calls: Vec<(String, String, String, u32)> = Vec::new();
+    let mut dynamic_queries: Vec<(String, String)> = Vec::new();
     let mut collected_query_refs = Vec::with_capacity(batches.len());
     for (i, &batch) in batches.iter().enumerate() {
         note("call_edges", i, batch);
@@ -1358,21 +1365,19 @@ pub fn build_workspace_graph_rows(
                 format!("notify projection incomplete for module {module:?}; refusing persistent graph build"),
             )));
         }
+        completeness::encode_dynamic_queries(&query_refs, &encoder, paths, &mut dynamic_queries);
         collected_query_refs.push(query_refs);
         if fused.is_some() {
             accumulate_method_edges(&proj.edges, &mut method_edge_facts, &index);
         }
         emit(&proj.edges, &mut summary, &mut seen_aux, sink)?;
-        for (caller, target, method_lower) in proj.unresolved {
-            if let (Some(scope), Some(file)) = (scope_of(target), file_of(caller)) {
-                unresolved_calls.push((scope, method_lower, file));
-            }
-        }
-        for (caller, scope, method_lower) in proj.unresolved_declared_common {
-            if let Some(file) = file_of(caller) {
-                unresolved_calls.push((scope, method_lower, file));
-            }
-        }
+        completeness::encode_unresolved_calls(
+            proj.unresolved,
+            proj.unresolved_declared_common,
+            paths,
+            &mut unresolved_calls,
+        );
+        completeness::encode_dynamic_calls(proj.dynamic_calls, &encoder, paths, &mut dynamic_calls);
         dropper.send(db)?;
         clear_node_caches(&pool);
     }
@@ -1399,6 +1404,8 @@ pub fn build_workspace_graph_rows(
         }
     }
     summary.unresolved_calls = unresolved_calls;
+    summary.dynamic_calls = dynamic_calls;
+    summary.dynamic_queries = dynamic_queries;
 
     // Phase C — `contains` edges from form metadata: `mdo → form` (object forms) and
     // `form → form_item` per element. Runs after the call/query passes (sharing the
@@ -1442,17 +1449,24 @@ pub fn build_workspace_graph_rows(
     let binding_edges = project_form_binding_edges(&state);
     emit(&binding_edges, &mut summary, &mut seen_aux, sink)?;
 
-    // Phase F — `event_subscription` edges: each `ПодпискаНаСобытие` → its exported
-    // handler method. Config-level, resolved through the resident index, sharing `state`
-    // so the subscription's `Mdo` node is first-seen here (its `EventSubscription` type
-    // never collides with the data objects above). Full-build only: a handler change that
-    // could invalidate the edge moves the handler module's signature hash, forcing a full
-    // rebuild rather than a body-only reproject.
+    // Phase F — `event_subscription` and `scheduled_job` metadata-to-handler edges (full-build only).
     if let Some(&first) = batches.first() {
         mark("subscription_edges");
         let db = open_batch(first);
-        let edges = project_workspace_subscription_edges(&db, first[0].file_id, &index, &mut state);
+        let rep = first[0].file_id;
+        let (edges, unres_subs) =
+            project_workspace_subscription_edges_with_unresolved(&db, rep, &index, &mut state);
         emit(&edges, &mut summary, &mut seen_aux, sink)?;
+        let (job_edges, unres_jobs) =
+            project_workspace_scheduled_job_edges_with_unresolved(&db, rep, &index, &mut state);
+        emit(&job_edges, &mut summary, &mut seen_aux, sink)?;
+        for u in unres_subs.into_iter().chain(unres_jobs) {
+            if let Some(xml) =
+                mdo_files.get(&hir::graph_index::mdo_files_key(u.mdo_type, &u.owner_name))
+            {
+                summary.unresolved_calls.push((u.target_scope, u.method_lower, xml.clone()));
+            }
+        }
     }
 
     // Phase G — `subsystem_membership` edges: each subsystem → its member objects and
@@ -1547,6 +1561,11 @@ pub struct ReprojectedRows {
     /// `(target scope, lowercased method, caller file)`. The patch replaces these
     /// modules' rows in the persisted reverse index, keeping it accurate.
     pub unresolved_calls: Vec<(String, String, String)>,
+    /// Reprojected unresolved variable/dynamic-receiver calls
+    /// `(caller_node_id, method_lower, caller_file, count)`.
+    pub dynamic_calls: Vec<(String, String, String, u32)>,
+    /// Reprojected nodes with dynamically assembled query text `(node_id, file)`.
+    pub dynamic_queries: Vec<(String, String)>,
 }
 
 /// Reproject ONLY `changed` modules for a body-only incremental update. Builds the
@@ -1630,16 +1649,24 @@ pub fn reproject_changed_modules(
     note("reproject_edges", 0, changed);
     let db = open_batch(changed);
     let mut state = GraphBuildState::new();
-    let call_proj =
-        project_batch_call_edges(&pool, &db, changed, &index, &mut state, &Default::default());
+    let (call_proj, query_refs) = project_batch_call_edges_with_query_refs(
+        &pool,
+        &db,
+        changed,
+        &index,
+        &mut state,
+        &Default::default(),
+    );
     if let Some(module) = call_proj.notify_projection_incomplete.first() {
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("notify projection incomplete for module {module:?}; refusing persistent graph update"),
         )));
     }
+    let mut dynamic_queries = Vec::new();
+    completeness::encode_dynamic_queries(&query_refs, &encoder, paths, &mut dynamic_queries);
     let mut projected = call_proj.edges;
-    projected.extend(project_batch_query_edges(&pool, &db, changed, &mut state));
+    projected.extend(project_collected_batch_query_edges(&query_refs, &mut state));
 
     let mut seen_aux: FxHashSet<String> = FxHashSet::default();
     let mut edges: Vec<EdgeRow> = Vec::with_capacity(projected.len());
@@ -1668,24 +1695,31 @@ pub fn reproject_changed_modules(
     casing_variant_objects.sort();
     casing_variant_objects.dedup();
 
-    // The reprojected modules' unresolved-call refs, for refreshing the reverse index.
-    let scope_of = |m: ModuleId| -> Option<String> {
-        paths.get(&m.file_id).and_then(|p| module_key_for_path(p)).map(|k| encode_scope(&k))
-    };
-    let mut unresolved_calls: Vec<(String, String, String)> = call_proj
-        .unresolved
-        .into_iter()
-        .filter_map(|(caller, target, method_lower)| {
-            Some((scope_of(target)?, method_lower, paths.get(&caller.file_id)?.clone()))
-        })
-        .collect();
-    unresolved_calls.extend(call_proj.unresolved_declared_common.into_iter().filter_map(
-        |(caller, scope, method_lower)| {
-            Some((scope, method_lower, paths.get(&caller.file_id)?.clone()))
-        },
-    ));
+    let mut unresolved_calls = Vec::new();
+    completeness::encode_unresolved_calls(
+        call_proj.unresolved,
+        call_proj.unresolved_declared_common,
+        paths,
+        &mut unresolved_calls,
+    );
 
-    Ok(ReprojectedRows { nodes, edges, sig_hashes, casing_variant_objects, unresolved_calls })
+    let mut dynamic_calls = Vec::new();
+    completeness::encode_dynamic_calls(
+        call_proj.dynamic_calls,
+        &encoder,
+        paths,
+        &mut dynamic_calls,
+    );
+
+    Ok(ReprojectedRows {
+        nodes,
+        edges,
+        sig_hashes,
+        casing_variant_objects,
+        unresolved_calls,
+        dynamic_calls,
+        dynamic_queries,
+    })
 }
 
 /// Project only graph rows owned by the changed metadata objects and form modules.
@@ -1773,7 +1807,6 @@ pub fn reproject_metadata_owners<DB: ConfigsDatabase + Clone + Send>(
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut seen_nodes = FxHashSet::default();
-    let mut seen_edges = FxHashSet::default();
     for edge in projected {
         let owner_delta = owner_affected(&edge.from)
             || owner_affected(&edge.to)
@@ -1788,19 +1821,7 @@ pub fn reproject_metadata_owners<DB: ConfigsDatabase + Clone + Send>(
                 nodes.push(row);
             }
         }
-        let row = encoder.edge_row(&edge);
-        if seen_edges.insert((
-            row.from_id.clone(),
-            row.to_id.clone(),
-            row.kind,
-            row.provenance,
-            row.call_start,
-            row.call_end,
-            row.call_site_absent,
-            row.crosses,
-        )) {
-            edges.push(row);
-        }
+        edges.push(encoder.edge_row(&edge));
     }
     (nodes, edges)
 }
@@ -2316,7 +2337,7 @@ impl<'a> GraphCtx<'a> {
         addressable: bool,
     ) -> NodeRef {
         let name = object_name.to_string();
-        let qualified = format!("{}.{name}", mdo_type.russian_name());
+        let qualified = mdo_qualified_name(mdo_type, object_name);
         NodeRef {
             id,
             kind: "mdo",
@@ -3139,23 +3160,18 @@ impl ResolveRanker {
         if self.query.is_empty() {
             return None;
         }
-        let symbol = if self.query_has_dot && id.starts_with("method/") {
-            match classify_graph_id(id) {
-                Ok(GraphIdKind::Method { scope, name }) => {
-                    Some(crate::name_lookup::method_symbol(&scope, &name))
-                }
-                _ => None,
-            }
+        let aliases = if self.query_has_dot {
+            crate::name_lookup::qualified_id_aliases(id)
         } else {
-            None
+            [None, None]
         };
-        if id == self.query || symbol.as_deref() == Some(self.query.as_str()) {
+        if id == self.query || aliases.iter().flatten().any(|a| a == &self.query) {
             return Some((0, "exact"));
         }
         stdx::case::fold_lower_into(id, &mut self.lower_buf);
         if self.lower_buf == self.q_lower
-            || symbol.as_deref().is_some_and(|sym| {
-                stdx::case::fold_lower_into(sym, &mut self.sym_lower_buf);
+            || aliases.iter().flatten().any(|a| {
+                stdx::case::fold_lower_into(a, &mut self.sym_lower_buf);
                 self.sym_lower_buf == self.q_lower
             })
         {
@@ -3477,7 +3493,9 @@ fn signature_line(
         return None;
     }
     let start = text[..name].rfind('\n').map_or(0, |i| i + 1);
-    Some(text.get(start..end)?.split_whitespace().collect::<Vec<_>>().join(" "))
+    let slice = text.get(start..end)?;
+    let slice = if start == 0 { slice.strip_prefix('\u{feff}').unwrap_or(slice) } else { slice };
+    Some(slice.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn dispatch_labels(d: MethodDispatch) -> Vec<&'static str> {
@@ -3533,6 +3551,7 @@ fn edge_kind_label(kind: EdgeKind) -> &'static str {
         EdgeKind::NotifyRef => "notify_ref",
         EdgeKind::IdleHandler => "idle_handler",
         EdgeKind::EventSubscriptionRef => "event_subscription",
+        EdgeKind::ScheduledJobRef => "scheduled_job",
         EdgeKind::RegisterMovement => "register_movement",
         EdgeKind::SubsystemMembership => "subsystem_membership",
         EdgeKind::RoleReference => "role_reference",
@@ -4510,6 +4529,57 @@ mod tests {
     fn graph_context_is_none_for_unresolved_method() {
         let a = client_server_workspace();
         assert!(a.graph_context_for_method(FileId(1), "НетТакого").is_none());
+    }
+
+    #[test]
+    fn bare_manager_reference_links_to_mdo_node() {
+        let a = workspace(&[(
+            "/src/CommonModules/Приоритеты/Ext/Module.bsl",
+            "Функция Обычный() Экспорт\n\
+             Если Истина Тогда Возврат Перечисления.Приоритеты.Обычный; КонецЕсли;\n\
+             Возврат Перечисления.Приоритеты.Низкий;\n\
+             КонецФункции",
+        )]);
+        let params = NeighborsParams {
+            id: "mdo/Enum/Приоритеты",
+            dir: Direction::In,
+            depth: 1,
+            max_nodes: 50,
+            detail: GraphDetail::Names,
+            provenance_filter: Vec::new(),
+            edge_kind_filter: Vec::new(),
+            call_sites: false,
+            max_call_sites: 0,
+        };
+        let res = a.graph_neighbors(ROOT, None, &params).unwrap();
+        let edges: Vec<_> =
+            res.edges.iter().map(|e| (e.from.as_deref(), e.kind, e.provenance)).collect();
+        assert_eq!(
+            edges,
+            [(Some("method/common/Приоритеты/Обычный"), "manager_access", "inferred")]
+        );
+    }
+
+    #[test]
+    fn graph_context_ignores_missing_manager_field_and_dedups_case_variants() {
+        let a = workspace(&[(
+            "/src/CommonModules/Тест/Ext/Module.bsl",
+            "Процедура П()\n\
+             Х = Справочники.;\n\
+             КонецПроцедуры\n\
+             Процедура ДвеФормы()\n\
+             Х = Справочники.Склады.НайтиПоКоду(\"1\");\n\
+             М = Справочники.склады;\n\
+             КонецПроцедуры",
+        )]);
+        assert!(
+            a.graph_context_for_method(FileId(0), "П").unwrap().reads.is_empty(),
+            "trailing dot must not fabricate a `<missing>` metadata read"
+        );
+        assert_eq!(
+            a.graph_context_for_method(FileId(0), "ДвеФормы").unwrap().reads,
+            ["Справочник.Склады"]
+        );
     }
 
     #[test]

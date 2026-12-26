@@ -11,6 +11,7 @@ mod form;
 pub mod form_inspection;
 mod form_sidecar;
 pub(crate) mod helpers;
+pub use helpers::extra_child_kind_alias;
 mod http_service;
 mod integration_service;
 mod predefined_parser;
@@ -18,10 +19,11 @@ pub(crate) mod read_properties;
 mod register;
 mod role;
 mod scheduled_job;
-mod standard_attributes;
+pub(crate) mod standard_attributes;
 mod subsystem;
 mod type_parser;
-pub(crate) use type_parser::parse_edt_type_description;
+pub(crate) use type_parser::parse_edt_effective_type;
+pub(crate) use type_parser::parse_edt_type_name;
 pub(crate) use type_parser::parse_type_xml as parse_type_description;
 pub(crate) use type_parser::parse_xml_type_token;
 mod web_service;
@@ -34,7 +36,11 @@ pub use catalog::{
     parse_external_data_processor_xml, parse_external_report_xml, parse_palette_color_xml,
     parse_queue_xml, parse_report_xml, parse_task_xml,
 };
-pub use command::{parse_command_from_bsl_path, parse_command_xml};
+pub use command::{
+    parse_command_from_bsl_path, parse_command_from_bsl_path_in,
+    parse_command_from_bsl_path_with_owner_in, parse_command_from_bsl_path_with_reader_in,
+    parse_command_xml,
+};
 pub use common_attribute::parse_common_attribute_xml;
 pub use common_module::parse_common_module_xml;
 pub use constant::parse_constant_xml;
@@ -43,8 +49,16 @@ pub use defined_type::parse_defined_type_xml;
 pub use enum_parser::parse_enum_xml;
 pub(crate) use enum_parser::parse_enum_xml_with_options;
 pub use event_subscription::parse_event_subscription_xml;
-pub use form::{parse_form_from_bsl_path, parse_form_xml};
-pub use form_sidecar::{parse_ordinary_form_sidecar, read_ordinary_form_sidecar, SidecarRejection};
+pub use form::{
+    parse_form_from_bsl_path, parse_form_from_bsl_path_in, parse_form_from_bsl_path_with_owner_in,
+    parse_form_from_bsl_path_with_reader_in, parse_form_xml,
+};
+pub use form_sidecar::{
+    find_ordinary_binary_companion_sidecar, find_ordinary_binary_companion_sidecar_in,
+    ordinary_binary_companion_sidecar, ordinary_sidecar_is_stale_at, parse_ordinary_form_sidecar,
+    read_ordinary_form_sidecar, SidecarRejection,
+};
+pub use helpers::{parse_edt_owner_children_xml, EdtOwnerChildren};
 pub use http_service::parse_http_service_xml;
 pub use integration_service::parse_integration_service_xml;
 pub use predefined_parser::parse_predefined_xml;
@@ -63,6 +77,10 @@ pub use web_service::parse_web_service_xml;
 /// from its file stem without building the object's fields and rich properties.
 pub fn declared_metadata_name(xml: &str) -> Option<String> {
     let doc = helpers::parse_xml(xml).ok()?;
+    let root = doc.root_element();
+    if helpers::is_edt_mdclass_root(root) {
+        return Some(helpers::child_text(root, "name").unwrap_or("").to_owned());
+    }
     let owner = helpers::find_mdo_element(&doc)?;
     let properties = helpers::find_child(owner, "Properties")?;
     Some(helpers::child_text(properties, "Name").unwrap_or("").to_owned())
@@ -1173,6 +1191,31 @@ mod tests {
     }
 
     #[test]
+    fn a_task_has_a_description_unless_its_length_is_zero() {
+        let task = |length: u32| {
+            parse_task_xml(&format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Task uuid="...">
+        <Properties>
+            <Name>ЗадачаИсполнителя</Name>
+            <DescriptionLength>{length}</DescriptionLength>
+        </Properties>
+    </Task>
+</MetaDataObject>"#
+            ))
+            .unwrap()
+        };
+
+        let described = task(150);
+        let description = described.find_attribute("Наименование").expect("Наименование");
+        assert_eq!(description.name_en.as_deref(), Some("Description"));
+        assert_eq!(description.attr_type, crate::AttributeType::String { length: Some(150) });
+
+        assert!(task(0).find_attribute("Наименование").is_none());
+    }
+
+    #[test]
     fn test_exchange_plan_standard_attributes() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
@@ -1280,10 +1323,10 @@ mod tests {
         assert_eq!(register.chart_of_accounts(), Some("План1"));
     }
 
-    /// The shape of an accounting register's query tables follows from four properties — the
-    /// correspondence flag, the chart of accounts, and each dimension's and resource's balance
-    /// flag — so all four must survive the parse. Other register kinds have none of them and
-    /// must report "unknown", not "false".
+    /// The shape of an accounting register's query tables follows from five properties — the
+    /// correspondence flag, the chart of accounts, the period adjustment length, and each
+    /// dimension's and resource's balance flag — so all five must survive the parse. Other
+    /// register kinds have none of them and must report "unknown", not "false".
     #[test]
     fn accounting_register_reads_the_properties_its_query_tables_depend_on() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1293,6 +1336,7 @@ mod tests {
             <Name>План1</Name>
             <ChartOfAccounts>ChartOfAccounts.План1</ChartOfAccounts>
             <Correspondence>true</Correspondence>
+            <PeriodAdjustmentLength>1</PeriodAdjustmentLength>
         </Properties>
         <ChildObjects>
             <Dimension uuid="33333333-3333-3333-3333-333333333331">
@@ -1330,6 +1374,7 @@ mod tests {
         let register = parse_accounting_register_xml(xml).unwrap();
         assert_eq!(register.correspondence(), Some(true));
         assert_eq!(register.chart_of_accounts(), Some("План1"));
+        assert_eq!(register.period_adjustment_length(), Some(1));
         let balance = |name: &str| {
             register.dimensions().iter().find(|d| d.name() == name).and_then(|d| d.balance())
         };
@@ -1346,11 +1391,13 @@ mod tests {
     <AccumulationRegister uuid="44444444-4444-4444-4444-444444444444">
         <Properties>
             <Name>Остатки1</Name>
+            <PeriodAdjustmentLength>1</PeriodAdjustmentLength>
         </Properties>
     </AccumulationRegister>
 </MetaDataObject>"#;
         let register = parse_accumulation_register_xml(xml).unwrap();
         assert_eq!(register.correspondence(), None);
         assert_eq!(register.chart_of_accounts(), None);
+        assert_eq!(register.period_adjustment_length(), None);
     }
 }

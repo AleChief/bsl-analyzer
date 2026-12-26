@@ -210,7 +210,18 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
     }
     outline.finish(response()).unwrap();
     {
-        let index = session.worktree_index().unwrap().unwrap();
+        let mut index = None;
+        wait(|| match session.worktree_index() {
+            Ok(live) => {
+                index = live;
+                index.is_some()
+            }
+            Err(error) => {
+                assert_eq!(error, LOADING);
+                false
+            }
+        });
+        let index = index.unwrap();
         assert_eq!(index.files.modules.len(), 1);
         let mut store = Store::open(&cache.search_db_path()).unwrap();
         for (path, text) in [
@@ -232,11 +243,24 @@ fn worktree_busy_engine_reopens_only_proven_base_rows_and_keeps_session_hits() {
         }
         let _busy = state.search_engine().lock().unwrap();
         let cancel = CancellationToken::new();
+        // The base owner may still be checking for drift, and a contended resident refuses a read
+        // with "retry". Repeat only that refusal, and only against this same publication.
         let search = |query: &str| {
-            crate::tools::search::worktree_code(&session, &index, &cancel, query, 1)
-                .unwrap()
-                .structured_content
-                .unwrap()
+            let mut answer = None;
+            wait(|| {
+                match crate::tools::search::worktree_code(&session, &index, &cancel, query, 1) {
+                    Ok(found) => answer = Some(found.structured_content.unwrap()),
+                    Err(failure) => {
+                        let error = failure.expect_error();
+                        assert_eq!(error.message, LOADING, "{error:?}");
+                        if let Ok(Some(live)) = session.worktree_index() {
+                            assert!(Arc::ptr_eq(&index, &live), "the publication was replaced");
+                        }
+                    }
+                }
+                answer.is_some()
+            });
+            answer.unwrap()
         };
         for (name, origin) in
             [("MainOnly", "shared"), ("BothCopies", "shared"), ("SavedWorktree", "session")]
@@ -364,9 +388,14 @@ fn content_free_rescan_keeps_the_published_index() {
 
 #[test]
 fn unreadable_request_retry_keeps_an_unchanged_publication() {
-    with_saved_module(None, |_, session, _, path| {
+    with_saved_module(None, |_, session, pool, path| {
         let view = session.diagnostics().worktree.as_ref().unwrap();
-        fs::write(path, [0xff]).unwrap();
+        // Writes through a link in an unwatched directory raise no event: otherwise the
+        // watcher may start its own rebuild before the retry looks at the file.
+        let unwatched = stdx::test_temp::tempdir().unwrap();
+        let link = unwatched.path().join("Module.bsl");
+        fs::hard_link(path, &link).unwrap();
+        fs::write(&link, [0xff]).unwrap();
         view.notify(path);
         wait(
             || matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 1),
@@ -383,8 +412,19 @@ fn unreadable_request_retry_keeps_an_unchanged_publication() {
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, index.as_ref().unwrap())));
         drop(published);
-        fs::write(path, "Procedure Fixed()\nEndProcedure\n").unwrap();
+        // Hold publication permits so periodic reconcile cannot publish before retry_unread runs.
+        let busy = [pool.acquire(|| false).unwrap(), pool.acquire(|| false).unwrap()];
+        // Switching from Unreadable `[0xff]` to V8-protected binary is a classification change.
+        let mut v8_payload = bsl_metadata::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        v8_payload.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        fs::write(&link, &v8_payload).unwrap();
+        assert!(
+            view.retry_unread(path),
+            "retry_unread must notify when an Unreadable file becomes ProtectedBinary"
+        );
+        fs::write(&link, "Procedure Fixed()\nEndProcedure\n").unwrap();
         assert!(view.retry_unread(path));
+        drop(busy);
         wait(
             || matches!(session.worktree_index(), Ok(Some(ref live)) if live.files.unread_files() == 0),
         );

@@ -1,5 +1,4 @@
 use bsl_platform::{standard_attributes_for, MdoTemplateKind, ObjectView, StandardKind};
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::OnceLock;
@@ -59,6 +58,11 @@ pub enum MdoType {
     /// mapping yields `None`. It exists so the call graph can carry role → object reference
     /// edges to a role node.
     Role,
+    /// A scheduled job (`РегламентноеЗадание`) — binds a schedule to an exported common-module
+    /// handler method. Like [`MdoType::EventSubscription`] it is excluded from [`MdoType::all`]
+    /// and carries no manager/ref type; it exists so the call graph can carry `scheduled_job`
+    /// edges from the job to its handler.
+    ScheduledJob,
 }
 
 impl FromStr for MdoType {
@@ -77,12 +81,14 @@ impl FromStr for MdoType {
             "регистрбухгалтерии" | "accountingregister" => {
                 Ok(Self::AccountingRegister)
             }
-            "регистррасчета" | "calculationregister" => Ok(Self::CalculationRegister),
+            "регистррасчета" | "регистррасчёта" | "calculationregister" => {
+                Ok(Self::CalculationRegister)
+            }
             "планвидовхарактеристик" | "chartofcharacteristictypes" => {
                 Ok(Self::ChartOfCharacteristicTypes)
             }
             "плансчетов" | "chartofaccounts" => Ok(Self::ChartOfAccounts),
-            "планвидоврасчета" | "chartofcalculationtypes" => {
+            "планвидоврасчета" | "планвидоврасчёта" | "chartofcalculationtypes" => {
                 Ok(Self::ChartOfCalculationTypes)
             }
             "бизнеспроцесс" | "businessprocess" => Ok(Self::BusinessProcess),
@@ -109,7 +115,15 @@ impl FromStr for MdoType {
             }
             "подсистема" | "subsystem" => Ok(Self::Subsystem),
             "роль" | "role" => Ok(Self::Role),
-            _ => Err(format!("Unknown MDO type: {}", s)),
+            "регламентноезадание" | "scheduledjob" => Ok(Self::ScheduledJob),
+            _ => match Self::from_plural(s) {
+                Some(singular) => Err(format!(
+                    "Unknown MDO type: {s}. Did you mean '{}' (or '{}')?",
+                    singular.russian_name(),
+                    singular.english_name()
+                )),
+                None => Err(format!("Unknown MDO type: {s}")),
+            },
         }
     }
 }
@@ -155,6 +169,7 @@ impl MdoType {
             Self::EventSubscription => "ПодпискаНаСобытие",
             Self::Subsystem => "Подсистема",
             Self::Role => "Роль",
+            Self::ScheduledJob => "РегламентноеЗадание",
         }
     }
 
@@ -185,6 +200,7 @@ impl MdoType {
             Self::EventSubscription => "EventSubscription",
             Self::Subsystem => "Subsystem",
             Self::Role => "Role",
+            Self::ScheduledJob => "ScheduledJob",
         }
     }
 
@@ -221,7 +237,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => return None,
+            | Self::Role
+            | Self::ScheduledJob => return None,
         })
     }
 
@@ -288,7 +305,7 @@ impl MdoType {
             }
             "константы" | "constants" => Some(Self::Constant),
             "обработки" | "dataprocessors" => Some(Self::DataProcessor),
-            "отчеты" | "reports" => Some(Self::Report),
+            "отчеты" | "отчёты" | "reports" => Some(Self::Report),
             "очереди" | "queues" => Some(Self::Queue),
             "цветапалитры" | "palettecolors" => Some(Self::PaletteColor),
             "общиемодули" | "commonmodules" => Some(Self::CommonModule),
@@ -346,7 +363,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => None,
+            | Self::Role
+            | Self::ScheduledJob => None,
         }
     }
 
@@ -376,7 +394,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => None,
+            | Self::Role
+            | Self::ScheduledJob => None,
         }
     }
 
@@ -408,7 +427,8 @@ impl MdoType {
             | Self::CommonModule
             | Self::EventSubscription
             | Self::Subsystem
-            | Self::Role => None,
+            | Self::Role
+            | Self::ScheduledJob => None,
         }
     }
 
@@ -435,55 +455,7 @@ impl MdoType {
     }
 
     pub fn is_plural_form(s: &str) -> bool {
-        static PLURAL_FORMS: OnceLock<FxHashSet<String>> = OnceLock::new();
-
-        let set = PLURAL_FORMS.get_or_init(|| {
-            let mut set = FxHashSet::default();
-            set.insert("документы".to_string());
-            set.insert("documents".to_string());
-            set.insert("справочники".to_string());
-            set.insert("catalogs".to_string());
-            set.insert("регистрысведений".to_string());
-            set.insert("informationregisters".to_string());
-            set.insert("регистрынакопления".to_string());
-            set.insert("accumulationregisters".to_string());
-            set.insert("регистрыбухгалтерии".to_string());
-            set.insert("accountingregisters".to_string());
-            set.insert("регистрырасчета".to_string());
-            set.insert("calculationregisters".to_string());
-            set.insert("планывидовхарактеристик".to_string());
-            set.insert("chartsofcharacteristictypes".to_string());
-            set.insert("планысчетов".to_string());
-            set.insert("chartsofaccounts".to_string());
-            set.insert("планывидоврасчета".to_string());
-            set.insert("chartsofcalculationtypes".to_string());
-            set.insert("бизнеспроцессы".to_string());
-            set.insert("businessprocesses".to_string());
-            set.insert("задачи".to_string());
-            set.insert("tasks".to_string());
-            set.insert("перечисления".to_string());
-            set.insert("enums".to_string());
-            set.insert("планыобмена".to_string());
-            set.insert("exchangeplans".to_string());
-            set.insert("внешниеисточникиданных".to_string());
-            set.insert("externaldatasources".to_string());
-            set.insert("константы".to_string());
-            set.insert("constants".to_string());
-            set.insert("обработки".to_string());
-            set.insert("dataprocessors".to_string());
-            set.insert("отчеты".to_string());
-            set.insert("отчёты".to_string());
-            set.insert("reports".to_string());
-            set.insert("очереди".to_string());
-            set.insert("queues".to_string());
-            set.insert("цветапалитры".to_string());
-            set.insert("palettecolors".to_string());
-            set.insert("общиемодули".to_string());
-            set.insert("commonmodules".to_string());
-            set
-        });
-
-        set.contains(&s.fold_lower())
+        Self::from_plural(s).is_some()
     }
 }
 
@@ -539,6 +511,55 @@ pub(crate) fn object_standard_template(mdo_type: MdoType) -> Option<MdoTemplateK
         MdoType::ChartOfCalculationTypes => Some(MdoTemplateKind::ChartOfCalculationTypes),
         MdoType::InformationRegister => Some(MdoTemplateKind::InformationRegister),
         _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StandardAttrProps {
+    #[serde(default)]
+    pub(crate) code_is_numeric: Option<bool>,
+    #[serde(default)]
+    pub(crate) code_length: Option<u32>,
+    #[serde(default)]
+    pub(crate) number_is_numeric: Option<bool>,
+    #[serde(default)]
+    pub(crate) number_length: Option<u32>,
+    #[serde(default)]
+    pub(crate) hierarchical: Option<bool>,
+    #[serde(default)]
+    pub(crate) hierarchy_folders_and_items: Option<bool>,
+    #[serde(default)]
+    pub(crate) check_unique: Option<bool>,
+    #[serde(default)]
+    pub(crate) code_series: Option<crate::enums::CodeSeries>,
+}
+
+impl StandardAttrProps {
+    fn apply_overlay(&mut self, overlay: &Self) {
+        if overlay.code_is_numeric.is_some() {
+            self.code_is_numeric = overlay.code_is_numeric;
+        }
+        if overlay.code_length.is_some() {
+            self.code_length = overlay.code_length;
+        }
+        if overlay.number_is_numeric.is_some() {
+            self.number_is_numeric = overlay.number_is_numeric;
+        }
+        if overlay.number_length.is_some() {
+            self.number_length = overlay.number_length;
+        }
+        if overlay.hierarchical.is_some() {
+            self.hierarchical = overlay.hierarchical;
+        }
+        if overlay.hierarchy_folders_and_items.is_some() {
+            self.hierarchy_folders_and_items = overlay.hierarchy_folders_and_items;
+        }
+        if overlay.check_unique.is_some() {
+            self.check_unique = overlay.check_unique;
+        }
+        if overlay.code_series.is_some() {
+            self.code_series = overlay.code_series;
+        }
     }
 }
 
@@ -609,6 +630,15 @@ pub struct MetadataObject {
     /// could not be interpreted. This blocks inheriting an older absence proof.
     #[serde(default)]
     pub unknown_conditional_standard_attributes: Vec<String>,
+    /// Effective standard-attribute scalar properties tracked across extension overlays
+    /// so partial overrides (e.g. `codeType` without `codeLength` or vice versa) re-derive
+    /// the combined standard attribute type accurately.
+    #[serde(default)]
+    pub(crate) standard_props: StandardAttrProps,
+    /// Names of adopted attributes whose EDT declaration omitted `<type>` (and had no
+    /// active `<typeExtension>`), so overlaying them preserves the base attribute's type.
+    #[serde(default)]
+    pub(crate) inherited_type_attributes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,22 +820,53 @@ pub fn is_standard_attribute_name(name: &str) -> bool {
     names.contains(&name.fold_lower())
 }
 
+/// Whether `name` is the Russian or English name of a standard attribute synthesized onto
+/// objects of kind `mdo_type` (both platform-template attributes and kind-specific synthesized
+/// ones such as `Вид`/`Забалансовый` on `ChartOfAccounts`). Case-insensitive.
+pub fn is_standard_attribute_for(mdo_type: MdoType, name: &str) -> bool {
+    let in_template = object_standard_template(mdo_type).is_some_and(|template| {
+        standard_attributes_for(template, ObjectView::Object).iter().any(|spec| {
+            stdx::case::eq_ignore_case(spec.kind.russian_name(), name)
+                || stdx::case::eq_ignore_case(spec.kind.english_name(), name)
+        })
+    });
+    if in_template {
+        return true;
+    }
+    let any_eq = |names: &[&str]| names.iter().any(|n| stdx::case::eq_ignore_case(name, n));
+    match mdo_type {
+        MdoType::ChartOfAccounts => any_eq(&["Вид", "Type", "Забалансовый", "OffBalance"]),
+        MdoType::Queue => any_eq(&["Позиция", "Position", "КоличествоПопыток", "AttemptCount"]),
+        MdoType::InformationRegister | MdoType::AccumulationRegister => any_eq(&[
+            "Активность",
+            "Active",
+            "НомерСтроки",
+            "LineNumber",
+            "Регистратор",
+            "Recorder",
+            "Период",
+            "Period",
+        ]),
+        MdoType::AccountingRegister | MdoType::CalculationRegister => any_eq(&[
+            "Активность",
+            "Active",
+            "НомерСтроки",
+            "LineNumber",
+            "Регистратор",
+            "Recorder",
+        ]),
+        _ => false,
+    }
+}
+
 /// Whether `name` is the name (Russian or English) of a standard attribute of a document:
 /// the subset of [`is_standard_attribute_name`] the platform gives a document object, so
 /// `Код` or `Период` do not pass. Case-insensitive.
 pub fn is_document_standard_attribute_name(name: &str) -> bool {
-    bsl_platform::standard_attributes_for(
-        bsl_platform::MdoTemplateKind::Document,
-        bsl_platform::ObjectView::Object,
-    )
-    .iter()
-    .any(|spec| {
-        stdx::case::eq_ignore_case(spec.kind.russian_name(), name)
-            || stdx::case::eq_ignore_case(spec.kind.english_name(), name)
-    })
+    is_standard_attribute_for(MdoType::Document, name)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AttributeType {
     String {
         length: Option<u32>,
@@ -962,6 +1023,13 @@ impl PlatformValueType {
             Self::ReportBuilder => "ПостроительОтчета",
         }
     }
+
+    pub fn english_name(self) -> String {
+        match self {
+            Self::SettingsComposer => "DataCompositionSettingsComposer".to_string(),
+            other => format!("{other:?}"),
+        }
+    }
 }
 
 impl MetadataObject {
@@ -991,6 +1059,8 @@ impl MetadataObject {
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
+            standard_props: StandardAttrProps::default(),
+            inherited_type_attributes: Vec::new(),
         }
     }
 
@@ -1025,6 +1095,8 @@ impl MetadataObject {
             common_attributes_open: false,
             known_absent_standard_attributes: Vec::new(),
             unknown_conditional_standard_attributes: Vec::new(),
+            standard_props: StandardAttrProps::default(),
+            inherited_type_attributes: Vec::new(),
         }
     }
 
@@ -1056,9 +1128,23 @@ impl MetadataObject {
         }
 
         for attr in &overlay.attributes {
+            let mut attr = attr.clone();
+            if overlay
+                .inherited_type_attributes
+                .iter()
+                .any(|name| stdx::case::eq_ignore_case(name, &attr.name))
+            {
+                if let Some(existing) = self
+                    .attributes
+                    .iter()
+                    .find(|existing| stdx::case::eq_ignore_case(&existing.name, &attr.name))
+                {
+                    attr.attr_type = existing.attr_type.clone();
+                }
+            }
             self.attributes
                 .retain(|existing| !stdx::case::eq_ignore_case(&existing.name, &attr.name));
-            self.attributes.push(attr.clone());
+            self.attributes.push(attr);
         }
 
         for tabular_section in &overlay.tabular_sections {
@@ -1112,6 +1198,12 @@ impl MetadataObject {
         if overlay.max_ext_dimension_count.is_some() {
             self.max_ext_dimension_count = overlay.max_ext_dimension_count;
         }
+        if let Some(code_series) = overlay.standard_props.code_series {
+            self.code_series = code_series;
+        }
+        if let Some(check_unique) = overlay.standard_props.check_unique {
+            self.check_unique = check_unique;
+        }
 
         for name in &overlay.unknown_conditional_standard_attributes {
             self.known_absent_standard_attributes
@@ -1141,6 +1233,136 @@ impl MetadataObject {
                 .retain(|name| !stdx::case::eq_ignore_case(name, &attribute.name));
             self.unknown_conditional_standard_attributes
                 .retain(|name| !stdx::case::eq_ignore_case(name, &attribute.name));
+        }
+
+        // Resetting `DependenceOnCalculationTypes` to `DontUse` removes both
+        // `ПериодДействияБазовый` and the three derived dependency tabular sections.
+        if self.mdo_type == MdoType::ChartOfCalculationTypes
+            && overlay
+                .known_absent_standard_attributes
+                .iter()
+                .any(|name| stdx::case::eq_ignore_case(name, "ПериодДействияБазовый"))
+        {
+            self.tabular_sections.retain(|ts| {
+                !matches!(
+                    ts.name_en(),
+                    Some(
+                        "BaseCalculationTypes"
+                            | "LeadingCalculationTypes"
+                            | "DisplacingCalculationTypes"
+                    )
+                ) && !stdx::case::eq_ignore_case(ts.name(), "БазовыеВидыРасчета")
+                    && !stdx::case::eq_ignore_case(ts.name(), "ВедущиеВидыРасчета")
+                    && !stdx::case::eq_ignore_case(ts.name(), "ВытесняющиеВидыРасчета")
+            });
+        }
+
+        // Reconcile composite standard attributes (`Код`, `Номер`, `ЭтоГруппа`) from the
+        // merged scalar properties so partial extension overrides (e.g. `codeType` without
+        // `codeLength`, or `codeLength` without `codeType`) derive the exact combined type.
+        self.standard_props.apply_overlay(&overlay.standard_props);
+        if matches!(
+            self.mdo_type,
+            MdoType::Catalog
+                | MdoType::ChartOfCalculationTypes
+                | MdoType::ChartOfAccounts
+                | MdoType::ChartOfCharacteristicTypes
+                | MdoType::ExchangePlan
+        ) && (overlay.standard_props.code_is_numeric.is_some()
+            || overlay.standard_props.code_length.is_some())
+        {
+            if let Some(len) = self.standard_props.code_length.filter(|&l| l > 0) {
+                let code_type =
+                    if matches!(self.mdo_type, MdoType::Catalog | MdoType::ChartOfCalculationTypes)
+                        && self.standard_props.code_is_numeric == Some(true)
+                    {
+                        AttributeType::Number { precision: len.min(u8::MAX as u32) as u8, scale: 0 }
+                    } else {
+                        AttributeType::String { length: Some(len) }
+                    };
+                if let Some(attr) =
+                    self.attributes.iter_mut().find(|a| stdx::case::eq_ignore_case(&a.name, "Код"))
+                {
+                    attr.attr_type = code_type;
+                } else if !self
+                    .known_absent_standard_attributes
+                    .iter()
+                    .any(|n| stdx::case::eq_ignore_case(n, "Код"))
+                {
+                    self.attributes.push(Attribute {
+                        name: "Код".to_string(),
+                        name_en: Some("Code".to_string()),
+                        attr_type: code_type,
+                    });
+                }
+            }
+        }
+        if matches!(self.mdo_type, MdoType::Document | MdoType::BusinessProcess | MdoType::Task)
+            && (overlay.standard_props.number_is_numeric.is_some()
+                || overlay.standard_props.number_length.is_some())
+        {
+            if let Some(len) = self.standard_props.number_length.filter(|&l| l > 0) {
+                let num_type = if self.standard_props.number_is_numeric == Some(true) {
+                    AttributeType::Number { precision: len.min(u8::MAX as u32) as u8, scale: 0 }
+                } else {
+                    AttributeType::String { length: Some(len) }
+                };
+                if let Some(attr) = self
+                    .attributes
+                    .iter_mut()
+                    .find(|a| stdx::case::eq_ignore_case(&a.name, "Номер"))
+                {
+                    attr.attr_type = num_type;
+                } else if !self
+                    .known_absent_standard_attributes
+                    .iter()
+                    .any(|n| stdx::case::eq_ignore_case(n, "Номер"))
+                {
+                    self.attributes.push(Attribute {
+                        name: "Номер".to_string(),
+                        name_en: Some("Number".to_string()),
+                        attr_type: num_type,
+                    });
+                }
+            }
+        }
+        // For Adopted overlays (which inherit omitted properties from base), re-derive
+        // `ЭтоГруппа` from the merged `hierarchical` + `hierarchyType` pair (both proven
+        // present and proven absent).
+        if self.mdo_type == MdoType::Catalog
+            && overlay.object_belonging == crate::ObjectBelonging::Adopted
+            && (overlay.standard_props.hierarchical.is_some()
+                || overlay.standard_props.hierarchy_folders_and_items.is_some())
+        {
+            if self.standard_props.hierarchical == Some(true)
+                && self.standard_props.hierarchy_folders_and_items == Some(true)
+            {
+                self.known_absent_standard_attributes
+                    .retain(|n| !stdx::case::eq_ignore_case(n, "ЭтоГруппа"));
+                self.unknown_conditional_standard_attributes
+                    .retain(|n| !stdx::case::eq_ignore_case(n, "ЭтоГруппа"));
+                if !self.attributes.iter().any(|a| stdx::case::eq_ignore_case(&a.name, "ЭтоГруппа"))
+                {
+                    self.attributes.push(Attribute {
+                        name: "ЭтоГруппа".to_string(),
+                        name_en: Some("IsFolder".to_string()),
+                        attr_type: AttributeType::Boolean,
+                    });
+                }
+            } else if self.standard_props.hierarchical == Some(false)
+                || self.standard_props.hierarchy_folders_and_items == Some(false)
+            {
+                self.attributes.retain(|a| !stdx::case::eq_ignore_case(&a.name, "ЭтоГруппа"));
+                self.unknown_conditional_standard_attributes
+                    .retain(|n| !stdx::case::eq_ignore_case(n, "ЭтоГруппа"));
+                if !self
+                    .known_absent_standard_attributes
+                    .iter()
+                    .any(|n| stdx::case::eq_ignore_case(n, "ЭтоГруппа"))
+                {
+                    self.known_absent_standard_attributes.push("ЭтоГруппа".to_string());
+                }
+            }
         }
 
         crate::common_attribute::merge_common_attribute_fields(
@@ -1381,6 +1603,8 @@ impl MetadataObject {
                     .iter()
                     .map(String::capacity)
                     .sum::<usize>();
+        bytes += stdx::heap::vec_bytes::<String>(self.inherited_type_attributes.len())
+            + self.inherited_type_attributes.iter().map(String::capacity).sum::<usize>();
         bytes += stdx::heap::vec_bytes::<crate::common_attribute::CommonAttributeField>(
             self.common_attributes.len(),
         ) + self
@@ -1396,6 +1620,50 @@ impl MetadataObject {
             .map(crate::common_attribute::CommonAttributeField::estimated_heap_size)
             .sum::<usize>();
         bytes
+    }
+}
+
+impl AttributeType {
+    /// Format this attribute type for display in Russian (`english = false`) or English
+    /// (`english = true`), expanding composite types into `" | "`-separated variants.
+    pub fn format_for_locale(&self, english: bool) -> String {
+        if let Self::Composite { types } = self {
+            return if types.is_empty() {
+                (if english {
+                    "Composite (empty)"
+                } else {
+                    "Составной тип (пусто)"
+                })
+                .to_string()
+            } else {
+                types.iter().map(|t| t.format_for_locale(english)).collect::<Vec<_>>().join(" | ")
+            };
+        }
+        if !english {
+            return self.to_string();
+        }
+        match self {
+            Self::String { length: Some(len) } => format!("String({len})"),
+            Self::String { length: None } => "String".to_string(),
+            Self::Number { precision, scale } => format!("Number({precision}, {scale})"),
+            Self::Boolean => "Boolean".to_string(),
+            Self::Date => "Date".to_string(),
+            Self::DateTime => "DateTime".to_string(),
+            Self::Ref { mdo_type, name } => format!("{}.{name}", mdo_type.english_name()),
+            Self::InformationRegisterRecordManager { name } => {
+                format!("InformationRegisterRecordManager.{name}")
+            }
+            Self::AnyRef => "AnyRef".to_string(),
+            Self::AnyObjectRef { mdo_type } => mdo_type.english_name().to_string(),
+            Self::Uuid => "UUID".to_string(),
+            Self::ValueStorage => "ValueStorage".to_string(),
+            Self::DefinedType { name } => format!("DefinedType.{name}"),
+            Self::CharacteristicValue { name } => format!("ChartOfCharacteristicTypes.{name}"),
+            Self::Platform(pvt) => pvt.english_name(),
+            Self::PlatformNamed(name) | Self::UnknownNamed(name) => name.clone(),
+            Self::Unknown => "Unknown".to_string(),
+            Self::Composite { .. } => unreachable!(),
+        }
     }
 }
 
@@ -1762,6 +2030,28 @@ mod tests {
         assert_eq!(MdoType::EventSubscription.manager_type_prefix(), None);
         // Excluded from the enumerated set so it never surfaces in MDO completion.
         assert!(!MdoType::all().contains(&MdoType::EventSubscription));
+    }
+
+    #[test]
+    fn test_scheduled_job_parses_and_names_but_is_typeless() {
+        assert_eq!("РегламентноеЗадание".parse::<MdoType>().ok(), Some(MdoType::ScheduledJob));
+        assert_eq!("ScheduledJob".parse::<MdoType>().ok(), Some(MdoType::ScheduledJob));
+        assert_eq!(MdoType::ScheduledJob.russian_name(), "РегламентноеЗадание");
+        assert_eq!(MdoType::ScheduledJob.english_name(), "ScheduledJob");
+        assert_eq!(MdoType::ScheduledJob.manager_type_prefix(), None);
+        assert!(!MdoType::all().contains(&MdoType::ScheduledJob));
+    }
+
+    #[test]
+    fn is_standard_attribute_for_respects_mdo_kind_and_register_fields() {
+        assert!(!is_standard_attribute_for(MdoType::Document, "Код"));
+        assert!(is_standard_attribute_for(MdoType::Catalog, "Код"));
+        assert!(is_standard_attribute_for(MdoType::Document, "Номер"));
+        assert!(is_standard_attribute_for(MdoType::AccumulationRegister, "Период"));
+        assert!(is_standard_attribute_for(MdoType::AccumulationRegister, "Регистратор"));
+        assert!(is_standard_attribute_for(MdoType::AccountingRegister, "Активность"));
+        assert!(!is_standard_attribute_for(MdoType::AccountingRegister, "Период"));
+        assert!(!is_standard_attribute_for(MdoType::AccumulationRegister, "Количество"));
     }
 
     #[test]

@@ -25,6 +25,12 @@ from typing import Any
 VERSION_RE = re.compile(r"com\._1c\.g5\.v8\.dt\.platform_v(\d+)\.(\d+)\.(\d+)(?:_|\.jar)")
 TYPE_REF_RE = re.compile(r"/types/([^/#]+)\.type")
 
+# Former English names that EDT keeps next to the current one. Their records only
+# date the current element and never reach the output.
+FORMER_TYPE_NAMES = {"NotifyDescription"}
+FORMER_PROPERTY_KEYS = {("FileDialog", "checkfileexist")}
+CALLBACK_TYPE_NAMES = {"CallbackDescription", *FORMER_TYPE_NAMES}
+
 
 def parse_version(path: Path) -> tuple[int, int, int] | None:
     if ".doc_" in path.name or "platform.doc" in path.name:
@@ -37,6 +43,10 @@ def parse_version(path: Path) -> tuple[int, int, int] | None:
 
 def version_str(ver: tuple[int, int, int]) -> str:
     return f"{ver[0]}.{ver[1]}.{ver[2]}"
+
+
+def version_tuple(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
 
 
 VARIADIC_NAME_RE = re.compile(r"^([А-Яа-яЁёA-Za-z]+)1\1N$")
@@ -173,12 +183,10 @@ def parse_method(
     stem_to_ru: dict[str, str],
     *,
     mark_variadic: bool = True,
-    english_prefix: str | None = None,
     concat_variants: bool = False,
 ) -> dict[str, Any]:
     en = m.get("name") or ""
     ru = m.get("nameRu") or en
-    full_en = f"{english_prefix}.{en}" if english_prefix else en
     ctx = parse_context(m.get("environments"))
 
     ret_types: list[str] = []
@@ -220,7 +228,7 @@ def parse_method(
 
     out: dict[str, Any] = {
         "name": ru,
-        "english_name": full_en,
+        "english_name": en,
         "return_type": return_type,
         "parameters": flat_params,
         "context": ctx,
@@ -343,7 +351,7 @@ def load_jar_version(
             continue
         edt_en = root.get("name") or ""
         edt_ru = root.get("nameRu") or ""
-        if not edt_en or edt_en == "NotifyDescription":
+        if not edt_en:
             continue
         if not edt_ru:
             edt_ru = edt_en
@@ -381,12 +389,6 @@ def load_jar_version(
                     seen_p.add(k)
                     p_elems.append(ev)
 
-        template_placeholder = None
-        if ".&lt;" in en:
-            template_placeholder = en.split(".", 1)[1]
-        elif ".<" in en:
-            template_placeholder = en.split(".", 1)[1]
-
         for m in m_elems:
             men = m.get("name") or ""
             if not men or men == "?":
@@ -395,7 +397,6 @@ def load_jar_version(
                 m,
                 stem_to_ru,
                 mark_variadic=False,
-                english_prefix=template_placeholder,
             )
             # Match HBK semantics: `Map.Get` leaves `return_type` unset so
             # map-key refinement is not blocked by sticky `Any`,
@@ -443,10 +444,6 @@ def load_jar_version(
                 or en == "StandardAttributeDescriptions"
             ):
                 continue
-            # EDT keeps legacy English spelling `CheckFileExist` alongside
-            # `CheckFileExistence` for the same Russian property.
-            if en == "FileDialog" and pen == "CheckFileExist":
-                continue
             parsed = parse_property(p, stem_to_ru)
             # EDT marks `KeyAndValue.Value` and `XDTODataValue.Value` writable="true",
             # whereas 1C:Enterprise runtime and HBK make both read-only.
@@ -459,7 +456,7 @@ def load_jar_version(
         ctor_elems = [ch for ch in root if ch.tag.rsplit("}", 1)[-1] == "ctors"]
         for c in ctor_elems:
             c_params = parse_param_list(c, stem_to_ru, mark_variadic=False)
-            if not c_params and (c.get("code") is None or en == "CallbackDescription"):
+            if not c_params and (c.get("code") is None or en in CALLBACK_TYPE_NAMES):
                 continue
             # EDT splits `CallbackDescription` into `<ctors code="0"/>` plus a
             # `minParams="2"` overload, whereas 1C runtime and HBK allow omitting
@@ -545,6 +542,78 @@ def load_jar_version(
     }
 
 
+def type_identities(models: list[tuple[str, dict[str, Any]]]) -> dict[str, str]:
+    """What a type is called across versions, by its English name.
+
+    It is the Russian name, except where one version gives it to two types
+    (`ЭлементыФормы` is both `Controls` and `FormItems`): those stay apart.
+
+    Once a type is renamed, EDT leaves the Russian name of the former one empty
+    (`NotifyDescription` since 8.3.22), and the record repeats the English name
+    instead. That says nothing about the type, so the known name stays.
+    """
+    russian: dict[str, str] = {}
+    shared: set[str] = set()
+    for _, model in models:
+        holders: dict[str, str] = {}
+        for en, rec in model["types"].items():
+            if rec["name"] != en or en not in russian:
+                russian[en] = rec["name"]
+            if en not in FORMER_TYPE_NAMES and holders.setdefault(rec["name"], en) != en:
+                shared.add(rec["name"])
+    return {en: en if ru in shared else ru for en, ru in russian.items()}
+
+
+def introduced_versions(
+    section: str,
+    models: list[tuple[str, dict[str, Any]]],
+) -> dict[Any, str]:
+    """First version of every record of `section`, by its key.
+
+    EDT renames elements in English between releases (`NotifyDescription` became
+    `CallbackDescription`) while the Russian name stays. The key of a record holds
+    the English name, so a record is dated by the first version that has either
+    its key or its Russian name in the same type.
+
+    A constructor has no name of its own: it is dated by its type and parameter
+    names. One that replaces a shorter list by appending parameters is the same
+    constructor and keeps the date of the list it replaced. A list that only the
+    former name of the type still has counts as replaced.
+    """
+    identity = type_identities(models)
+    by_name: dict[Any, str] = {}
+    by_key: dict[Any, str] = {}
+    previous: dict[str, set[tuple[str, ...]]] = {}
+    for vs, model in models:
+        current: dict[str, set[tuple[str, ...]]] = {}
+        kept: dict[str, set[tuple[str, ...]]] = {}
+        names: dict[Any, tuple[str, Any]] = {}
+        for key, rec in model[section].items():
+            if section == "types":
+                names[key] = (identity[key], None)
+                continue
+            owner_en = rec.get("type_name", "")
+            owner = identity.get(owner_en, owner_en)
+            if section == "constructors":
+                current.setdefault(owner, set()).add(key[1])
+                if owner_en not in FORMER_TYPE_NAMES:
+                    kept.setdefault(owner, set()).add(key[1])
+                names[key] = (owner, key[1])
+            else:
+                names[key] = (owner, rec["name"].lower())
+        for key, name in names.items():
+            if name not in by_name:
+                extended = [
+                    by_name[name[0], old]
+                    for old in previous.get(name[0], set()) - kept.get(name[0], set())
+                    if name[1][: len(old)] == old
+                ]
+                by_name[name] = min(extended, key=version_tuple, default=vs)
+            by_key.setdefault(key, by_name[name])
+        previous = current
+    return by_key
+
+
 def merge_versions(
     jars: list[tuple[tuple[int, int, int], Path]],
     canonical_map: dict[str, dict[str, str]],
@@ -567,16 +636,18 @@ def merge_versions(
     }
 
     def accumulate(section: str, models: list[tuple[str, dict[str, Any]]]) -> list[dict[str, Any]]:
-        first_seen: dict[Any, str] = {}
+        introduced = introduced_versions(section, models)
         last_seen: dict[Any, str] = {}
         latest_rec: dict[Any, dict[str, Any]] = {}
         for vs, m in models:
             for k, rec in m[section].items():
-                first_seen.setdefault(k, vs)
                 last_seen[k] = vs
                 latest_rec[k] = rec
         out: list[dict[str, Any]] = []
         for k in sorted(latest_rec.keys(), key=lambda x: str(x).lower()):
+            former_type = latest_rec[k].get("type_name", k) in FORMER_TYPE_NAMES
+            if former_type or (section == "properties" and k in FORMER_PROPERTY_KEYS):
+                continue
             ls = last_seen[k]
             keep_ordinary = (
                 section == "properties"
@@ -586,8 +657,7 @@ def merge_versions(
             if ver_tuple[ls] < retain_floor and not keep_ordinary:
                 continue
             rec = dict(latest_rec[k])
-            fs = first_seen[k]
-            rec["min_version"] = fs
+            rec["min_version"] = introduced[k]
             if ls != latest_ver and not keep_ordinary:
                 rem = next_ver(ls)
                 if rem:
@@ -720,11 +790,38 @@ def verify_equivalence(
     if miss_ctors:
         failures.append(f"missing <=8.5.1 constructor types: {miss_ctors}")
 
+    # 3. Verify that no type, member or global function became newer than it was:
+    # a later date makes the analyzer call an old element unavailable.
+    def dates(corpus: dict[str, Any]) -> dict[tuple[str, str, str], str]:
+        type_ru = {t["english_name"]: t["name"] for t in corpus["types"]}
+        out: dict[tuple[str, str, str], str] = {}
+        for section in ("types", "methods", "properties", "global_functions"):
+            for rec in corpus[section]:
+                version = rec.get("min_version")
+                if not version or not re.fullmatch(r"\d+(\.\d+)*", version):
+                    continue
+                owner = rec.get("type_name") or ""
+                key = (section, type_ru.get(owner, owner), rec["name"])
+                if key not in out or version_tuple(version) < version_tuple(out[key]):
+                    out[key] = version
+        return out
+
+    now = dates(facts)
+    floor = min(now.values(), key=version_tuple)
+    for key, before in sorted(dates(prev).items()):
+        after = now.get(key)
+        allowed = max(before, floor, key=version_tuple)
+        if after and version_tuple(after) > version_tuple(allowed):
+            section, owner, name = key
+            title = f"{owner}.{name}" if owner else name
+            failures.append(f"{section}: {title} moved from {before} to {after}")
+
     if failures:
         raise SystemExit("Equivalence gate FAILED:\n  - " + "\n  - ".join(failures))
     print(
         f"Equivalence gate PASSED: {len(overlays.get('type_member_surface_attestations', []))} "
-        f"attested surfaces and {len(prev_ctor_types)} <=8.5.1 constructor types verified (0 regressions)."
+        f"attested surfaces, {len(prev_ctor_types)} <=8.5.1 constructor types and the dates of "
+        f"{len(now)} elements verified (0 regressions)."
     )
 
 

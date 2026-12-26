@@ -1,3 +1,5 @@
+mod enumerate;
+
 use std::collections::HashSet;
 use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
@@ -42,6 +44,7 @@ pub const METHOD_KEYED_QUERY_FAMILIES: &[&str] = &[
     "method_body_query",
     "method_sdbl_hir_query",
     "method_return_type_query",
+    "method_result_open_query",
     "proc_signature_query",
     "doc_see_signature_query",
     "structure_param_keys_query",
@@ -107,6 +110,7 @@ pub struct RootDatabaseImpl {
     files: Files,
     disk_file_opener: Option<Arc<dyn base_db::DiskFileOpener>>,
     frozen_file_content: Arc<OnceLock<Arc<base_db::FrozenFileContentSnapshot>>>,
+    pub(crate) frozen_metadata_dir_index: Option<Arc<OnceLock<Arc<metadata::SnapshotDirIndex>>>>,
 
     /// Per-config-root revision inputs, keyed by the canonical root path. Shared
     /// across cloned database handles (snapshots) so every handle reads and bumps
@@ -156,7 +160,19 @@ pub struct RootDatabaseImpl {
     /// [`FileRootLookupEpoch`] only after this is set, so a cold load that
     /// registers every file before any query does not rewrite the epoch per file.
     file_root_lookup_miss: Arc<AtomicBool>,
+
+    /// Cached result of [`Self::find_configuration_root`] per directory. Shared across
+    /// database clones (and batch snapshots) and cleared whenever workspace configs,
+    /// config revisions, or source roots change.
+    dir_config_root_cache: Arc<DirConfigRootCache>,
+
+    /// Cached result of `configuration_descriptor_in(main, &scoped).is_some()` for
+    /// [`Self::file_in_main_configuration`], keyed by `(main_root, exclusions_empty)`.
+    main_config_described: Arc<DashMap<PathBuf, bool, BuildHasherDefault<FxHasher>>>,
 }
+
+/// Shared directory-to-configuration-root cache for [`RootDatabaseImpl::find_configuration_root`].
+pub type DirConfigRootCache = DashMap<PathBuf, Option<PathBuf>, BuildHasherDefault<FxHasher>>;
 
 /// Invalidation token for a path lookup that observed no registration.
 ///
@@ -182,6 +198,8 @@ pub struct ReferenceSnapshot<'a> {
     roots: Vec<(base_db::SourceRootId, base_db::SourceRoot)>,
     content: Arc<base_db::FrozenFileContentSnapshot>,
     cache: Arc<GraphConfigCache>,
+    dir_config_root_cache: Arc<DirConfigRootCache>,
+    metadata_dir_index: Arc<OnceLock<Arc<metadata::SnapshotDirIndex>>>,
 }
 
 impl ReferenceSnapshot<'_> {
@@ -210,10 +228,17 @@ impl ReferenceSnapshot<'_> {
             source.vendor_support(),
             source.workspace_load_complete(),
         );
+        let ordinary_form_fingerprints =
+            crate::metadata::inspection::OrdinaryFormFingerprintsInput::try_get(source)
+                .map(|input| input.values(source));
+        let metadata_symlink_aliases =
+            crate::metadata::inspection::MetadataSymlinkAliasesInput::try_get(source)
+                .map(|input| input.values(source));
         let mut db =
             RootDatabaseImpl::new_inner_with_parent(false, Some(source.cancellation_token()));
         db.disk_file_opener.clone_from(&source.disk_file_opener);
         db.set_frozen_file_content(Arc::clone(&self.content));
+        db.frozen_metadata_dir_index = Some(Arc::clone(&self.metadata_dir_index));
         db.set_graph_config_cache(Arc::clone(&self.cache));
         for (root_id, root) in &self.roots {
             db.set_source_root(*root_id, root.clone());
@@ -221,6 +246,13 @@ impl ReferenceSnapshot<'_> {
         let files = db.files.clone();
         files.set_frozen_root_mappings(&mut db, &self.roots);
         db.set_workspace_configs_snapshot((*configs).clone());
+        db.set_dir_config_root_cache(Arc::clone(&self.dir_config_root_cache));
+        if let Some(fingerprints) = ordinary_form_fingerprints {
+            db.set_ordinary_form_fingerprints(fingerprints);
+        }
+        if let Some(aliases) = metadata_symlink_aliases {
+            db.set_metadata_symlink_aliases(aliases);
+        }
         for (root, listing) in listings {
             db.set_metadata_listing_snapshot(&root, listing);
         }
@@ -249,14 +281,68 @@ fn salsa_events_enabled_by_env() -> bool {
 fn overlay_common_modules(
     modules: impl Iterator<Item = Option<Arc<bsl_metadata::CommonModule>>>,
 ) -> Option<Arc<bsl_metadata::CommonModule>> {
-    modules.flatten().reduce(|base, overlay| {
-        if !overlay.adopts(&base) {
-            return overlay;
+    compose_common_modules(modules.flatten().map(|m| vec![m])).map(|composed| composed.module)
+}
+
+/// [`overlay_common_modules`] for a consumer that also reports whether the result is
+/// proven to be the effective module. Candidates from the same root never adopt one
+/// another, while a later root can still adopt a distinct identity from an earlier
+/// colliding root.
+fn compose_common_modules(
+    roots: impl IntoIterator<Item = Vec<Arc<bsl_metadata::CommonModule>>>,
+) -> Option<bsl_metadata::ComposedCommonModule> {
+    use bsl_metadata::traits::MdObject;
+    use bsl_metadata::ObjectBelonging;
+
+    // Distinct identity chains: `(effective_module, unresolved_adoption, owner_root_idx)`.
+    let mut chains: Vec<(Arc<bsl_metadata::CommonModule>, bool, usize)> = Vec::new();
+    let mut active: Option<usize> = None;
+    let mut resolution_incomplete = false;
+
+    for (root_idx, root_modules) in roots.into_iter().enumerate() {
+        let colliding_root = root_modules.len() > 1;
+        if colliding_root {
+            resolution_incomplete = true;
         }
-        let mut merged = Arc::unwrap_or_clone(base);
-        merged.apply_extension_overlay(&overlay);
-        Arc::new(merged)
-    })
+        for overlay in root_modules {
+            let matched = active
+                .filter(|&i| chains[i].2 < root_idx && overlay.adopts(&chains[i].0))
+                .or_else(|| {
+                    chains
+                        .iter()
+                        .rposition(|(m, _, owner_root)| *owner_root < root_idx && overlay.adopts(m))
+                });
+            if let Some(idx) = matched {
+                if active != Some(idx) {
+                    resolution_incomplete = true;
+                }
+                if colliding_root {
+                    // Keep prior-root chains intact so another colliding candidate in this
+                    // same root can still inherit from the same earlier base.
+                    let mut merged = Arc::unwrap_or_clone(Arc::clone(&chains[idx].0));
+                    merged.apply_extension_overlay(&overlay);
+                    let unresolved = chains[idx].1;
+                    active = Some(chains.len());
+                    chains.push((Arc::new(merged), unresolved, root_idx));
+                } else {
+                    Arc::make_mut(&mut chains[idx].0).apply_extension_overlay(&overlay);
+                    chains[idx].2 = root_idx;
+                    active = Some(idx);
+                }
+            } else {
+                let unresolved = overlay.object_belonging() == ObjectBelonging::Adopted;
+                if !chains.is_empty() || overlay.object_belonging() != ObjectBelonging::Own {
+                    resolution_incomplete = true;
+                }
+                active = Some(chains.len());
+                chains.push((overlay, unresolved, root_idx));
+            }
+        }
+    }
+
+    let idx = active?;
+    let (module, unresolved_adoption, _) = chains.swap_remove(idx);
+    Some(bsl_metadata::ComposedCommonModule { module, resolution_incomplete, unresolved_adoption })
 }
 
 impl Default for RootDatabaseImpl {
@@ -274,6 +360,7 @@ impl Clone for RootDatabaseImpl {
             files: self.files.clone(),
             disk_file_opener: self.disk_file_opener.clone(),
             frozen_file_content: Arc::clone(&self.frozen_file_content),
+            frozen_metadata_dir_index: self.frozen_metadata_dir_index.clone(),
             config_revisions: Arc::clone(&self.config_revisions),
             metadata_listings: Arc::clone(&self.metadata_listings),
             metadata_listings_present: Arc::clone(&self.metadata_listings_present),
@@ -285,6 +372,8 @@ impl Clone for RootDatabaseImpl {
             // handle must point at the same stats to keep counts consistent.
             salsa_events: self.salsa_events.clone(),
             file_root_lookup_miss: Arc::clone(&self.file_root_lookup_miss),
+            dir_config_root_cache: Arc::clone(&self.dir_config_root_cache),
+            main_config_described: Arc::clone(&self.main_config_described),
         }
     }
 }
@@ -304,6 +393,7 @@ impl RootDatabaseImpl {
             let mut revisions = FxHashMap::default();
             let mut texts = FxHashMap::default();
             let mut unreadable = Vec::new();
+            let mut protected = Vec::new();
             for (_, root) in &roots {
                 for file_id in root.iter() {
                     self.unwind_if_revision_cancelled();
@@ -324,15 +414,26 @@ impl RootDatabaseImpl {
                     if self.file_is_unread(file_id) {
                         unreadable.push(file_id);
                     }
+                    if self.file_is_protected(file_id) {
+                        protected.push(file_id);
+                    }
                 }
             }
             let aliases =
                 frozen.map(base_db::FrozenFileContentSnapshot::disk_aliases).unwrap_or_default();
             base_db::FrozenFileContentSnapshot::new(Arc::new(revisions), Arc::new(texts))
                 .with_unreadable_files(unreadable)
+                .with_protected_files(protected)
                 .with_disk_aliases(aliases)
         };
-        ReferenceSnapshot { source: self, roots, content: Arc::new(content), cache: Arc::default() }
+        ReferenceSnapshot {
+            source: self,
+            roots,
+            content: Arc::new(content),
+            cache: Arc::default(),
+            dir_config_root_cache: Arc::clone(&self.dir_config_root_cache),
+            metadata_dir_index: Arc::new(OnceLock::new()),
+        }
     }
 
     pub fn new() -> Self {
@@ -432,6 +533,7 @@ impl RootDatabaseImpl {
             files: Files::new(),
             disk_file_opener: None,
             frozen_file_content: Arc::new(OnceLock::new()),
+            frozen_metadata_dir_index: None,
             config_revisions: Arc::new(DashMap::default()),
             metadata_listings: Arc::new(DashMap::default()),
             metadata_listings_present: Arc::new(AtomicBool::new(false)),
@@ -439,6 +541,8 @@ impl RootDatabaseImpl {
             graph_config_cache: None,
             salsa_events,
             file_root_lookup_miss: Arc::new(AtomicBool::new(false)),
+            dir_config_root_cache: Arc::new(DashMap::default()),
+            main_config_described: Arc::new(DashMap::default()),
         };
         // The singleton inputs are created once here and retrieved via `::get()`
         // afterwards; a second `new()` against the same storage would panic inside
@@ -544,9 +648,10 @@ impl RootDatabaseImpl {
     /// `(ingredient name, live entry count, salsa metadata bytes, field stack bytes,
     /// optional heap bytes)`. `heap` is `None` unless the ingredient implements a
     /// `heap_size` hook, so the strongest signal here is `count` (whether LRU is
-    /// actually evicting) rather than absolute bytes.
-    pub fn memory_report(&self) -> Vec<(&'static str, usize, usize, usize, Option<usize>)> {
-        let db: &dyn salsa::Database = self;
+    /// actually evicting) rather than absolute bytes. Requires exclusive `&mut`
+    /// access and cancels/waits for any live snapshot, same as [`Self::enforce_lru`].
+    pub fn memory_report(&mut self) -> Vec<(&'static str, usize, usize, usize, Option<usize>)> {
+        let db: &mut dyn salsa::Database = self;
         let info = db.memory_usage();
         info.structs
             .iter()
@@ -735,6 +840,21 @@ impl RootDatabaseImpl {
         self.graph_config_cache = Some(cache);
     }
 
+    /// Share a directory-to-configuration-root cache across disposable batch
+    /// databases of one build so ancestor marker walks run once per directory.
+    pub fn set_dir_config_root_cache(&mut self, cache: Arc<DirConfigRootCache>) {
+        self.dir_config_root_cache = cache;
+    }
+
+    fn clear_dir_root_caches(&self) {
+        if !self.dir_config_root_cache.is_empty() {
+            self.dir_config_root_cache.clear();
+        }
+        if !self.main_config_described.is_empty() {
+            self.main_config_described.clear();
+        }
+    }
+
     /// Warm body inference for every method of a large module in parallel, before
     /// the sequential `infer_query` fold reads them from cache. Each method infers
     /// its own body and pulls callee return types via `method_return_type`, which
@@ -877,20 +997,17 @@ impl RootDatabaseImpl {
     /// matching rule used by both reads and bumps, so their revision keys always
     /// agree). Reading the workspace config paths records a dependency, so a
     /// workspace reload invalidates every config-dependent query.
-    fn longest_config_root_for_path(&self, path: &Path) -> Option<PathBuf> {
-        self.workspace_configs_snapshot()
-            .prepared_roots()
-            .into_iter()
-            .filter_map(|(_, configured, canonical)| {
-                [&configured, &canonical]
-                    .into_iter()
-                    .filter(|root| path.starts_with(root))
-                    .map(|root| root.as_os_str().len())
-                    .max()
-                    .map(|len| (len, configured))
-            })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, root)| root)
+    pub fn longest_config_root_for_path(&self, path: &Path) -> Option<PathBuf> {
+        let snapshot = self.workspace_configs_snapshot();
+        let mut best: Option<(usize, PathBuf)> = None;
+        snapshot.for_each_prepared_root(|_, _, configured, canonical| {
+            if let Some(len) = vfs_helpers::match_root_prefix_len(path, configured, canonical) {
+                if best.as_ref().is_none_or(|(best_len, _)| len >= *best_len) {
+                    best = Some((len, configured.to_path_buf()));
+                }
+            }
+        });
+        best.map(|(_, root)| root)
     }
 
     /// The revision token to fold into a config's interned key for any reader
@@ -928,6 +1045,7 @@ impl RootDatabaseImpl {
     /// that root's configuration. Creates the input first if needed.
     pub fn bump_config_revision(&mut self, root: &str) {
         use salsa::Setter;
+        self.clear_dir_root_caches();
         self.ensure_config_revision_input(root);
         let key = metadata::canonicalize_configuration_path(root);
         let input = match self.config_revisions.get(&key).map(|e| *e.value()) {
@@ -989,6 +1107,7 @@ impl RootDatabaseImpl {
     /// (e.g. metadata watch registration completing after the bootstrap load).
     pub fn bump_all_config_revisions(&mut self) {
         use salsa::Setter;
+        self.clear_dir_root_caches();
         let inputs: Vec<metadata::ConfigRevisionInput> =
             self.config_revisions.iter().map(|e| *e.value()).collect();
         for input in inputs {
@@ -1081,6 +1200,7 @@ impl RootDatabaseImpl {
         for (_, path, _) in snapshot.prepared_roots() {
             self.ensure_config_revision_input(&path.to_string_lossy());
         }
+        self.clear_dir_root_caches();
         let input = self.workspace_configs();
         input.set_snapshot(self).to(Arc::new(snapshot));
     }
@@ -1117,23 +1237,35 @@ impl RootDatabaseImpl {
         file_path: &std::path::Path,
     ) -> Option<(usize, Option<String>)> {
         let snapshot = self.workspace_configs_snapshot();
-        let prepared = snapshot.prepared_roots();
-        let order =
-            snapshot.topological_order.iter().copied().chain(snapshot.paths.len()..prepared.len());
-        order
-            .enumerate()
-            .filter_map(|(rank, index)| {
-                let (_, configured, canonical) = &prepared[index];
-                let matched = [configured, canonical]
-                    .into_iter()
-                    .filter(|root| file_path.starts_with(root))
-                    .map(|root| root.components().count())
-                    .max()?;
-                let label = snapshot.paths.get(index).and_then(|(label, _)| label.clone());
-                Some((matched, rank, label))
-            })
-            .max_by_key(|(len, _, _)| *len)
-            .map(|(_, rank, label)| (rank, label))
+        let mut best: Option<(usize, usize, Option<String>)> = None;
+        for (rank, &index) in snapshot.topological_order.iter().enumerate() {
+            let configured = &snapshot.paths[index].1;
+            let canonical = &snapshot.canonical_paths[index];
+            if let Some(matched) =
+                vfs_helpers::match_root_prefix_components(file_path, configured, canonical)
+            {
+                if best.as_ref().is_none_or(|(best_len, _, _)| matched >= *best_len) {
+                    best = Some((matched, rank, snapshot.paths[index].0.clone()));
+                }
+            }
+        }
+        if !snapshot.external_owners.is_empty() {
+            let base_rank = snapshot.topological_order.len();
+            snapshot.for_each_prepared_root(|index, _, configured, canonical| {
+                if index < snapshot.paths.len() {
+                    return;
+                }
+                if let Some(matched) =
+                    vfs_helpers::match_root_prefix_components(file_path, configured, canonical)
+                {
+                    let rank = base_rank + (index - snapshot.paths.len());
+                    if best.as_ref().is_none_or(|(best_len, _, _)| matched >= *best_len) {
+                        best = Some((matched, rank, None));
+                    }
+                }
+            });
+        }
+        best.map(|(_, rank, label)| (rank, label))
     }
 
     pub fn visible_config_root_ranks(&self, file_id: FileId) -> Option<Vec<usize>> {
@@ -1305,22 +1437,21 @@ impl RootDatabaseImpl {
             return None;
         }
 
-        let prepared = snapshot.prepared_roots();
-        let matched = prepared
-            .iter()
-            .enumerate()
-            .filter_map(|(index, (_, configured, canonical))| {
-                [configured, canonical]
-                    .into_iter()
-                    .filter(|root| file_path.starts_with(root))
-                    .map(|root| root.as_os_str().len())
-                    .max()
-                    .map(|len| (len, index))
-            })
-            .max_by_key(|(len, _)| *len)
-            .map(|(_, index)| index);
-        if let Some(index) = matched.filter(|index| *index >= snapshot.paths.len()) {
-            return Some(VisibleRoots { main: Some(prepared[index].1.clone()), chain: Vec::new() });
+        let mut best: Option<(usize, usize)> = None;
+        let mut matched_extra_configured: Option<PathBuf> = None;
+        snapshot.for_each_prepared_root(|index, _, configured, canonical| {
+            if let Some(len) = vfs_helpers::match_root_prefix_len(&file_path, configured, canonical)
+            {
+                if best.is_none_or(|(best_len, _)| len >= best_len) {
+                    best = Some((len, index));
+                    matched_extra_configured =
+                        (index >= snapshot.paths.len()).then(|| configured.to_path_buf());
+                }
+            }
+        });
+        let matched = best.map(|(_, index)| index);
+        if let Some(configured) = matched_extra_configured {
+            return Some(VisibleRoots { main: Some(configured), chain: Vec::new() });
         }
         let own = matched.filter(|index| snapshot.paths[*index].0.is_some());
         let main = own.and_then(|index| snapshot.external_owner(index)).map_or_else(
@@ -1332,10 +1463,13 @@ impl RootDatabaseImpl {
             },
             |owner| {
                 owner.compilation_root().map(|root| {
-                    prepared
-                        .iter()
-                        .find(|(_, _, canonical)| canonical == &root.canonical_path)
-                        .map_or_else(|| root.path.clone(), |(_, path, _)| path.clone())
+                    let mut found = None;
+                    snapshot.for_each_prepared_root(|_, _, configured, canonical| {
+                        if found.is_none() && canonical == root.canonical_path {
+                            found = Some(configured.to_path_buf());
+                        }
+                    });
+                    found.unwrap_or_else(|| root.path.clone())
                 })
             },
         );
@@ -1714,17 +1848,21 @@ impl RootDatabaseImpl {
             return self.merged_visible_configuration(file_id)?.resolve_defined_type(name);
         }
 
-        let resolve_in = |listing: Option<metadata::MetadataListingInput>| {
-            listing.and_then(|l| metadata::resolve_defined_type(self, l, name.to_string()))
-        };
-        // Replacement semantics: own extension first, then dependencies from the
-        // closest to the base, the base last.
-        chain_listings
-            .into_iter()
-            .rev()
-            .find_map(resolve_in)
-            .or_else(|| resolve_in(main_listing))
-            .map(|underlying| (*underlying).clone())
+        // Overlay semantics matching `DefinedType::apply_extension_overlay`: any layer with
+        // an explicit type (including an explicit empty `<Type/>` / `<type/>`) replaces the
+        // base, while an adopted overlay with no declared type preserves the inherited type.
+        let mut resolved: Option<bsl_metadata::AttributeType> = None;
+        for listing in main_listing.into_iter().chain(chain_listings.into_iter().flatten()) {
+            let Some((underlying, has_explicit_type)) =
+                metadata::resolve_defined_type_entry(self, listing, name.to_string())
+            else {
+                continue;
+            };
+            if has_explicit_type || resolved.is_none() {
+                resolved = Some((*underlying).clone());
+            }
+        }
+        resolved
     }
 
     /// The common-module counterpart of [`resolve_metadata_object_for_file`]:
@@ -2016,57 +2154,6 @@ impl RootDatabaseImpl {
             .unwrap_or_default()
     }
 
-    pub fn enumerate_event_subscriptions_for_file(
-        &self,
-        file_id: FileId,
-    ) -> Vec<Arc<bsl_metadata::EventSubscription>> {
-        let paths = RootDatabaseImpl::all_config_paths(self);
-        if !paths.is_empty() {
-            let mut listings = Vec::with_capacity(paths.len());
-            for (_, path) in &paths {
-                let Some(listing) = self.metadata_listing(&path.to_string_lossy()) else {
-                    listings.clear();
-                    break;
-                };
-                listings.push(listing);
-            }
-            if !listings.is_empty() {
-                let mut out = Vec::new();
-                for listing in listings {
-                    let names: Vec<String> = listing
-                        .event_subscriptions(self)
-                        .iter()
-                        .map(|entry| entry.name.clone())
-                        .collect();
-                    for name in names {
-                        if let Some(subscription) =
-                            metadata::resolve_event_subscription(self, listing, name)
-                        {
-                            out.push(subscription);
-                        }
-                    }
-                }
-                return out;
-            }
-        }
-
-        // With no configured roots (single-file mode) the inventory is empty;
-        // fall back to the file's own discovered configuration like the per-file
-        // resolvers do.
-        let inventory = RootDatabase::all_configurations_inventory(self);
-        let configs: Vec<Arc<bsl_metadata::Configuration>> = if inventory.is_empty() {
-            self.get_configuration(file_id).into_iter().collect()
-        } else {
-            inventory.into_iter().map(|(_, config)| config).collect()
-        };
-        configs
-            .into_iter()
-            .flat_map(|config| {
-                config.event_subscriptions().iter().cloned().map(Arc::new).collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
     /// Resolve the scheduled job `name` visible to `file_id` at per-scheduled-job
     /// granularity. Scheduled jobs are flat one-file metadata. The scheduled-job
     /// counterpart of [`resolve_event_subscription_for_file`]; the bootstrapped
@@ -2307,12 +2394,12 @@ impl RootDatabaseImpl {
                     std::collections::HashMap::new();
                 let mut order: Vec<String> = Vec::new();
                 for listing in listings {
-                    let names: Vec<String> =
-                        listing.subsystems(self).iter().map(|entry| entry.name.clone()).collect();
-                    for name in names {
-                        if let Some(sub) = metadata::resolve_subsystem(self, listing, name.clone())
-                        {
-                            let key = name.fold_lower();
+                    let entries: Vec<vfs::FileId> =
+                        listing.subsystems(self).iter().map(|entry| entry.main).collect();
+                    for main in entries {
+                        let file = metadata::SubsystemFile::new(self, main);
+                        if let Some(sub) = metadata::parse_subsystem_query(self, file) {
+                            let key = sub.address().fold_lower();
                             match acc.get_mut(&key) {
                                 Some(existing) => {
                                     let mut merged = (**existing).clone();
@@ -2473,8 +2560,18 @@ impl RootDatabaseImpl {
         mdo_type: bsl_metadata::MdoType,
         name: &str,
     ) -> Result<Option<Arc<bsl_metadata::MetadataObject>>, String> {
+        self.resolve_metadata_object_for_inspection_root_path(root_id, None, mdo_type, name)
+    }
+
+    pub fn resolve_metadata_object_for_inspection_root_path(
+        &self,
+        root_id: &str,
+        exact_path: Option<&std::path::Path>,
+        mdo_type: bsl_metadata::MdoType,
+        name: &str,
+    ) -> Result<Option<Arc<bsl_metadata::MetadataObject>>, String> {
         let roots = self
-            .inspection_roots(Some(root_id))?
+            .inspection_roots_resolved(Some(root_id), exact_path)?
             .into_iter()
             .map(|(_, path)| path.to_string_lossy().into_owned())
             .collect();
@@ -2696,16 +2793,72 @@ impl RootDatabaseImpl {
         roots: Vec<String>,
         name: &str,
     ) -> Option<bsl_metadata::AttributeType> {
-        let mut found = None;
+        let mut found: Option<bsl_metadata::AttributeType> = None;
         for root in roots {
             let Some(listing) = self.metadata_listing(&root) else { continue };
-            if let Some(underlying) =
-                metadata::resolve_defined_type(self, listing, name.to_string())
+            if let Some((underlying, has_explicit_type)) =
+                metadata::resolve_defined_type_entry(self, listing, name.to_string())
             {
-                found = Some((*underlying).clone());
+                if has_explicit_type || found.is_none() {
+                    found = Some((*underlying).clone());
+                }
             }
         }
         found
+    }
+
+    /// The common-module counterpart of [`Self::resolve_metadata_object_across_roots`],
+    /// for a consumer with no file anchor: the base module overlaid by every extension,
+    /// with the composition rule of [`Self::resolve_common_module_for_file`]. The second
+    /// value lists the roots that declare the name.
+    pub fn resolve_common_module_across_roots(
+        &self,
+        name: &str,
+    ) -> Option<(bsl_metadata::ComposedCommonModule, Vec<String>)> {
+        use bsl_metadata::traits::MdObject;
+
+        let mut origins = Vec::new();
+        let mut by_root = Vec::new();
+        let mut had_incomplete_source = false;
+
+        for root in self.designer_config_roots() {
+            let Some(listing) = self.metadata_listing(&root) else { continue };
+            let mut root_matched = false;
+            let mut root_candidates = 0usize;
+            let mut root_modules = Vec::new();
+            for entry in listing.common_modules(self).iter() {
+                if !stdx::case::eq_ignore_case(&entry.name, name) {
+                    continue;
+                }
+                root_matched = true;
+                root_candidates += 1;
+                let file = metadata::CommonModuleFile::new(self, entry.main);
+                let Some(module) = metadata::parse_common_module_query(self, file) else {
+                    had_incomplete_source = true;
+                    continue;
+                };
+                if !stdx::case::eq_ignore_case(module.name(), name) {
+                    had_incomplete_source = true;
+                    continue;
+                }
+                root_modules.push(module);
+            }
+            if root_matched {
+                origins.push(root);
+            }
+            if root_candidates > 1 {
+                had_incomplete_source = true;
+            }
+            if !root_modules.is_empty() {
+                by_root.push(root_modules);
+            }
+        }
+
+        let mut composed = compose_common_modules(by_root)?;
+        if had_incomplete_source {
+            composed.resolution_incomplete = true;
+        }
+        Some((composed, origins))
     }
 
     /// Resolve an event subscription by name across base + every extension. Event
@@ -2858,7 +3011,86 @@ impl RootDatabaseImpl {
             tracing::warn!(%root, "prepared metadata listing missing; returning empty configuration");
             return Arc::new(bsl_metadata::Configuration::new("Configuration"));
         }
-        metadata::load_configuration_for_inspection(self, path_input)
+        let config = metadata::load_configuration_for_inspection(self, path_input);
+        self.reconcile_common_module_protection(root, path_input, config)
+    }
+
+    fn reconcile_common_module_protection(
+        &self,
+        root: &Path,
+        path_input: metadata::ConfigurationPathInput<'_>,
+        config: Arc<bsl_metadata::Configuration>,
+    ) -> Arc<bsl_metadata::Configuration> {
+        let root_str = path_input.path(self);
+        let Some(listing) = self.metadata_listing(root_str) else {
+            return config;
+        };
+        // Reconcile CommonModule protection and URI indexes with Salsa's live
+        // BSL_SOURCE_ROOT state (O(1) per module via cached `common_module_index`).
+        // Modules without any `.bsl` body FileId (e.g. Designer `Ext/Module.bin`)
+        // return `None` so the disk loader's protection status is preserved.
+        let index = metadata::common_module_index(self, listing);
+        let live_body_state = |name: &str| -> Option<(FileId, bool)> {
+            let body_id =
+                index.lookup_module_file(name).or_else(|| index.lookup_unread_module_file(name))?;
+            Some((body_id, self.file_is_protected(body_id)))
+        };
+        let needs_patch = config.common_modules().iter().any(|cm| {
+            use bsl_metadata::traits::{MdObject, Module};
+            live_body_state(cm.name()).is_some_and(|(_, live)| cm.is_protected() != live)
+        });
+        if !needs_patch {
+            return config;
+        }
+        let root_canonical = std::fs::canonicalize(root).ok();
+        let rel_to_root = |path: &Path| -> Option<String> {
+            let rel = path
+                .strip_prefix(root)
+                .ok()
+                .or_else(|| root_canonical.as_deref().and_then(|c| path.strip_prefix(c).ok()))?;
+            Some(rel.to_string_lossy().replace('\\', "/"))
+        };
+        let logical_body_uri = |name: &str, body_id: FileId| -> Option<String> {
+            // Prefer the logical path derived from the enrolled CommonModule metadata
+            // descriptor (matching the disk loader's URI even when the body file is a
+            // symlink registered by its canonical target), falling back to `body_id`.
+            let from_descriptor = index.lookup(name).and_then(|main_id| {
+                let meta_root = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
+                let main_path = meta_root.root(self).file_set().path_for_file(&main_id)?.as_path();
+                let logical_body =
+                    if bsl_conventions::has_extension(main_path, bsl_conventions::MDO_EXTENSION) {
+                        main_path
+                            .parent()?
+                            .join(bsl_conventions::ConventionalName::Module.canonical())
+                    } else {
+                        main_path
+                            .with_extension("")
+                            .join(bsl_conventions::ConventionalName::Ext.canonical())
+                            .join(bsl_conventions::ConventionalName::Module.canonical())
+                    };
+                rel_to_root(&logical_body)
+            });
+            from_descriptor.or_else(|| {
+                let path = vfs_helpers::get_file_path(self, body_id)?;
+                rel_to_root(&path)
+            })
+        };
+        let mut patched = (*config).clone();
+        let count = patched.common_modules().len();
+        for idx in 0..count {
+            use bsl_metadata::traits::{MdObject, Module};
+            let (name, was_protected) = {
+                let cm = &patched.common_modules()[idx];
+                (cm.name().to_owned(), cm.is_protected())
+            };
+            if let Some((body_id, live)) = live_body_state(&name) {
+                if was_protected != live {
+                    let next_uri = if live { None } else { logical_body_uri(&name, body_id) };
+                    patched.set_common_module_protection(idx, live, next_uri);
+                }
+            }
+        }
+        Arc::new(patched)
     }
 
     /// Resolve the common module that owns the `Ext/Module.bsl` whose id is
@@ -3057,22 +3289,87 @@ impl RootDatabaseImpl {
             };
             let source_root = self.file_source_root_input(file_id).source_root_id(self);
             let source_root = self.source_root_input(source_root);
-            use bsl_conventions::{ConventionalName as Conv, SegmentMatch as M};
-            for root in [configured, canonical] {
-                let candidate = root
-                    .join(&object.name)
-                    .join(Conv::Ext.canonical())
-                    .join(Conv::ObjectModule.canonical())
-                    .to_string_lossy()
-                    .into_owned();
-                if let Some(file) = base_db::resolve_vfs_path_ci_query(
-                    self,
-                    source_root,
-                    candidate,
-                    &[M::Exact, M::Ci, M::Ci],
-                ) {
-                    bodies.push(file, self.file_is_unread(file));
-                    break;
+            // When the metadata substrate is bootstrapped, derive the body path strictly
+            // from the enrolled external descriptor so (a) non-ASCII Russian collection
+            // casing on disk (`внешниеобработки`) matches verbatim and (b) a leftover
+            // Designer `Name/Ext/ObjectModule.bsl` cannot hijack an active EDT `.mdo` root.
+            let enrolled_main = self
+                .metadata_listing(&configured.to_string_lossy())
+                .or_else(|| self.metadata_listing(&canonical.to_string_lossy()))
+                .and_then(|listing| {
+                    let main_id =
+                        metadata::config_index(self, listing).lookup(mdo_type, &object.name)?.main;
+                    let meta_root = self.try_source_root_input(base_db::METADATA_SOURCE_ROOT)?;
+                    meta_root
+                        .root(self)
+                        .file_set()
+                        .path_for_file(&main_id)
+                        .map(|p| p.as_path().to_path_buf())
+                });
+            let main_path = enrolled_main.or_else(|| {
+                let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
+                bsl_metadata::external_object::external_object_xml(&configured, &scoped).or_else(
+                    || bsl_metadata::external_object::external_object_xml(&canonical, &scoped),
+                )
+            });
+            if let Some(main_path) = main_path {
+                if let Some((candidate_path, modes)) =
+                    bsl_metadata::external_object::external_object_module_path_from_descriptor(
+                        &main_path,
+                    )
+                {
+                    let mut attempts = vec![candidate_path.clone()];
+                    if let Ok(rel) = candidate_path.strip_prefix(&configured) {
+                        attempts.push(canonical.join(rel));
+                    } else if let Ok(rel) = candidate_path.strip_prefix(&canonical) {
+                        attempts.push(configured.join(rel));
+                    }
+                    // Resolve symlinked object/collection directories below the root
+                    // (e.g. `src/ExternalReports/T -> src/physical/T`) where metadata is
+                    // keyed by the logical path and BSL bodies by their canonical path.
+                    for (canon_target, logical_alias) in self.metadata_symlink_aliases().iter() {
+                        if let Ok(rel) = candidate_path.strip_prefix(logical_alias) {
+                            attempts.push(canon_target.join(rel));
+                        }
+                    }
+                    if !self.metadata_snapshot_only() {
+                        if let Ok(canon_cand) = std::fs::canonicalize(&candidate_path) {
+                            attempts.push(canon_cand);
+                        } else if let (Some(parent), Some(file_name)) =
+                            (candidate_path.parent(), candidate_path.file_name())
+                        {
+                            if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                                attempts.push(canon_parent.join(file_name));
+                            }
+                        }
+                    }
+                    for attempt in attempts {
+                        let candidate = attempt.to_string_lossy().into_owned();
+                        if let Some(file) =
+                            base_db::resolve_vfs_path_ci_query(self, source_root, candidate, modes)
+                        {
+                            bodies.push(file, self.file_is_unread(file));
+                            break;
+                        }
+                    }
+                }
+                return Some(bodies);
+            }
+            'roots: for root in [configured, canonical] {
+                for (candidate_path, modes) in
+                    bsl_metadata::external_object::external_object_module_candidates(
+                        &root,
+                        kind,
+                        &object.name,
+                    )
+                {
+                    let candidate = candidate_path.to_string_lossy().into_owned();
+                    if let Some(file) =
+                        base_db::resolve_vfs_path_ci_query(self, source_root, candidate, modes)
+                    {
+                        bodies.push(file, self.file_is_unread(file));
+                        break 'roots;
+                    }
                 }
             }
             return Some(bodies);
@@ -3144,10 +3441,10 @@ impl RootDatabaseImpl {
                 let readable = index.lookup_module_file(name);
                 let unread = index.lookup_unread_module_file(name);
                 if let Some(fid) = readable {
-                    out.push(fid, false);
+                    out.push(fid, self.file_is_unread(fid));
                 }
                 if let Some(fid) = unread {
-                    out.push(fid, true);
+                    out.push(fid, self.file_is_unread(fid));
                 }
                 if index.lookup(name).is_some() && readable.is_none() && unread.is_none() {
                     out.mark_missing_expected_body();
@@ -3471,64 +3768,11 @@ impl RootDatabaseImpl {
     }
 
     pub(crate) fn find_configuration_root(&self, file_path: &Path) -> Option<PathBuf> {
-        let mut current = file_path.parent()?;
-
-        loop {
-            if is_configuration_root(current) {
-                return Some(current.to_path_buf());
-            }
-            current = match current.parent() {
-                Some(parent) if parent != current => parent,
-                _ => return None,
-            };
-        }
+        vfs_helpers::find_configuration_root_cached(&self.dir_config_root_cache, file_path)
     }
 }
 
-/// Whether `dir` holds a configuration's markers: a `CommonModules/` directory or a
-/// root descriptor (`Configuration.xml` or `Configuration/Configuration.mdo`).
-fn is_configuration_root(dir: &Path) -> bool {
-    if dir.join("CommonModules").is_dir() {
-        tracing::debug!(?dir, "Found configuration root via CommonModules/");
-        return true;
-    }
-    if bsl_metadata::source_layout::is_configuration_root_dir(dir) {
-        tracing::debug!(?dir, "Found configuration root via descriptor");
-        return true;
-    }
-    false
-}
-
-/// [`RootDatabaseImpl::find_configuration_root`] for many files in one pass: each
-/// directory the walk climbs is settled once and answered from `known` afterwards.
-/// The modules of one configuration climb the same directories - a type directory
-/// holds thousands of objects, and reading its listing for each of them made the
-/// pass cost the configuration's size times that listing. Valid while the tree
-/// does not change, which is why `known` lives no longer than the pass.
-fn find_configuration_root_in_pass(
-    file_path: &Path,
-    known: &mut rustc_hash::FxHashMap<PathBuf, Option<PathBuf>>,
-) -> Option<PathBuf> {
-    let mut climbed = Vec::new();
-    let mut current = file_path.parent()?;
-    let found = loop {
-        if let Some(answer) = known.get(current) {
-            break answer.clone();
-        }
-        climbed.push(current.to_path_buf());
-        if is_configuration_root(current) {
-            break Some(current.to_path_buf());
-        }
-        current = match current.parent() {
-            Some(parent) if parent != current => parent,
-            _ => break None,
-        };
-    };
-    for dir in climbed {
-        known.insert(dir, found.clone());
-    }
-    found
-}
+use vfs_helpers::find_configuration_root_in_pass;
 
 #[salsa::db]
 impl salsa::Database for RootDatabaseImpl {}
@@ -3598,8 +3842,17 @@ impl SourceDatabase for RootDatabaseImpl {
         files.set_file_unreadable(self, file_id);
     }
 
+    fn set_file_protected(&mut self, file_id: FileId) {
+        let files = self.files.clone();
+        files.set_file_protected(self, file_id);
+    }
+
     fn file_is_unread(&self, file_id: FileId) -> bool {
         self.files.file_is_unread(self, file_id)
+    }
+
+    fn file_is_protected(&self, file_id: FileId) -> bool {
+        self.files.file_is_protected(self, file_id)
     }
 
     fn parse_snapshot(&self, file_id: FileId) -> Option<base_db::ParseSnapshot> {
@@ -3626,6 +3879,14 @@ impl SourceDatabase for RootDatabaseImpl {
         self.files.disk_drift_count()
     }
 
+    fn note_disk_missing(&self) {
+        self.files.note_disk_missing();
+    }
+
+    fn disk_missing_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.files.disk_missing_counter()
+    }
+
     fn set_file_source_root(&mut self, file_id: FileId, source_root_id: SourceRootId) {
         let inserted = self.files.try_file_source_root(file_id).is_none();
         let files = self.files.clone();
@@ -3636,6 +3897,7 @@ impl SourceDatabase for RootDatabaseImpl {
     }
 
     fn set_source_root(&mut self, source_root_id: SourceRootId, source_root: SourceRoot) {
+        self.clear_dir_root_caches();
         let inserted = self.files.try_source_root(source_root_id).is_none();
         let files = self.files.clone();
         files.set_source_root(self, source_root_id, source_root);
@@ -4061,6 +4323,13 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         RootDatabaseImpl::enumerate_event_subscriptions_for_file(self, file_id)
     }
 
+    fn enumerate_event_subscriptions_with_root(
+        &self,
+        file_id: FileId,
+    ) -> Vec<(Option<usize>, Arc<bsl_metadata::EventSubscription>)> {
+        RootDatabaseImpl::enumerate_event_subscriptions_with_root_for_file(self, file_id)
+    }
+
     fn resolve_scheduled_job(
         &self,
         file_id: FileId,
@@ -4071,6 +4340,31 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
 
     fn scheduled_job_names(&self, file_id: FileId) -> Vec<String> {
         RootDatabaseImpl::scheduled_job_names_for_file(self, file_id)
+    }
+
+    fn enumerate_scheduled_jobs(&self, file_id: FileId) -> Vec<Arc<bsl_metadata::ScheduledJob>> {
+        RootDatabaseImpl::enumerate_scheduled_jobs_for_file(self, file_id)
+    }
+
+    fn enumerate_scheduled_jobs_with_root(
+        &self,
+        file_id: FileId,
+    ) -> Vec<(Option<usize>, Arc<bsl_metadata::ScheduledJob>)> {
+        RootDatabaseImpl::enumerate_scheduled_jobs_with_root_for_file(self, file_id)
+    }
+
+    fn resolve_common_module_file_candidates_for_root(
+        &self,
+        representative: FileId,
+        root_index: Option<usize>,
+        name: &str,
+    ) -> Option<hir::CommonModuleBodies> {
+        Some(RootDatabaseImpl::resolve_common_module_files_for_root(
+            self,
+            representative,
+            root_index,
+            name,
+        ))
     }
 
     fn resolve_http_service(
@@ -4144,9 +4438,15 @@ impl hir::ConfigsDatabase for RootDatabaseImpl {
         };
         // A project that is only a directory of sources registers that directory as
         // an anonymous main root; it describes no configuration.
-        let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
-        let described =
-            bsl_metadata::source_layout::configuration_descriptor_in(main, &scoped).is_some();
+        let described = if let Some(hit) = self.main_config_described.get(main) {
+            *hit.value()
+        } else {
+            let scoped = bsl_metadata::ScopedFs::new(&snapshot.source_exclusions);
+            let value =
+                bsl_metadata::source_layout::configuration_descriptor_in(main, &scoped).is_some();
+            self.main_config_described.insert(main.clone(), value);
+            value
+        };
         described
             && RootDatabaseImpl::config_root_rank_and_label(self, file_id)
                 .and_then(|(rank, _)| snapshot.topological_order.get(rank).copied())
@@ -4698,6 +4998,19 @@ impl RootDatabase for RootDatabaseImpl {
         RootDatabaseImpl::visible_roots_for_file(self, file_id)
     }
 
+    fn metadata_snapshot_only(&self) -> bool {
+        self.try_source_root_input(base_db::METADATA_SOURCE_ROOT).is_some()
+            && (self.disk_file_opener().is_some()
+                || self.frozen_file_content_snapshot().is_some()
+                || self.prepared_metadata_inputs)
+    }
+
+    fn is_frozen_snapshot(&self) -> bool {
+        self.disk_file_opener().is_some()
+            || self.graph_config_cache.is_some()
+            || self.frozen_file_content_snapshot().is_some_and(|snap| snap.has_frozen_entries())
+    }
+
     fn config_root_revision_for_path(&self, path: &Path) -> u32 {
         RootDatabaseImpl::config_root_revision_for_path(self, path)
     }
@@ -4746,7 +5059,9 @@ impl metadata::MetadataDb for RootDatabaseImpl {
         }
 
         let Some(cache) = &self.graph_config_cache else {
-            return metadata::load_configuration(self, path_input);
+            let config = metadata::load_configuration(self, path_input);
+            let root = PathBuf::from(path_input.path(self));
+            return self.reconcile_common_module_protection(&root, path_input, config);
         };
         let key = PathBuf::from(path_input.path(self));
         if let Some(config) = cache.get(&key) {

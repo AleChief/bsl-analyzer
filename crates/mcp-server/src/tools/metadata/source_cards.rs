@@ -92,6 +92,9 @@ pub(super) fn append_read_properties(
             properties.write_mode.as_deref().unwrap_or("unknown")
         );
     }
+    if kind == MdoType::Document {
+        let _ = writeln!(out, "- Posting: {}", properties.posting.as_deref().unwrap_or("unknown"));
+    }
     if kind == MdoType::ChartOfCharacteristicTypes {
         let _ = writeln!(
             out,
@@ -188,6 +191,9 @@ pub(super) fn properties_reasons(properties: &ObjectReadProperties, kind: MdoTyp
         if properties.write_mode.is_none() {
             missing("write_mode");
         }
+    }
+    if kind == MdoType::Document && properties.posting.is_none() {
+        missing("posting");
     }
     if kind == MdoType::ChartOfCharacteristicTypes && properties.characteristic_value_type.is_none()
     {
@@ -330,6 +336,23 @@ pub(super) fn source_metadata_object_response(
             );
         }
     }
+    if object.mdo_type == MdoType::Constant {
+        match &object.constant_type {
+            Some(ty) => {
+                let mut unresolved = Vec::new();
+                collect_type_reasons(ty, "/object/constant_type", &mut unresolved);
+                reasons.extend(
+                    unresolved.into_iter().map(|(path, code)| json!({"code":code,"path":path})),
+                );
+            }
+            None => {
+                reasons.push(json!({
+                    "code": "property_unavailable",
+                    "path": "/object/constant_type",
+                }));
+            }
+        }
+    }
     if let Some(ty) = &object.read_properties.characteristic_value_type {
         let mut unresolved = Vec::new();
         collect_type_reasons(
@@ -339,11 +362,11 @@ pub(super) fn source_metadata_object_response(
         );
         reasons.extend(unresolved.into_iter().map(|(path, code)| json!({"code":code,"path":path})));
     }
-    Ok(source_card(
-        format_metadata_object_structure(object, object.mdo_type),
-        json!({"name":object.name,"mdo_type":object.mdo_type,"uuid":object.uuid,"object_belonging":object.object_belonging,"extended_configuration_object":object.extended_configuration_object,"read_properties":object.read_properties,"attributes":object.attributes,"tabular_sections":object.tabular_sections,"enum_values":object.enum_values,"predefined_items":object.predefined_items,"predefined_unread":object.predefined_unread}),
-        reasons,
-    ))
+    let mut payload = json!({"name":object.name,"mdo_type":object.mdo_type,"uuid":object.uuid,"object_belonging":object.object_belonging,"extended_configuration_object":object.extended_configuration_object,"read_properties":object.read_properties,"attributes":object.attributes,"tabular_sections":object.tabular_sections,"enum_values":object.enum_values,"predefined_items":object.predefined_items,"predefined_unread":object.predefined_unread});
+    if object.mdo_type == MdoType::Constant {
+        payload["constant_type"] = json!(object.constant_type);
+    }
+    Ok(source_card(format_metadata_object_structure(object, object.mdo_type), payload, reasons))
 }
 
 pub(super) fn source_register_response(
@@ -392,48 +415,6 @@ fn source_card(text: String, object: Value, reasons: Vec<Value>) -> CallToolResu
     )
 }
 
-/// Enforce the combined wire budget. An omitted card stays explicitly unavailable.
-pub fn bound_source_response(
-    mut result: CallToolResult,
-    max_output_tokens: usize,
-) -> Result<CallToolResult, McpError> {
-    let ceiling = max_output_tokens.saturating_mul(4);
-    if live_result_payload_bytes(&result) <= ceiling {
-        return Ok(result);
-    }
-    if let Some(body) = result.structured_content.as_mut() {
-        if let Some(object) = body.get("object") {
-            let identity = object.get("name").cloned().unwrap_or(Value::Null);
-            body["object"] = Value::Null;
-            body["name"] = identity;
-            body["completeness"] =
-                json!({"status":"partial","reasons":[{"code":"output_budget","path":"/object"}]});
-            body["truncated"] = json!(true);
-            result.content = vec![ContentBlock::text(
-                "Карточка не помещается в max_output_tokens; свойства не выданы. Увеличьте бюджет.",
-            )];
-        }
-    } else {
-        let mut text = String::new();
-        for content in &result.content {
-            if let Some(value) = content.as_text() {
-                text.push_str(&value.text);
-            }
-        }
-        crate::tools::response::truncate_text_to_budget(
-            &mut text,
-            max_output_tokens / 2,
-            "\n-- усечено под max_output_tokens --",
-        );
-        result.content = vec![ContentBlock::text(text)];
-    }
-    if live_result_payload_bytes(&result) <= ceiling {
-        Ok(result)
-    } else {
-        Err(metadata_budget_error(live_result_payload_bytes(&result)))
-    }
-}
-
 pub(super) fn is_scheduled_job(raw: &str) -> bool {
     matches!(
         raw.to_lowercase().as_str(),
@@ -464,6 +445,75 @@ pub(super) fn scheduled_job_response(job: &bsl_metadata::ScheduledJob) -> CallTo
         json!({"name":job.name(),"handler":handler,"schedule":job.schedule(),"use":job.enabled()}),
         reasons,
     )
+}
+
+pub(super) fn common_module_response(
+    composed: &bsl_metadata::ComposedCommonModule,
+    roots: &[String],
+) -> CallToolResult {
+    let module = &composed.module;
+    let flags = module.declared_flags();
+    let mut text = format!(
+        "# {}.{}\n\n",
+        MdoType::CommonModule.russian_name(),
+        escape_markdown(module.name())
+    );
+    let mut object = json!({"name":module.name(),"mdo_type":MdoType::CommonModule,"extended_configuration_object":module.extends_uuid()});
+    let mut reasons = Vec::new();
+    if composed.resolution_incomplete {
+        reasons.push(json!({"code":"source_resolution_incomplete","path":"/source_roots"}));
+    }
+    if composed.unresolved_adoption {
+        reasons.push(
+            json!({"code":"unresolved_adoption","path":"/object/extended_configuration_object"}),
+        );
+    }
+    let mut property = |field: &str, title: &str, value: Value| {
+        let shown = match &value {
+            Value::Null => {
+                reasons
+                    .push(json!({"code":"property_unavailable","path":format!("/object/{field}")}));
+                "unknown".to_owned()
+            }
+            Value::String(name) => name.clone(),
+            other => other.to_string(),
+        };
+        let _ = writeln!(text, "- {title}: {shown}");
+        object[field] = value;
+    };
+    for (field, title, value) in [
+        ("server", "Server", flags.server),
+        ("server_call", "ServerCall", flags.server_call),
+        (
+            "client_managed_application",
+            "ClientManagedApplication",
+            flags.client_managed_application,
+        ),
+        (
+            "client_ordinary_application",
+            "ClientOrdinaryApplication",
+            flags.client_ordinary_application,
+        ),
+        ("external_connection", "ExternalConnection", flags.external_connection),
+        ("global", "Global", flags.global),
+        ("privileged", "Privileged", flags.privileged),
+    ] {
+        property(field, title, json!(value));
+    }
+    let reuse = module.return_values_reuse();
+    property(
+        "return_values_reuse",
+        "ReturnValuesReuse",
+        if reuse == bsl_metadata::ReturnValueReuse::Unknown { Value::Null } else { json!(reuse) },
+    );
+    if composed.resolution_incomplete {
+        text.push_str("\nЭффективный объект не подтверждён (partial); показаны известные свойства выбранных источников.\n");
+    }
+    let mut result = source_card(text, object, reasons);
+    if let Some(body) = result.structured_content.as_mut() {
+        body["source_roots"] = json!(roots);
+    }
+    result
 }
 
 pub(super) fn subsystem_response(subsystem: &bsl_metadata::Subsystem) -> CallToolResult {
@@ -846,7 +896,45 @@ mod tests {
     }
 
     #[test]
-    fn source_card_budget_omits_details_explicitly_and_preserves_valid_json() {
+    fn document_card_reports_posting_and_other_cards_do_not_mention_it() {
+        let xml = |kind: &str, posting: &str| {
+            format!(
+                r#"<MetaDataObject><{kind} uuid="00000000-0000-0000-0000-000000000001"><Properties><Name>Sample</Name><Synonym/>{posting}</Properties></{kind}></MetaDataObject>"#
+            )
+        };
+        let missing = json!({
+            "code": "property_unavailable",
+            "path": "/object/read_properties/posting",
+        });
+        for (posting, expected) in [
+            ("<Posting>Allow</Posting>", Some("Allow")),
+            ("<Posting>Deny</Posting>", Some("Deny")),
+            ("<Posting>   </Posting>", None),
+            ("<Posting>Future</Posting>", None),
+            ("", None),
+        ] {
+            let object =
+                bsl_metadata::xml_parser::parse_document_xml(&xml("Document", posting)).unwrap();
+            let response = source_metadata_object_response(&object).unwrap();
+            let text = &response.content[0].as_text().unwrap().text;
+            assert!(
+                text.contains(&format!("- Posting: {}\n", expected.unwrap_or("unknown"))),
+                "{text}"
+            );
+            let body = response.structured_content.unwrap();
+            let properties = &body["object"]["read_properties"];
+            assert_eq!(properties.get("posting").and_then(Value::as_str), expected);
+            let reasons = body["completeness"]["reasons"].as_array().unwrap();
+            assert_eq!(reasons.contains(&missing), expected.is_none(), "{reasons:?}");
+        }
+
+        let catalog = bsl_metadata::xml_parser::parse_catalog_xml(&xml("Catalog", "")).unwrap();
+        let response = source_metadata_object_response(&catalog).unwrap();
+        assert!(!serde_json::to_string(&response).unwrap().to_lowercase().contains("posting"));
+    }
+
+    #[test]
+    fn source_card_budget_trims_progressively_and_omits_only_when_too_small() {
         let mut object = bsl_metadata::MetadataObject::new(MdoType::Catalog, "Catalog");
         for index in 0..100 {
             object.attributes.push(bsl_metadata::Attribute {
@@ -855,14 +943,30 @@ mod tests {
                 attr_type: bsl_metadata::AttributeType::Boolean,
             });
         }
-        let response =
-            bound_source_response(source_metadata_object_response(&object).unwrap(), 300).unwrap();
-        assert!(live_result_payload_bytes(&response) <= 1200);
-        let body = response.structured_content.unwrap();
+        // Moderate budget: keeps a usable prefix of attributes with remaining count and required budget.
+        let trimmed =
+            bound_source_response(source_metadata_object_response(&object).unwrap(), 600).unwrap();
+        assert!(live_result_payload_bytes(&trimmed) <= 2400);
+        let trimmed_body = trimmed.structured_content.as_ref().unwrap();
+        assert_eq!(trimmed_body["truncated"], true);
+        assert!(trimmed_body["object"].is_object(), "partial card must remain structured");
+        let kept_attrs = trimmed_body["object"]["attributes"].as_array().unwrap().len();
+        assert!(kept_attrs > 0 && kept_attrs < 100, "kept_attrs={kept_attrs}");
+        assert_eq!(trimmed_body["omitted_counts"]["attributes"]["total"], 100);
+        assert_eq!(trimmed_body["omitted_counts"]["attributes"]["shown"], kept_attrs);
+        assert_eq!(trimmed_body["omitted_counts"]["attributes"]["remaining"], 100 - kept_attrs);
+        assert!(trimmed_body["required_output_tokens"].as_u64().unwrap() > 600);
+
+        // Tiny budget (128 tokens = 512 bytes): falls back to explicit `object: null` with required budget.
+        let omitted =
+            bound_source_response(source_metadata_object_response(&object).unwrap(), 128).unwrap();
+        assert!(live_result_payload_bytes(&omitted) <= 512);
+        let body = omitted.structured_content.unwrap();
         assert_eq!(body["truncated"], true);
         assert_eq!(body["object"], Value::Null);
         assert_eq!(body["completeness"]["reasons"][0]["code"], "output_budget");
         assert_eq!(body["name"], "Catalog");
+        assert!(body["required_output_tokens"].as_u64().unwrap() > 128);
         assert!(
             bound_source_response(source_metadata_object_response(&object).unwrap(), 1).is_err()
         );
@@ -994,4 +1098,10 @@ mod tests {
 mod characteristic_type_tests;
 
 #[cfg(test)]
+mod common_module_tests;
+
+#[cfg(test)]
 mod subsystem_contract_tests;
+
+#[cfg(test)]
+mod unicode_name_case_tests;

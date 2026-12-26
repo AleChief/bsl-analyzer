@@ -20,9 +20,9 @@ pub mod test_support;
 mod tree;
 
 pub use probe::{
-    find_child_ci, find_child_stem_exact, find_child_stem_exact_in, find_listed_child_stem_exact,
-    find_stored_child_ci_in, find_stored_child_ci_with_names, resolve_chain_ci,
-    resolve_stored_chain_ci_in,
+    find_child_ci, find_child_ci_in, find_child_stem_exact, find_child_stem_exact_in,
+    find_listed_child_stem_exact, find_stored_child_ci_in, find_stored_child_ci_with_names,
+    find_stored_child_exact_in, resolve_chain_ci, resolve_stored_chain_ci_in,
 };
 pub use tree::{DirTree, EntryKind, PathSetTree, RealFs, TreeEntry};
 
@@ -58,6 +58,8 @@ pub enum ConventionalName {
     // Service XML / EDT files.
     ConfigurationXml,
     ConfigurationMdo,
+    /// The platform's own manifest of a Designer dump, next to `Configuration.xml`.
+    ConfigDumpInfoXml,
     PredefinedXml,
     RightsXml,
     RightsRights,
@@ -80,6 +82,9 @@ pub enum ConventionalName {
     /// The vendor support map under the configuration's `Ext` (Designer) or `Configuration` (EDT).
     ParentConfigurationsBin,
     ConfigurationDistr,
+    /// EDT project metadata directory (`DT-INF`) and manifest (`PROJECT.PMF`).
+    DtInf,
+    ProjectPmf,
 }
 
 impl ConventionalName {
@@ -105,6 +110,7 @@ impl ConventionalName {
         ConventionalName::Commands,
         ConventionalName::ConfigurationXml,
         ConventionalName::ConfigurationMdo,
+        ConventionalName::ConfigDumpInfoXml,
         ConventionalName::PredefinedXml,
         ConventionalName::RightsXml,
         ConventionalName::RightsRights,
@@ -122,6 +128,8 @@ impl ConventionalName {
         ConventionalName::FormBin,
         ConventionalName::ParentConfigurationsBin,
         ConventionalName::ConfigurationDistr,
+        ConventionalName::DtInf,
+        ConventionalName::ProjectPmf,
     ];
 
     /// The canonical spelling the configurator writes. Constructing a path or
@@ -150,6 +158,7 @@ impl ConventionalName {
             ConventionalName::Commands => "Commands",
             ConventionalName::ConfigurationXml => "Configuration.xml",
             ConventionalName::ConfigurationMdo => "Configuration.mdo",
+            ConventionalName::ConfigDumpInfoXml => "ConfigDumpInfo.xml",
             ConventionalName::PredefinedXml => "Predefined.xml",
             ConventionalName::RightsXml => "Rights.xml",
             ConventionalName::RightsRights => "Rights.rights",
@@ -167,6 +176,8 @@ impl ConventionalName {
             ConventionalName::FormBin => "Form.bin",
             ConventionalName::ParentConfigurationsBin => "ParentConfigurations.bin",
             ConventionalName::ConfigurationDistr => "Configuration.distr",
+            ConventionalName::DtInf => "DT-INF",
+            ConventionalName::ProjectPmf => "PROJECT.PMF",
         }
     }
 
@@ -231,6 +242,68 @@ pub fn str_has_extension(name: &str, extension: &str) -> bool {
     name.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case(extension))
 }
 
+/// How one path component of a CONSTRUCTED candidate matches a real component.
+/// The caller decides per position — deriving the mode from the spelling would
+/// swallow an object legally named `Ext`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SegmentMatch {
+    /// An object/form/command NAME: its case is significant.
+    Exact,
+    /// A wholly conventional segment (`Ext`, `Forms`, `Module.bsl`, a
+    /// collection directory): ASCII-case-insensitive.
+    Ci,
+    /// A `{name}.{ext}` file built from an object name: the stem is exact,
+    /// only the extension folds.
+    StemExactExtCi,
+}
+
+impl SegmentMatch {
+    /// Whether a real path component satisfies this mode against the
+    /// constructed candidate component.
+    pub fn matches(self, real: &str, candidate: &str) -> bool {
+        match self {
+            SegmentMatch::Exact => stdx::unicode::eq_nfc(real, candidate),
+            SegmentMatch::Ci => real.eq_ignore_ascii_case(candidate),
+            SegmentMatch::StemExactExtCi => {
+                match (real.rsplit_once('.'), candidate.rsplit_once('.')) {
+                    (Some((real_stem, real_ext)), Some((cand_stem, cand_ext))) => {
+                        stdx::unicode::eq_nfc(real_stem, cand_stem)
+                            && real_ext.eq_ignore_ascii_case(cand_ext)
+                    }
+                    (None, None) => stdx::unicode::eq_nfc(real, candidate),
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+/// Whether the path's tail is `…/Ext/<name>` in any ASCII case, with either
+/// separator — the way diagnostics classify a module by its final segments.
+/// The `Ext` HERE is positional: two segments from the end is the service
+/// level, so an object named `Ext` (one level higher) cannot match.
+pub fn path_ends_with_ext_child(path: &str, name: ConventionalName) -> bool {
+    let mut segments = path.rsplit(['/', '\\']);
+    let (Some(last), Some(prev)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    conventional_of(last) == Some(name) && conventional_of(prev) == Some(ConventionalName::Ext)
+}
+
+/// Whether the path's tail is a configuration-level module in either Designer
+/// (`…/Ext/<name>`) or EDT (`…/Configuration/<name>`), positional in both layouts.
+pub fn path_ends_with_config_module(path: &str, name: ConventionalName) -> bool {
+    let mut segments = path.rsplit(['/', '\\']);
+    let (Some(last), Some(prev)) = (segments.next(), segments.next()) else {
+        return false;
+    };
+    conventional_of(last) == Some(name)
+        && matches!(
+            conventional_of(prev),
+            Some(ConventionalName::Ext | ConventionalName::Configuration)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +356,7 @@ mod tests {
             Commands
             Configuration.xml
             Configuration.mdo
+            ConfigDumpInfo.xml
             Predefined.xml
             Rights.xml
             Rights.rights
@@ -299,7 +373,9 @@ mod tests {
             Form.json
             Form.bin
             ParentConfigurations.bin
-            Configuration.distr"#]]
+            Configuration.distr
+            DT-INF
+            PROJECT.PMF"#]]
         .assert_eq(&listing);
     }
 
@@ -319,65 +395,4 @@ mod tests {
         assert_eq!(ConventionalName::ObjectModule.canonical_stem(), "ObjectModule");
         assert_eq!(ConventionalName::Ext.canonical_stem(), "Ext");
     }
-}
-
-/// How one path component of a CONSTRUCTED candidate matches a real component.
-/// The caller decides per position — deriving the mode from the spelling would
-/// swallow an object legally named `Ext`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SegmentMatch {
-    /// An object/form/command NAME: its case is significant.
-    Exact,
-    /// A wholly conventional segment (`Ext`, `Forms`, `Module.bsl`, a
-    /// collection directory): ASCII-case-insensitive.
-    Ci,
-    /// A `{name}.{ext}` file built from an object name: the stem is exact,
-    /// only the extension folds.
-    StemExactExtCi,
-}
-
-impl SegmentMatch {
-    /// Whether a real path component satisfies this mode against the
-    /// constructed candidate component.
-    pub fn matches(self, real: &str, candidate: &str) -> bool {
-        match self {
-            SegmentMatch::Exact => real == candidate,
-            SegmentMatch::Ci => real.eq_ignore_ascii_case(candidate),
-            SegmentMatch::StemExactExtCi => {
-                match (real.rsplit_once('.'), candidate.rsplit_once('.')) {
-                    (Some((real_stem, real_ext)), Some((cand_stem, cand_ext))) => {
-                        real_stem == cand_stem && real_ext.eq_ignore_ascii_case(cand_ext)
-                    }
-                    (None, None) => real == candidate,
-                    _ => false,
-                }
-            }
-        }
-    }
-}
-
-/// Whether the path's tail is `…/Ext/<name>` in any ASCII case, with either
-/// separator — the way diagnostics classify a module by its final segments.
-/// The `Ext` HERE is positional: two segments from the end is the service
-/// level, so an object named `Ext` (one level higher) cannot match.
-pub fn path_ends_with_ext_child(path: &str, name: ConventionalName) -> bool {
-    let mut segments = path.rsplit(['/', '\\']);
-    let (Some(last), Some(prev)) = (segments.next(), segments.next()) else {
-        return false;
-    };
-    conventional_of(last) == Some(name) && conventional_of(prev) == Some(ConventionalName::Ext)
-}
-
-/// Whether the path's tail is a configuration-level module in either Designer
-/// (`…/Ext/<name>`) or EDT (`…/Configuration/<name>`), positional in both layouts.
-pub fn path_ends_with_config_module(path: &str, name: ConventionalName) -> bool {
-    let mut segments = path.rsplit(['/', '\\']);
-    let (Some(last), Some(prev)) = (segments.next(), segments.next()) else {
-        return false;
-    };
-    conventional_of(last) == Some(name)
-        && matches!(
-            conventional_of(prev),
-            Some(ConventionalName::Ext | ConventionalName::Configuration)
-        )
 }
