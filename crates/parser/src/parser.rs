@@ -5,6 +5,7 @@ use smallvec::smallvec;
 #[macro_use]
 pub(crate) mod input;
 mod block_words;
+mod recovery;
 pub mod token_set;
 mod torn_if;
 
@@ -98,6 +99,10 @@ pub struct Parser<'a> {
     torn_tail_pos: Option<usize>,
     /// Where [`Parser::error_missing_word`] last reported.
     missing_word_pos: Option<usize>,
+    /// Nesting depth of SDBL `CASE … END` expressions currently being parsed.
+    case_depth: u32,
+    /// Lazily built jump table for matching delimiters inside SDBL `CASE` recovery.
+    sdbl_case_jumps: std::cell::OnceCell<Vec<u32>>,
 }
 
 impl<'a> Parser<'a> {
@@ -131,6 +136,8 @@ impl<'a> Parser<'a> {
             unterminated_expr: false,
             torn_tail_pos: None,
             missing_word_pos: None,
+            case_depth: 0,
+            sdbl_case_jumps: std::cell::OnceCell::new(),
         }
     }
 
@@ -954,12 +961,6 @@ impl<'a> Parser<'a> {
         self.missing_word_pos = Some(self.pos);
     }
 
-    /// Whether [`Parser::attempt`] reads this text, and an error would only take the whole
-    /// construct out of the tree.
-    pub(crate) fn attempting(&self) -> bool {
-        self.attempting
-    }
-
     /// Answers `question` as if the cursor stood `n` tokens further.
     pub(crate) fn ahead<R>(&mut self, n: usize, question: impl FnOnce(&Self) -> R) -> R {
         self.pos += n;
@@ -1135,6 +1136,7 @@ impl<'a> Parser<'a> {
         let groups = (self.paren_depth, self.brace_depth);
         let deepest_nesting = self.deepest_nesting;
         let missing_word_pos = self.missing_word_pos;
+        let case_depth = self.case_depth;
         let innermost_open = self.open_nodes.last().copied();
 
         let outer_end = std::mem::replace(&mut self.end, pos + len);
@@ -1154,6 +1156,7 @@ impl<'a> Parser<'a> {
         (self.paren_depth, self.brace_depth) = groups;
         self.deepest_nesting = deepest_nesting;
         self.missing_word_pos = missing_word_pos;
+        self.case_depth = case_depth;
         if let (Some(open), Some(before)) = (self.open_nodes.last_mut(), innermost_open) {
             *open = before;
         }

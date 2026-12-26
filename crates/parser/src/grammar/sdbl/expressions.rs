@@ -669,7 +669,6 @@ fn predicate_expr(p: &mut Parser) {
 /// only `МЕЖДУ` is accepted, and after `МЕЖДУ` nothing. `ПОДОБНО` and `ССЫЛКА` never take
 /// a predicate as their left operand (it is a boolean), so they are not tails here and the
 /// query stays an error.
-/// `ЕСТЬ` without `NULL` is not a tail either.
 fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
     let chain_level = matches!(
         last,
@@ -691,12 +690,7 @@ fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
         // `В` in front of a dot is the alias of a source spelled with a reserved word.
         Some(T![KwIn]) => !next_is_a_qualifying_dot(p),
         Some(T![KwNot]) => p.nth(1) == Some(T![KwIn]) || between_follows,
-        _ => {
-            between_follows
-                || ((p.at_keyword("IS") || p.at_keyword("ЕСТЬ"))
-                    && (p.nth_at_keyword(1, "NULL")
-                        || (p.nth(1) == Some(T![KwNot]) && p.nth_at_keyword(2, "NULL"))))
-        }
+        _ => between_follows || p.at_keyword("IS") || p.at_keyword("ЕСТЬ"),
     }
 }
 
@@ -784,7 +778,7 @@ fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKin
         additive_expr(p);
 
         if !p.at(T![KwAnd]) {
-            if !p.has_error_since(checkpoint) {
+            if !p.has_error_here_since(checkpoint) {
                 p.error_missing_word("ожидалось 'И' / 'AND' в выражении BETWEEN");
             }
             return Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr));
@@ -841,9 +835,7 @@ fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKin
         p.current(),
         Some(T![Eq]) | Some(T![Neq]) | Some(T![Lt]) | Some(T![Le]) | Some(T![Gt]) | Some(T![Ge])
     ) {
-        // In a brace block the comparison is taken as it stands: an error would leave the
-        // whole join out of the tree.
-        if has_not && !p.attempting() {
+        if has_not {
             report_missing_predicate(p);
         }
         p.bump();
@@ -947,8 +939,6 @@ fn column_or_function(p: &mut Parser) {
     let m = p.start();
 
     let is_cast = is_cast_function(p);
-    // In a brace block a cast without a type is taken as it stands, like the lone `НЕ`.
-    let requires_type = is_cast && !p.attempting();
 
     p.bump();
 
@@ -1012,9 +1002,7 @@ fn column_or_function(p: &mut Parser) {
                     } else {
                         // Without a `)` ahead the call itself is unfinished, and that is
                         // reported at this same place.
-                        if requires_type
-                            && !p.has_error_since(checkpoint)
-                            && p.closing_paren_ahead()
+                        if is_cast && !p.has_error_here_since(checkpoint) && p.closing_paren_ahead()
                         {
                             report_missing_cast_type(p);
                             // A stray comma before `КАК` is the same fault, not an argument.
@@ -1058,7 +1046,7 @@ fn column_or_function(p: &mut Parser) {
                         recover_expression_tail(p, checkpoint);
                     }
                 }
-            } else if requires_type {
+            } else if is_cast {
                 report_missing_cast_type(p);
             }
 

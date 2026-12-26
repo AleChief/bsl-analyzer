@@ -645,19 +645,103 @@ fn names(root: &syntax::SyntaxNode) -> Vec<String> {
     aliases.map(|n| n.text().to_string().trim_start_matches("КАК ").trim_end().to_owned()).collect()
 }
 
-/// A block is read as a join only when nothing in it is broken. These forms parse without
-/// an error there, or the block would become opaque text and its source would be lost.
+/// An optional join block with an unfinished condition stays verbatim (zero errors) and keeps
+/// the enclosing query intact, just like any other broken `{…}` extension block.
 #[test]
-fn a_join_in_braces_keeps_its_source_beside_an_unfinished_condition() {
-    for condition in ["Т.К НЕ = Г.К", "ВЫРАЗИТЬ(Т.К) = Г.К", "Т.К = Г.К И ВЫРАЗИТЬ() = 1"]
+fn a_join_in_braces_with_an_unfinished_condition_stays_verbatim() {
+    for condition in
+        ["Т.К НЕ = Г.К", "ВЫРАЗИТЬ(Т.К) = Г.К", "Т.К = Г.К И ВЫРАЗИТЬ() = 1", "Т.К ЕСТЬ"]
     {
         let root = parse_no_errors(&format!(
             "ВЫБРАТЬ Т.К КАК К ИЗ Справочник.Валюты КАК Т \
              {{ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Г КАК Г ПО {condition}}} ГДЕ Т.К = 1"
         ));
-        assert_eq!(names(&root), ["К", "Т", "Г"], "{condition}");
-        assert_eq!(count_kind(&root, SyntaxKind::SDBL_JOIN_CLAUSE), 1, "{condition}");
+        assert_eq!(names(&root), ["К", "Т"], "{condition}");
+        assert_eq!(count_kind(&root, SyntaxKind::SDBL_QUERY_EXTENSION), 1, "{condition}");
+        assert_eq!(count_kind(&root, SyntaxKind::SDBL_WHERE_CLAUSE), 1, "{condition}");
     }
+}
+
+/// A broken branch value after a missing `ТОГДА` is rejected by `attempt` and skipped rather
+/// than silently accepted into the tree without reporting its inner fault.
+#[test]
+fn a_broken_value_after_missing_then_is_not_accepted_silently() {
+    for value in ["Т.Сумма НЕ = 2", "ВЫРАЗИТЬ(Т.Сумма)"] {
+        let input = format!(
+            "ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 {value} КОНЕЦ КАК П \
+             ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1"
+        );
+        let root = assert_one_error(&input, "'ТОГДА' / 'THEN'");
+        assert_eq!(names(&root), ["П", "Т"], "{input}");
+        let when = first_of_kind(&root, SyntaxKind::SDBL_WHEN_CLAUSE);
+        assert_eq!(count_kind(&when, SyntaxKind::ERROR), 2, "{input}: {when:#?}");
+    }
+}
+
+/// An implicit alias right after an unclosed `ВЫБОР` survives without being consumed as a stray token.
+#[test]
+fn an_implicit_alias_after_an_unclosed_case_survives() {
+    for input in [
+        "ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 Итог, Т.Б КАК Б ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1",
+        "ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 Итог ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1",
+    ] {
+        let root = assert_one_error(input, "'КОНЕЦ' / 'END'");
+        assert_eq!(names(&root)[0], "Итог", "{input}");
+    }
+}
+
+/// Recovery inside a nested `ВЫБОР` does not swallow the enclosing `ВЫБОР`'s `ИНАЧЕ … КОНЕЦ`.
+#[test]
+fn a_fault_inside_a_nested_case_keeps_the_outer_else() {
+    let input = "ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА ВЫБОР КОГДА Т.Б = 2 ТОГДА 3 ТОГДА 4 КОНЕЦ \
+                 ИНАЧЕ 0 КОНЕЦ КАК П ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1";
+    let root = assert_one_error(input, "'КОНЕЦ' / 'END'");
+    assert_eq!(names(&root), ["П", "Т"]);
+    assert_eq!(count_kind(&root, SyntaxKind::SDBL_CASE_EXPR), 2);
+}
+
+/// `tokens_before` stops at `УНИЧТОЖИТЬ` / `DROP` so an unclosed `ВЫБОР` never swallows the next query.
+#[test]
+fn an_unclosed_case_does_not_cross_drop_query_boundary() {
+    let parse = parse_sdbl("SELECT CASE WHEN 1 THEN 2 DROP End");
+    let root = parse.syntax_node();
+    assert_eq!(root.text().to_string(), "SELECT CASE WHEN 1 THEN 2 DROP End");
+    assert_eq!(count_kind(&root, SyntaxKind::SDBL_DROP_QUERY), 1);
+}
+
+/// Independent missing words inside one expression are both reported when tokens separate them.
+#[test]
+fn independent_missing_words_in_one_expression_are_both_reported() {
+    for input in [
+        "SELECT CASE WHEN CAST(A) = 1 END AS P FROM T",
+        "ВЫБРАТЬ 1 ИЗ Т ГДЕ Т.Код МЕЖДУ ВЫРАЗИТЬ(Т.А) + 1",
+        "ВЫБРАТЬ ВЫРАЗИТЬ(ВЫРАЗИТЬ(Т.А) + 1) ИЗ Т",
+    ] {
+        let parse = parse_sdbl(input);
+        assert_eq!(parse.errors().len(), 2, "{input}: {:?}", parse.errors());
+    }
+}
+
+/// Chained `ЕСТЬ` / `IS` without `NULL` after a comparison still reports missing `NULL` and keeps the tail.
+#[test]
+fn chained_is_without_null_reports_missing_null_and_keeps_tail() {
+    let input = "ВЫБРАТЬ 1 ИЗ Т КАК Т ГДЕ А = 1 ЕСТЬ УПОРЯДОЧИТЬ ПО А";
+    let parse = parse_sdbl(input);
+    let messages: Vec<_> = parse.errors().iter().map(|e| e.message().to_string()).collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("'NULL' после 'ЕСТЬ'"), "{messages:?}");
+    let root = parse.syntax_node();
+    assert_eq!(count_kind(&root, SyntaxKind::SDBL_IS_NULL_EXPR), 1);
+    assert_eq!(count_kind(&root, SyntaxKind::SDBL_ORDER_CLAUSE), 1);
+}
+
+/// Many flat unclosed `CASE` expressions recover in linear time without rescanning the tail.
+#[test]
+fn flat_sequence_of_unclosed_cases_recovers_without_quadratic_blowup() {
+    let input = format!("SELECT {}0", "CASE WHEN X THEN 1 junk + ".repeat(2_000));
+    let parse = parse_sdbl(&input);
+    assert_eq!(parse.syntax_node().text().to_string(), input);
+    assert!(parse.has_errors());
 }
 
 /// What stands in place of the missing word belongs to no rule. It is the same fault, so

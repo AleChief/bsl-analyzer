@@ -217,6 +217,11 @@ fn an_unfinished_condition_is_reported_only_in_a_complete_text() {
             "\tТекст = {text};\n\tТекст = Текст + Условие;\n\tВозврат Новый Запрос(Текст);"
         ));
     }
+    // Missing `ТОГДА` right before a parsed parameter `&Сумма` is still reported, not mistaken
+    // for an unsubstituted template marker.
+    assert_reported(
+        "\tВозврат Новый Запрос(\"ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 &Сумма ИНАЧЕ 0 КОНЕЦ КАК П ИЗ Справочник.Валюты КАК Т\");",
+    );
 }
 
 #[test]

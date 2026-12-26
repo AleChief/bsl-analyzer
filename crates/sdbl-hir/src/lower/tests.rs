@@ -823,6 +823,35 @@ fn text_beside_the_result_of_a_branch_is_not_the_result() {
 }
 
 #[test]
+fn an_unclosed_case_without_else_has_no_phantom_else_in_hir() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 ТОГДА 2 ИЗ Т КАК Т");
+
+    let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+    };
+    assert_eq!(when_clauses.len(), 1);
+    assert!(else_expr.is_none(), "expected no else_expr, got {else_expr:?}");
+}
+
+#[test]
+fn a_typo_instead_of_inner_end_keeps_outer_else_in_hir() {
+    use crate::hir::ExprHir;
+
+    let hir =
+        lower_query("SELECT CASE WHEN A THEN CASE WHEN B THEN 1 ELSE 2 EDN ELSE 3 END AS R FROM T");
+
+    let ExprHir::Case { else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("expected outer CASE: {:?}", hir.select.fields[0].expr);
+    };
+    assert!(
+        matches!(else_expr.as_deref(), Some(ExprHir::Literal { .. })),
+        "expected outer ELSE literal, got {else_expr:?}"
+    );
+}
+
+#[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
 

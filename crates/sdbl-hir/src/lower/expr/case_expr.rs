@@ -20,7 +20,7 @@ impl LoweringContext<'_> {
         for child in children {
             if child.kind() == SyntaxKind::SDBL_WHEN_CLAUSE {
                 when_clauses_nodes.push(child);
-            } else {
+            } else if child.kind() != SyntaxKind::ERROR {
                 expressions.push(self.lower_expr(&child));
             }
         }
@@ -30,7 +30,7 @@ impl LoweringContext<'_> {
         let has_operand = !when_clauses_nodes.is_empty()
             && node
                 .children()
-                .next()
+                .find(|n| n.kind() != SyntaxKind::ERROR)
                 .map(|n| n.kind() != SyntaxKind::SDBL_WHEN_CLAUSE)
                 .unwrap_or(false);
 
