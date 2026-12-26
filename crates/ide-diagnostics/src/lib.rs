@@ -396,7 +396,10 @@ pub fn apply_extension_merge<'db>(
         let mut w_base_sensitive =
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
         w_base_sensitive.retain(|d| {
-            if d.code == DiagnosticCode::IncorrectUseLikeInQuery {
+            if matches!(
+                d.code,
+                DiagnosticCode::IncorrectUseLikeInQuery | DiagnosticCode::SelfAssign
+            ) {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
             } else {
                 !effective::range_inside_any(d.range, &cav_bodies)

@@ -263,6 +263,9 @@ mod tests {
             "Массив из см. НесуществующийXML",
             "см. Закрытый.НовыйКонтекст ниже",
             "см. Закрытый..Отборы",
+            "см. ...Закрытый.Отборы",
+            "Массив из см. .НовыйКонтекст",
+            "см. Закрытый.\u{2160}",
         ];
         assert_eq!(reported(&missing), missing);
         assert_eq!(
@@ -414,6 +417,7 @@ mod tests {
             "СправочникСсылка.Валюты...",
             "СправочникСсылка..Валюты",
             "ДокументТабличнаяЧастьСтрока.Заказ..Товары",
+            "СправочникСсылка.Валюты\u{2160}",
         ];
         assert_eq!(reported(&prose), prose);
     }
@@ -475,12 +479,17 @@ mod tests {
                    \tБ = 1;\n\
                    #Вставка\n\
                    \tА = А; // см. НовыйКонтекст\n\
+                   \tА = А; // см. Расш_НовыйКонтекст\n\
+                   \tВ = В;\n\
                    #КонецВставки\n\
                    КонецПроцедуры\n\n\
                    &После(\"Цель\")\n\
                    Процедура Расш_После(А)\n\
                    \tА = А; // см. НовыйКонтекст\n\
-                   КонецПроцедуры\n";
+                   КонецПроцедуры\n\n\
+                   Функция Расш_НовыйКонтекст()\n\
+                   \tВозврат Новый Структура;\n\
+                   КонецФункции\n";
         let diags = crate::test_utils::check_cfe_at_with_db(
             "CommonModules/Сервер/Ext/Module.bsl",
             ext,
@@ -490,9 +499,49 @@ mod tests {
             |_| {},
             |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
         );
-        assert!(
-            !diags.iter().any(|d| d.code == DiagnosticCode::SelfAssign),
-            "unexpected SelfAssign: {diags:#?}"
+        let self_assigns: Vec<_> =
+            diags.iter().filter(|d| d.code == DiagnosticCode::SelfAssign).collect();
+        assert_eq!(
+            self_assigns.len(),
+            1,
+            "only the unannotated `В = В;` inside `#Вставка` must be reported: {self_assigns:#?}"
+        );
+        let reported_slice = &ext
+            [usize::from(self_assigns[0].range.start())..usize::from(self_assigns[0].range.end())];
+        assert_eq!(reported_slice, "В = В");
+        assert_eq!(self_assigns[0].fixes.len(), 1);
+        let edit_range = self_assigns[0].fixes[0].edits[0].range;
+        assert_eq!(
+            &ext[usize::from(edit_range.start())..usize::from(edit_range.end())],
+            "\tВ = В;\n"
+        );
+    }
+
+    #[test]
+    fn test_extension_keeps_self_assign_when_base_module_is_unreadable() {
+        let mut builder = test_fixture::CfeFixtureBuilder::new("");
+        builder.add_base_module("Сервер", "Процедура Цель(А) Экспорт\n\tБ = 1;\nКонецПроцедуры\n");
+        builder.add_extension("Расш", "");
+        let ext = "&ИзменениеИКонтроль(\"Цель\")\n\
+                   Процедура Расш_Цель(А)\n\
+                   \tБ = Б;\n\
+                   #Вставка\n\
+                   \tА = 1;\n\
+                   #КонецВставки\n\
+                   КонецПроцедуры\n";
+        let diags = crate::test_utils::check_cfe_at_with_db(
+            "CommonModules/Сервер/Ext/Module.bsl",
+            ext,
+            builder.build(),
+            &["CommonModules/Сервер/Ext/Module.bsl"],
+            crate::DiagnosticsConfig::all_enabled(),
+            |_| {},
+            |db, ctx| crate::file_diagnostics(db, ctx.file_id, ctx.config),
+        );
+        assert_eq!(
+            diags.iter().filter(|d| d.code == DiagnosticCode::SelfAssign).count(),
+            1,
+            "SelfAssign inside an unspliced `&ИзменениеИКонтроль` body must survive: {diags:#?}"
         );
     }
 

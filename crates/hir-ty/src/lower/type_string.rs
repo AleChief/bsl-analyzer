@@ -3,7 +3,7 @@ use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::path::QualifiedName;
-use hir_def::ty::doc_types::{is_doc_collection_head, see_reference_target, split_collection};
+use hir_def::ty::doc_types::{see_reference_target, strip_doc_collection_prefix};
 use hir_def::type_ref::TypeRef;
 use hir_def::Name;
 use stdx::case::CaseExt;
@@ -63,17 +63,13 @@ pub fn comment_declares_a_type(
         // One full stop ends the comment, an ellipsis breaks a thought off.
         .map(|name| name.strip_suffix('.').unwrap_or(name).trim_end_matches([':', ' ']))
         .collect();
-    !alternatives.is_empty()
-        && alternatives.iter().all(|name| names_a_type(name, names_a_value))
+    alternatives.iter().all(|name| names_a_type(name, names_a_value))
         && !(has_remark && alternatives.iter().all(|name| PLAIN_WORD_TYPES.contains(name)))
 }
 
 fn names_a_type(mut name: &str, names_a_value: &dyn Fn(&QualifiedName) -> bool) -> bool {
     let mut in_collection = false;
-    while let Some((head, element)) = split_collection(name) {
-        if !is_doc_collection_head(head) {
-            return false;
-        }
+    while let Some(element) = strip_doc_collection_prefix(name) {
         in_collection = true;
         name = element;
     }
@@ -87,7 +83,7 @@ fn names_a_type(mut name: &str, names_a_value: &dyn Fn(&QualifiedName) -> bool) 
     }
     if name.contains('.') {
         let segments: Vec<&str> = name.split('.').collect();
-        if segments.len() < 2 || !segments.iter().all(|segment| is_identifier_shaped(segment)) {
+        if !segments.iter().all(|segment| is_identifier_shaped(segment)) {
             return false;
         }
         let (prefix, rest) = (segments[0], segments.len() - 1);
@@ -261,7 +257,7 @@ pub(crate) fn is_identifier_shaped(name: &str) -> bool {
 }
 
 fn is_identifier_start(c: char) -> bool {
-    c == '_' || c.is_alphabetic()
+    c == '_' || lexer::is_identifier_letter(c)
 }
 
 fn is_type_name_shaped(name: &str) -> bool {
@@ -357,6 +353,9 @@ mod tests {
             "Строка;",
             ", Строка",
             "Строка, ",
+            "см. ...НоваяТаблица",
+            "Массив из см. .НоваяТаблица",
+            "СправочникСсылка.Валюты\u{2160}",
         ] {
             assert!(!declares(comment), "{comment}");
         }
@@ -367,8 +366,10 @@ mod tests {
         std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(|| {
-                let text = "Массив из ".repeat(100_000) + "Строка";
-                assert!(comment_declares_a_type(&text, &|_| false));
+                let ru = "Массив из ".repeat(100_000) + "Строка";
+                assert!(comment_declares_a_type(&ru, &|_| false));
+                let en = "Array of ".repeat(100_000) + "String";
+                assert!(comment_declares_a_type(&en, &|_| false));
             })
             .unwrap()
             .join()

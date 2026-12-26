@@ -31,8 +31,10 @@ use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::TypeId;
 use hir_def::docs::{parse_type_expr, DocTypeExpr, TypeDoc};
+use hir_def::effective_module::{module_interface_effective, EffectiveModuleId};
 use hir_def::module_interface::MethodDecl;
 use hir_def::resolver::{QualifiedMethodDeclarations, QualifiedMethodError, Resolver};
+use hir_def::weaving::WeavingModuleId;
 use hir_def::{MethodId, MethodIdInput, ModuleId, Name, QualifiedName};
 use stdx::case::CaseExt;
 
@@ -125,10 +127,12 @@ impl SeeTargets for WorkspaceTargets<'_> {
 /// (`Модуль.Метод.Параметр`). A procedure alone returns nothing, so there is no type to name.
 /// The method need not be exported: the reference points a reader at it, not a call. A module
 /// nobody could read may hold the method, so it counts as named.
-pub fn reference_names_a_value(
-    db: &dyn HirDatabase,
+pub fn reference_names_a_value<'db>(
+    db: &'db dyn HirDatabase,
     from: ModuleId,
     target: &QualifiedName,
+    effective: Option<EffectiveModuleId<'db>>,
+    weaving: Option<WeavingModuleId<'db>>,
 ) -> bool {
     if target.is_empty()
         || !target
@@ -139,11 +143,32 @@ pub fn reference_names_a_value(
         return false;
     }
     if let [method] = target.segments() {
-        return db
-            .module_interface_ref(from)
-            .find_methods(method)
-            .into_iter()
-            .any(|symbol| symbol.is_function);
+        let has_function = |module| {
+            db.module_interface_ref(module)
+                .find_methods(method)
+                .into_iter()
+                .any(|symbol| symbol.is_function)
+        };
+        // Own declarations stay visible inside `#Вставка` and weaving bodies alike; an
+        // extension's effective or weaving pairing adds the base module's functions.
+        if has_function(from) {
+            return true;
+        }
+        if let Some(eid) = effective {
+            if module_interface_effective(db, eid)
+                .find_methods(method)
+                .into_iter()
+                .any(|symbol| symbol.is_function)
+            {
+                return true;
+            }
+        }
+        if let Some(wid) = weaving {
+            if has_function(ModuleId::new(wid.base_file(db))) {
+                return true;
+            }
+        }
+        return false;
     }
     let resolver = Resolver::with_workspace_scope(from);
     let (resolution, param) = match target.segments() {
