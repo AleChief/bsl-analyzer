@@ -4,8 +4,8 @@ use crate::help::{
 };
 use crate::snapshot::{ParameterPassingAttestationRecord, PlatformSnapshot};
 use crate::types::{
-    ConstructorDocs, GlobalFunction, MethodDocs, ParamPassing, PlatformConstructor, PlatformMethod,
-    PlatformProperty, PlatformType, PropertyDocs,
+    ConstructorDocs, ContextAvailability, GlobalFunction, MethodDocs, ParamPassing,
+    PlatformConstructor, PlatformMethod, PlatformProperty, PlatformType, PropertyDocs,
 };
 use crate::{CallValueEffect, CallValueEffectTarget};
 use once_cell::sync::OnceCell;
@@ -767,6 +767,20 @@ impl PlatformDataInner {
         self.properties.get(idx)
     }
 
+    /// Where a property is available. One without a list of its own, which is what a value
+    /// of an enumeration is, follows its type.
+    pub fn property_availability(
+        &self,
+        property: &PlatformProperty,
+    ) -> Option<ContextAvailability> {
+        property.context.or_else(|| {
+            if self.is_ambiguous_type_name(&property.type_name) {
+                return None;
+            }
+            self.get_type(&property.type_name)?.context
+        })
+    }
+
     pub fn get_type_properties(&self, type_name: &str) -> Vec<&PlatformProperty> {
         let type_key: SmolStr = type_name.fold_lower().into();
         let en_type_key: SmolStr = match self.types_by_name.get(&type_key) {
@@ -939,9 +953,9 @@ fn apply_docs_gap_iter_types_overlay(types: &mut [PlatformType]) {
 /// availability model agrees. Union the missing environments in so the
 /// availability check follows observed platform behavior, not the help text.
 ///
-/// The EDT model of 8.5.1 errs the other way on one enumeration: the help lists no
-/// client but the thick one for it, and the thin client of 8.3.27 and 8.5.1 does not
-/// know the name.
+/// The enumeration of ways to get connected components errs the other way in the EDT
+/// model of 8.5.1: the help lists no client but the thick one for it, and the thin
+/// client of 8.3.27 and 8.5.1 does not know the name.
 fn apply_docs_gap_type_context_overlay(types: &mut [PlatformType]) {
     for ty in types {
         let Some(context) = &mut ty.context else { continue };

@@ -952,7 +952,7 @@ EndProcedure
     }
 
     /// Значение системного перечисления доступно там же, где само перечисление.
-    /// Контроль — перечисления, которых на клиенте нет.
+    /// Контроль — перечисления, которых нет хотя бы в одном из клиентов.
     #[test]
     fn system_enum_values_available_where_the_enum_is() {
         let fixture = r#"
@@ -984,7 +984,7 @@ EndProcedure
         ] {
             assert!(
                 diags.iter().any(|d| d.0.starts_with(&format!("Тип '{absent}' недоступен"))),
-                "{absent}: an enumeration the client does not have must be flagged, got: {diags:?}"
+                "{absent}: an enumeration some client does not have must be flagged, got: {diags:?}"
             );
         }
         assert_eq!(diags.len(), 2, "every other value must stay silent, got: {diags:?}");
