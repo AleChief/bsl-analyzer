@@ -1217,7 +1217,11 @@ const DOCUMENT_FENCE_MARKER: &str = "<!-- overlay-document -->";
 fn the_documented_examples_load_as_they_stand() {
     let page = include_str!("../data/OVERLAYS.md");
     let blocks = documented_overlay_blocks(page);
-    assert!(blocks.len() >= 10, "the page documents ten loadable examples, found {}", blocks.len());
+    assert!(
+        blocks.len() >= 11,
+        "the page documents eleven loadable examples, found {}",
+        blocks.len()
+    );
 
     for block in &blocks {
         // The root of the document: schema version, the root field allow-list
@@ -1233,6 +1237,9 @@ fn the_documented_examples_load_as_they_stand() {
             + super::overlay_schema::parse_method_return_type_corrections(block).unwrap().len()
             + super::overlay_schema::parse_type_version_corrections(block).unwrap().len()
             + super::overlay_schema::parse_member_version_corrections(block).unwrap().len()
+            + crate::constructor_versions::parse_constructor_version_corrections(block)
+                .unwrap()
+                .len()
             + super::overlay_schema::parse_member_surface_attestations(block).unwrap().len()
             + super::overlay_schema::parse_parameter_passing_attestations(block).unwrap().len()
             + super::overlay_schema::call_value_effect_entries(block).unwrap().len();

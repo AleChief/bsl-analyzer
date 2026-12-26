@@ -1368,6 +1368,22 @@ fn every_version_correction_resolves_to_a_built_in_record_served_with_its_date()
             }
         }
     }
+
+    let constructor_corrections = overlays["constructor_version_corrections"].as_array().unwrap();
+    assert!(!constructor_corrections.is_empty());
+    for correction in constructor_corrections {
+        let type_name = correction["type"].as_str().unwrap();
+        let versions: Vec<_> = data
+            .get_constructors(type_name)
+            .iter()
+            .map(|constructor| constructor.min_version.as_deref())
+            .collect();
+        assert_eq!(
+            versions,
+            [correction["min_version"].as_str()],
+            "{type_name}: the served date of the only constructor"
+        );
+    }
 }
 
 /// The folded names of the functions the shipped passing attestation leaves out.

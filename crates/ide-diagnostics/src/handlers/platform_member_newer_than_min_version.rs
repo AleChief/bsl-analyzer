@@ -232,6 +232,47 @@ mod tests {
     }
 
     #[test]
+    fn members_renamed_in_english_keep_the_release_that_introduced_them() {
+        let source = r#"
+Процедура Тест()
+    Файл = Новый Файл("a.txt");
+    Если Файл.Существует() Тогда
+        Возврат;
+    КонецЕсли;
+    Диалог = Новый ДиалогВыбораФайла(РежимДиалогаВыбораФайла.Открытие);
+    Диалог.ПроверятьСуществованиеФайла = Истина;
+    Оповещение = Новый ОписаниеОповещения("Обработать", ЭтотОбъект);
+    Процедура1 = Оповещение.ИмяПроцедуры;
+    Модуль1 = Оповещение.Модуль;
+    Параметры1 = Оповещение.ДополнительныеПараметры;
+    Ошибка1 = Оповещение.ИмяПроцедурыОбработкиОшибки;
+    Ошибка2 = Оповещение.МодульОбработкиОшибки;
+    Соединение = Новый HTTPСоединение("ya.ru", , , , , , Новый ЗащищенноеСоединениеOpenSSL());
+    Признак = Соединение.Защищенное;
+КонецПроцедуры
+"#;
+        let reported = newer(source, Some("8.3.10"));
+        assert!(reported.is_empty(), "{reported:?}");
+
+        // The corrected names are still judged against the minimum.
+        let reported = newer(source, Some("8.3.2"));
+        for name in ["ОписаниеОповещения", "ИмяПроцедурыОбработкиОшибки"]
+        {
+            assert!(reported.iter().any(|message| message.contains(name)), "{name}: {reported:?}");
+        }
+
+        // A neighbour of a corrected member keeps its own date.
+        let neighbour = r#"
+Асинх Процедура Тест()
+    Файл = Новый Файл("a.txt");
+    Есть = Ждать Файл.СуществуетАсинх();
+КонецПроцедуры
+"#;
+        let reported = newer(neighbour, Some("8.3.17"));
+        assert!(reported.iter().any(|m| m.contains("СуществуетАсинх")), "{reported:?}");
+    }
+
+    #[test]
     fn async_declaration_and_await_need_8_3_18() {
         let source = r#"
 Асинх Процедура Тест()

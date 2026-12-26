@@ -403,6 +403,34 @@ member a corpus does not have does not apply to it, two entries resolving to
 one record are refused, and the curated entries are guarded by
 `crates/bsl-platform/tests/bundled_facts.rs`.
 
+## Constructor version correction schema
+
+<!-- overlay-document -->
+```json
+{
+  "schema_version": 1,
+  "method_parameter_overrides": [],
+  "constructor_version_corrections": [
+    {
+      "type": "CallbackDescription",
+      "min_version": "8.3.3",
+      "evidence_source": "the platform help dates the constructor 8.3.3",
+      "rationale": "the built-in facts date it by the release that renamed the type in English"
+    }
+  ]
+}
+```
+
+Replaces the `min_version` of the constructor of a type, for a type whose only
+constructor is dated later than the release that really introduced it. A
+constructed type is dated no older than its oldest constructor, so a correction
+of the type alone does not reach `Новый <Тип>(...)`. `type` may be spelled in
+either language, `min_version` follows the rules of the member correction. A type
+with several constructors is left uncorrected, because the entry names the type
+alone. An entry whose type a corpus does not have does not apply to it, two
+entries resolving to one type are refused, and the curated entries are guarded by
+`crates/bsl-platform/tests/bundled_facts.rs`.
+
 ## Type member surface attestation schema
 
 <!-- overlay-document -->

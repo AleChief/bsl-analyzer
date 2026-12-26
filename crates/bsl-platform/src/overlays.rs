@@ -4,7 +4,9 @@ mod overlay_schema;
 use crate::snapshot::ParameterPassingAttestationRecord;
 use crate::types::ParamPassing;
 pub(crate) use overlay_schema::OverlayError;
-pub(crate) use overlay_schema::{call_value_effect_entries, require_only_fields, required_string};
+pub(crate) use overlay_schema::{
+    call_value_effect_entries, require_only_fields, required_string, section_entries,
+};
 use overlay_schema::{
     parse_global_function_overrides, parse_member_surface_attestations,
     parse_member_version_corrections, parse_method_return_type_corrections, parse_overrides,
@@ -799,7 +801,7 @@ fn unique_method_index(data: &Value, canonical_type: &str, method_name: &str) ->
 /// both `FormItems` and `Controls`), and one English name shared by more than one
 /// record — the corpus has such pairs, and everything that resolves to that name
 /// means an arbitrary one of them.
-fn extracted_type_keys(data: &Value) -> std::collections::HashMap<String, String> {
+pub(crate) fn extracted_type_keys(data: &Value) -> std::collections::HashMap<String, String> {
     let mut records: Vec<(String, String)> = Vec::new();
     let mut english_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
