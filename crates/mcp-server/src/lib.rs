@@ -322,10 +322,22 @@ fn indexed_search_budget(command: &SearchCommand) -> Option<usize> {
 }
 
 fn finish_indexed_search(
+    response: CallToolResult,
+    indexing: indexing::Indexing,
+    budget: Option<usize>,
+    stale: bool,
+) -> Result<CallToolResult, McpError> {
+    finish_indexed_hits(response, indexing, budget, stale, "")
+}
+
+/// [`finish_indexed_search`] for an answer to `query`: a line too long for the budget is shown
+/// around what was asked for.
+fn finish_indexed_hits(
     mut response: CallToolResult,
     indexing: indexing::Indexing,
     budget: Option<usize>,
     stale: bool,
+    query: &str,
 ) -> Result<CallToolResult, McpError> {
     if response.structured_content.as_ref().is_some_and(|body| body["action"] == "list_platform") {
         return Ok(response);
@@ -333,7 +345,7 @@ fn finish_indexed_search(
     indexing.attach(&mut response);
     let response = mark_graph_stale(response, stale);
     match budget {
-        Some(budget) => tools::search::finalize_indexed_response(response, budget),
+        Some(budget) => tools::search::finalize_indexed_response(response, budget, query),
         None => Ok(response),
     }
 }
@@ -610,6 +622,17 @@ enum SearchCommand {
     ListPlatform(ListPlatformParams),
     FindDocs { query: String, limit: Option<usize>, max_output_tokens: Option<usize> },
     SearchDocs { query: String, limit: Option<usize>, max_output_tokens: Option<usize> },
+}
+
+impl SearchCommand {
+    /// What the hits are looked for by; empty for an action that looks for none.
+    fn query(&self) -> &str {
+        match self {
+            Self::SearchCode(params) => &params.query,
+            Self::FindDocs { query, .. } | Self::SearchDocs { query, .. } => query,
+            Self::Status | Self::ListPlatform(_) => "",
+        }
+    }
 }
 
 impl From<WorkspaceSearchParams> for SearchCommand {
@@ -1882,6 +1905,7 @@ impl McpServer {
         let started = std::time::Instant::now();
         let command = SearchCommand::from(params.0);
         let budget = indexed_search_budget(&command);
+        let asked = command.query().to_owned();
         if budget.is_some() && ct.is_cancelled() {
             return Err(McpError::internal_error("request cancelled", None));
         }
@@ -1969,11 +1993,12 @@ impl McpServer {
                         _ => retry(),
                     };
                     worktree::schema::stamp("search", &mut answer);
-                    return finish_indexed_search(
+                    return finish_indexed_hits(
                         answer,
                         self.state.workspace_indexing(),
                         budget,
                         self.state.graph().is_reloading(),
+                        &asked,
                     );
                 }
                 let engine = self.state.search_engine().clone();
@@ -2132,7 +2157,8 @@ impl McpServer {
         } else {
             self.state.workspace_indexing()
         };
-        finish_indexed_search(response, indexing, budget, self.state.graph().is_reloading())
+        let stale = self.state.graph().is_reloading();
+        finish_indexed_hits(response, indexing, budget, stale, &asked)
     }
 
     /// Validate or execute SDBL (the 1C query language) against the configuration schema. Use
@@ -3879,6 +3905,7 @@ impl McpServer {
         let started = std::time::Instant::now();
         let command = SearchCommand::from(params);
         let budget = indexed_search_budget(&command);
+        let asked = command.query().to_owned();
         if budget.is_some() && ct.is_cancelled() {
             return Err(McpError::internal_error("request cancelled", None));
         }
@@ -3997,7 +4024,8 @@ impl McpServer {
             SearchCommand::SearchCode(_) => unreachable!("reference schema excludes search_code"),
         }?;
         let indexing = self.state.reference_indexing();
-        finish_indexed_search(response, indexing, budget, self.state.graph().is_reloading())
+        let stale = self.state.graph().is_reloading();
+        finish_indexed_hits(response, indexing, budget, stale, &asked)
     }
 
     /// Ask the ITS expert-help knowledge base a natural-language question about the 1C platform

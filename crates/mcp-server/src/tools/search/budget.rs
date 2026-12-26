@@ -1,9 +1,11 @@
 //! Enforce the final wire budget after mandatory indexing telemetry is attached.
+use crate::tools::references::{utf16_len, window_around, PREVIEW_CAP};
 use rmcp::{
     model::{CallToolResult, ContentBlock},
     ErrorData as McpError,
 };
 use serde_json::{json, Value};
+use std::borrow::Cow;
 
 fn bytes(response: &CallToolResult) -> usize {
     response
@@ -41,9 +43,58 @@ fn trim(body: &mut Value, count: usize) {
     }
 }
 
+/// Cut every overlong line of the hits' snippets to a window around the match, with `…` where
+/// the line was cut. The snippets were masked whole, before they reached a hit, so a window
+/// cannot part a secret from the marker that hides it.
+fn shorten_lines(body: &mut Value, query: &str) {
+    for hit in body["hits"].as_array_mut().expect("hit envelope") {
+        let Some(Value::String(snippet)) = hit.get_mut("snippet") else { continue };
+        let lines: Vec<_> = snippet.split('\n').map(|line| shorten(line, query)).collect();
+        *snippet = lines.join("\n");
+    }
+}
+
+fn shorten<'a>(line: &'a str, query: &str) -> Cow<'a, str> {
+    if utf16_len(line) <= PREVIEW_CAP {
+        return line.into();
+    }
+    let (start, width) = match_in_line(line, query);
+    let window = window_around(line, start, width);
+    let mark = |cut| if cut { "…" } else { "" };
+    let cut = [mark(window.cut_before), &window.text, mark(window.cut_after)].concat();
+    // A mark may outweigh what it stands for, and a hit must never grow on its way to fitting.
+    if cut.len() < line.len() {
+        cut.into()
+    } else {
+        line.into()
+    }
+}
+
+/// Where a line answers the query, as a UTF-16 column and width: at the whole query, or at the
+/// longest of its words the line holds. A line that holds none — the hit is its method's, or the
+/// match is semantic — is shown from its head.
+fn match_in_line(line: &str, query: &str) -> (u32, u32) {
+    let fold = |text: &str| text.chars().map(stdx::case::fold_case).collect::<String>();
+    let folded = fold(line);
+    let mut words: Vec<&str> = query.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
+    words.sort_by_key(|word| std::cmp::Reverse(word.len()));
+    std::iter::once(query.trim())
+        .chain(words)
+        .filter(|wanted| !wanted.is_empty())
+        .find_map(|wanted| {
+            let at = folded.find(&fold(wanted))?;
+            // Folding maps one character to one, so the count of characters carries over.
+            let before = folded[..at].chars().count();
+            let start = line.chars().take(before).map(|c| c.len_utf16() as u32).sum();
+            Some((start, utf16_len(wanted)))
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn finalize_indexed_response(
     mut response: CallToolResult,
     max_output_tokens: usize,
+    query: &str,
 ) -> Result<CallToolResult, McpError> {
     let ceiling = max_output_tokens.saturating_mul(4);
     if bytes(&response) <= ceiling {
@@ -78,7 +129,12 @@ pub(crate) fn finalize_indexed_response(
             })),
         ));
     }
-    for remaining in (0..count).rev() {
+    if count == 0 {
+        return Ok(floor);
+    }
+    // One line of embedded data can outweigh the whole budget, so lines give way before hits do.
+    shorten_lines(response.structured_content.as_mut().expect("hit envelope"), query);
+    for remaining in (0..=count).rev() {
         trim(response.structured_content.as_mut().expect("hit envelope"), remaining);
         mirror(&mut response);
         if bytes(&response) <= ceiling {
@@ -100,23 +156,74 @@ mod tests {
         crate::tools::response::structured_with_text("Пример ".repeat(100), body)
     }
     #[test]
+    fn lines_give_way_before_hits_and_only_when_the_answer_does_not_fit() {
+        let long = "x".repeat(3_000);
+        let full = fixture(vec![
+            json!({"rank":1,"snippet":"one"}),
+            json!({"rank":2,"snippet":format!("head\n{long}")}),
+            json!({"rank":3,"snippet":"three"}),
+        ]);
+        let roomy = bytes(&full).div_ceil(4);
+        let kept = finalize_indexed_response(full.clone(), roomy, "").unwrap();
+        assert_eq!(kept.structured_content, full.structured_content, "a fitting answer is whole");
+
+        let limited = finalize_indexed_response(full.clone(), 700, "").unwrap();
+        let taken = bytes(&limited);
+        assert!(taken <= 2_800);
+        let body = limited.structured_content.unwrap();
+        assert_eq!((&body["shown"], &body["total"]), (&json!(3), &json!(3)));
+        assert_eq!(body["hits"][1]["snippet"], format!("head\n{}…", &long[..200]));
+        assert_eq!(body["budget_exhausted"], true);
+
+        // With no line left to cut, the tail goes, as before.
+        let limited = finalize_indexed_response(full, (taken - 1) / 4, "").unwrap();
+        let body = limited.structured_content.unwrap();
+        assert_eq!(body["shown"], 2);
+        assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_line_is_cut_only_when_that_makes_it_shorter() {
+        let ascii = |len: usize| "x".repeat(len);
+        assert_eq!(shorten(&ascii(200), ""), ascii(200));
+        // The mark takes three bytes, so dropping up to three single-byte characters saves none.
+        assert_eq!(shorten(&ascii(203), ""), ascii(203));
+        assert_eq!(shorten(&ascii(204), ""), format!("{}…", ascii(200)));
+    }
+
+    #[test]
+    fn the_window_stands_at_the_query_or_at_its_longest_word() {
+        let pad = "ж".repeat(1_000);
+        let line = format!("Раз {pad} Общая.Картинка {pad} Картинка");
+        let shown = |query: &str| shorten(&line, query).into_owned();
+
+        assert!(shown(" общая.картинка ").contains(" Общая.Картинка "), "whole, in any case");
+        assert!(shown("Раз Общая").contains(" Общая.Картинка "), "the longest word it holds");
+        assert!(shown("Раз Нет").starts_with("Раз ж"), "a word it lacks is passed over");
+        assert!(shown("Нет").starts_with("Раз ж"), "without a match the head is shown");
+        // An astral character takes two columns, and the match behind many must still be found.
+        let astral = format!("{}Картинка{pad}", "𝕏".repeat(1_000));
+        assert!(shorten(&astral, "картинка").contains("𝕏Картинкаж"));
+    }
+
+    #[test]
     fn indexing_response_budget() {
         let full = fixture(vec![json!({"text":"данные".repeat(200)}), json!({"text":"end"})]);
         let full_budget = bytes(&full).div_ceil(4);
-        let kept = finalize_indexed_response(full.clone(), full_budget).unwrap();
+        let kept = finalize_indexed_response(full.clone(), full_budget, "").unwrap();
         assert_eq!(kept.content, full.content);
         let mut floor = full.clone();
         trim(floor.structured_content.as_mut().unwrap(), 0);
         mirror(&mut floor);
         let minimum = bytes(&floor).div_ceil(4);
-        let limited = finalize_indexed_response(full.clone(), minimum).unwrap();
+        let limited = finalize_indexed_response(full.clone(), minimum, "").unwrap();
         assert!(bytes(&limited) <= 4 * minimum);
         let body = limited.structured_content.unwrap();
         assert_eq!(body["shown"], 0);
         assert!(body.get("indexing").is_some());
         assert_eq!(body["degraded"], "provider timeout");
         assert_eq!(body["freshness"]["completeness"]["reasons"].as_array().unwrap().len(), 2);
-        let error = finalize_indexed_response(full, minimum - 1).unwrap_err();
+        let error = finalize_indexed_response(full, minimum - 1, "").unwrap_err();
         assert_eq!(error.message, "budget_too_small");
         assert_eq!(error.data.unwrap()["minimum_output_tokens"], minimum);
         let mut loading = fixture(vec![]);
@@ -130,14 +237,14 @@ mod tests {
         let mut terse = fixture(vec![]);
         terse.content = vec![ContentBlock::text("No results found.")];
         let exact = bytes(&terse).div_ceil(4);
-        assert!(finalize_indexed_response(terse.clone(), exact).is_ok());
-        let error = finalize_indexed_response(terse, exact - 1).unwrap_err();
+        assert!(finalize_indexed_response(terse.clone(), exact, "").is_ok());
+        let error = finalize_indexed_response(terse, exact - 1, "").unwrap_err();
         assert_eq!(error.data.unwrap()["minimum_output_tokens"], exact);
         for mut empty in [fixture(vec![]), loading] {
             mirror(&mut empty);
             let exact = bytes(&empty).div_ceil(4);
-            assert!(finalize_indexed_response(empty.clone(), exact).is_ok());
-            assert!(finalize_indexed_response(empty, exact - 1).is_err());
+            assert!(finalize_indexed_response(empty.clone(), exact, "").is_ok());
+            assert!(finalize_indexed_response(empty, exact - 1, "").is_err());
         }
     }
 }
