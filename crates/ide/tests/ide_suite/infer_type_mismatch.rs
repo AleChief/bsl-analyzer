@@ -754,3 +754,38 @@ fn type_mismatch_silent_on_keyed_structure_to_structure_param() {
         "a keyed literal structure must satisfy a `Структура` parameter without a TypeMismatch"
     );
 }
+
+#[test]
+fn a_found_row_that_may_be_absent_is_judged_by_the_row_overload() {
+    // `Удалить` takes an index or a row; `Найти` returns a row or Неопределено.
+    let fixture = r#"
+//- /test.bsl
+Процедура Тест()
+    Таблица = Новый ТаблицаЗначений;
+    Таблица.Колонки.Добавить("А");
+    Строка = Таблица.Найти(1, "А");
+    Таблица.Удалить(Строка);
+    Таблица.Удалить(Новый Структура);
+КонецПроцедуры
+"#;
+    let (db, file_id) = setup(fixture);
+    let codes: Vec<_> = ide_diagnostics::file_diagnostics(
+        &db,
+        file_id,
+        &ide_diagnostics::DiagnosticsConfig::all_enabled(),
+    )
+    .into_iter()
+    .filter(|diagnostic| {
+        matches!(
+            diagnostic.code,
+            ide_diagnostics::DiagnosticCode::TypeMismatch
+                | ide_diagnostics::DiagnosticCode::PossiblyUndefinedValue
+        )
+    })
+    .map(|diagnostic| (diagnostic.code, diagnostic.message))
+    .collect();
+    assert_eq!(codes.len(), 2, "{codes:?}");
+    assert_eq!(codes[0].0, ide_diagnostics::DiagnosticCode::PossiblyUndefinedValue, "{codes:?}");
+    assert!(codes[0].1.contains("ожидалось 'СтрокаТаблицыЗначений'"), "{codes:?}");
+    assert_eq!(codes[1].0, ide_diagnostics::DiagnosticCode::TypeMismatch, "{codes:?}");
+}

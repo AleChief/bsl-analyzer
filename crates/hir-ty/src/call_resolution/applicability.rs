@@ -39,6 +39,19 @@ pub struct ArgumentEvaluation {
     pub applicability: ArgumentApplicability,
 }
 
+impl ArgumentEvaluation {
+    /// An incompatible argument that shares no type with its declared slot.
+    pub(crate) fn is_disjoint(&self, db: &dyn TypeKernelDb) -> bool {
+        self.applicability == ArgumentApplicability::Incompatible
+            && match self.parameter {
+                ArgumentParameter::Declared { ty, .. } => {
+                    !crate::subtype::type_sets_overlap(db, ty, self.argument_ty)
+                }
+                ArgumentParameter::MissingMetadata => false,
+            }
+    }
+}
+
 /// Arity usage facts for an arity-compatible candidate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArityUsage {

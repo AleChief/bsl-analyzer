@@ -109,3 +109,40 @@ fn rejects_unknown_plus_concrete_incompatibility() {
     assert!(matches!(arguments[0].applicability, ArgumentApplicability::Indeterminate(_)));
     assert_eq!(arguments[1].applicability, ArgumentApplicability::Incompatible);
 }
+
+#[test]
+fn the_displayed_overload_does_not_depend_on_the_order_of_equal_rejections() {
+    use super::{resolve_candidates, CallCandidateSet};
+    use support::{candidate, positional, AritySpec, CandidateSpec};
+
+    // Given a delete-by-index and a delete-by-row overload, listed in either order.
+    let db = InMemoryDb::new();
+    let number = db.number(None, None);
+    let row = db.platform_object("СтрокаТаблицыЗначений".to_string());
+    let row_or_undefined = db.union(vec![row, db.undefined()]);
+    let expected_slot = |slots: [bsl_types::kind::TypeId; 2], argument| {
+        let candidates = slots.iter().enumerate().map(|(ordinal, slot)| {
+            candidate(CandidateSpec {
+                ordinal,
+                params: vec![positional("slot", *slot, false)],
+                arity: AritySpec { required: 1, maximum: Some(1) },
+                return_ty: db.undefined(),
+            })
+        });
+        let set = CallCandidateSet::merge_by_id(&db, candidates).unwrap();
+        let fallback = resolve_candidates(&db, &set, &[argument]).type_fallback(&db).unwrap();
+        let super::ArgumentParameter::Declared { ty, .. } = fallback.argument.parameter else {
+            panic!("a declared slot must be reported");
+        };
+        ty
+    };
+
+    // When a row that may be absent is passed, then the row overload is the one displayed.
+    assert_eq!(expected_slot([number, row], row_or_undefined), row);
+    assert_eq!(expected_slot([row, number], row_or_undefined), row);
+
+    // An argument no overload shares a type with keeps the first of them.
+    let structure = db.structure(None);
+    assert_eq!(expected_slot([number, row], structure), number);
+    assert_eq!(expected_slot([row, number], structure), row);
+}

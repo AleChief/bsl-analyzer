@@ -98,8 +98,10 @@ pub struct CallResolution {
 }
 
 impl CallResolution {
-    /// Returns the least-incompatible rejected candidate, with stable identity breaking ties.
-    pub fn type_fallback(&self) -> Option<TypeFallback> {
+    /// Returns the least-incompatible rejected candidate. Among equals the one whose slots
+    /// share a type with the arguments wins: `СтрокаТаблицыЗначений | Неопределено` was meant
+    /// for the row overload, not for the index one. Stable identity breaks the remaining ties.
+    pub fn type_fallback(&self, db: &dyn TypeKernelDb) -> Option<TypeFallback> {
         if self.selection != CallSelection::Rejected(CallRejection::Type) {
             return None;
         }
@@ -109,26 +111,23 @@ impl CallResolution {
                 CandidateDisposition::Rejected(CandidateRejection::TypeIncompatible {
                     arguments,
                 }) => {
-                    let incompatible_count = arguments
-                        .iter()
-                        .filter(|argument| {
+                    let incompatible = || {
+                        arguments.iter().filter(|argument| {
                             argument.applicability == ArgumentApplicability::Incompatible
                         })
-                        .count();
-                    let first_incompatible = arguments
-                        .iter()
-                        .find(|argument| {
-                            argument.applicability == ArgumentApplicability::Incompatible
-                        })
-                        .copied()?;
-                    Some((incompatible_count, fact.id, first_incompatible))
+                    };
+                    let disjoint_count =
+                        arguments.iter().filter(|argument| argument.is_disjoint(db)).count();
+                    let first_incompatible = incompatible().next().copied()?;
+                    let distance = (incompatible().count(), disjoint_count, fact.id);
+                    Some((distance, first_incompatible))
                 }
                 CandidateDisposition::Survivor
                 | CandidateDisposition::LowerRanked
                 | CandidateDisposition::Rejected(CandidateRejection::Arity(_)) => None,
             })
-            .min_by_key(|(incompatible_count, candidate, _)| (*incompatible_count, *candidate))
-            .map(|(_, candidate, argument)| TypeFallback { candidate, argument })
+            .min_by_key(|(distance, _)| *distance)
+            .map(|((_, _, candidate), argument)| TypeFallback { candidate, argument })
     }
 }
 

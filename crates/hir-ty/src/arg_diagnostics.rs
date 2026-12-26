@@ -551,16 +551,7 @@ fn first_disjoint_argument(
     else {
         return None;
     };
-    arguments
-        .iter()
-        .filter(|argument| argument.applicability == ArgumentApplicability::Incompatible)
-        .find(|argument| match argument.parameter {
-            ArgumentParameter::Declared { ty, .. } => {
-                !crate::subtype::type_sets_overlap(db, ty, argument.argument_ty)
-            }
-            ArgumentParameter::MissingMetadata => false,
-        })
-        .copied()
+    arguments.iter().find(|argument| argument.is_disjoint(db)).copied()
 }
 
 fn diagnostic_for_binding(
@@ -610,7 +601,7 @@ fn diagnostic_for_binding(
             if relieved_by_documentation(db, &resolution, documented) {
                 return None;
             }
-            let fallback = resolution.type_fallback()?;
+            let fallback = resolution.type_fallback(db)?;
             let signature = binding
                 .candidate
                 .candidates
