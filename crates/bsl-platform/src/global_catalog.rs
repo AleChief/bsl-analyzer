@@ -484,6 +484,29 @@ impl PlatformGlobalCatalog {
     }
 }
 
+/// The environments every release of the global catalogue lists for a system enumeration,
+/// by its English name. An enumeration some release lacks has no list to compare.
+pub(crate) fn system_enum_contexts() -> FxHashMap<&'static str, ContextAvailability> {
+    generated::PLATFORM_GLOBAL_CATALOG_RELEASES
+        .iter()
+        .map(|release| {
+            let enums =
+                release.symbols.iter().filter(|s| s.kind == RawPlatformGlobalKind::SystemEnum);
+            enums
+                .map(|s| (s.canonical_en, context_from_mask(s.environment_mask)))
+                .collect::<FxHashMap<_, _>>()
+        })
+        .reduce(|known, release| {
+            known
+                .into_iter()
+                .filter_map(|(name, context)| {
+                    Some((name, context.intersection(*release.get(name)?)))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn context_from_mask(mask: u8) -> ContextAvailability {
     ContextAvailability {
         thick_client: mask & 1 != 0,

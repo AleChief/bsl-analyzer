@@ -344,6 +344,18 @@ impl ContextAvailability {
             external_connection: self.external_connection || other.external_connection,
         }
     }
+
+    /// Every environment listed by both.
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self {
+            thick_client: self.thick_client && other.thick_client,
+            thin_client: self.thin_client && other.thin_client,
+            web_client: self.web_client && other.web_client,
+            server: self.server && other.server,
+            mobile_client: self.mobile_client && other.mobile_client,
+            external_connection: self.external_connection && other.external_connection,
+        }
+    }
 }
 
 #[doc(hidden)]

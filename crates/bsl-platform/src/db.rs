@@ -1,3 +1,4 @@
+use crate::global_catalog::system_enum_contexts;
 use crate::help::{
     InstallOutcome, PlatformHelp, PlatformHelpOrigin, PlatformHelpRequest, PlatformHelpStatus,
     RestartRequired,
@@ -6,7 +7,6 @@ use crate::snapshot::{ParameterPassingAttestationRecord, PlatformSnapshot};
 use crate::types::{
     ConstructorDocs, ContextAvailability, GlobalFunction, MethodDocs, ParamPassing,
     PlatformConstructor, PlatformMethod, PlatformProperty, PlatformType, PropertyDocs,
-    RawPlatformGlobalKind,
 };
 use crate::{CallValueEffect, CallValueEffectTarget};
 use once_cell::sync::OnceCell;
@@ -1100,35 +1100,65 @@ fn apply_docs_gap_property_context_overlay(properties: &mut [PlatformProperty]) 
     }
 }
 
-/// A value of a system enumeration is available wherever the enumeration is. The
-/// help lists availability on the enumeration page, and a value page either has
-/// none or repeats it, never narrows it. The EDT model carries its own list on
-/// each value, and over 300 of those are shorter than the list of the enumeration:
+/// Values of a system enumeration get the environments of the enumeration that the EDT
+/// model forgot. The help lists availability on the enumeration page, and a value page
+/// either has none or repeats it. The model carries its own list on each value, and over
+/// 300 of those are shorter than the list of the enumeration:
 /// `ТипРамкиЭлементаУправления` runs on the server, `ТипРамкиЭлементаУправления.БезРамки`
-/// supposedly does not. Union the environments of the enumeration in.
+/// supposedly does not.
+///
+/// An environment is handed over only when both hold:
+/// - [`system_enum_contexts`] confirms it. The model may overstate the enumeration itself:
+///   it gives the clients to `СпособПолученияКомпонентСвязностиРасчетаСистемЛинейныхУравнений`,
+///   which the help and the catalogue of 8.3.27 do not.
+/// - Most values of the enumeration lack it. A gap of a few values may be true of them:
+///   the model gives `ПоложениеСтрокиПоиска.ПотянутьСверху` no client but the mobile one,
+///   while its neighbours have them all.
 fn apply_system_enum_value_context(properties: &mut [PlatformProperty], types: &[PlatformType]) {
-    let system_enums: rustc_hash::FxHashSet<&str> =
-        crate::generated::PLATFORM_GLOBAL_CATALOG_RELEASES
-            .iter()
-            .flat_map(|release| release.symbols)
-            .filter(|symbol| symbol.kind == RawPlatformGlobalKind::SystemEnum)
-            .map(|symbol| symbol.canonical_en)
-            .collect();
+    let confirmed = system_enum_contexts();
     let enum_types: FxHashMap<&str, (&str, ContextAvailability)> = types
         .iter()
-        .filter(|ty| system_enums.contains(ty.english_name.as_str()))
-        .filter_map(|ty| Some((ty.english_name.as_str(), (ty.name.as_str(), ty.context?))))
+        .filter_map(|ty| {
+            let context = ty.context?.intersection(*confirmed.get(ty.english_name.as_str())?);
+            Some((ty.english_name.as_str(), (ty.name.as_str(), context)))
+        })
         .collect();
-    for property in properties.iter_mut() {
-        let Some(context) = &mut property.context else { continue };
-        let Some((enum_name, available)) = enum_types.get(property.type_name.as_str()) else {
-            continue;
-        };
-        // Collections such as `БиблиотекаКартинок` are catalogued as enumerations
-        // too, but their members are values of another type with pages of their own.
-        if property.property_types.iter().any(|ty| ty == enum_name) {
-            *context = context.union(*available);
+    // Collections such as `БиблиотекаКартинок` are catalogued as enumerations too, but
+    // their members are values of another type with pages of their own.
+    let enum_of = |property: &PlatformProperty| {
+        let (key, (name, context)) = enum_types.get_key_value(property.type_name.as_str())?;
+        property.property_types.iter().any(|ty| ty == name).then_some((*key, *context))
+    };
+
+    let mut listed: FxHashMap<&str, Vec<ContextAvailability>> = FxHashMap::default();
+    for property in properties.iter() {
+        if let (Some(context), Some((key, _))) = (property.context, enum_of(property)) {
+            listed.entry(key).or_default().push(context);
         }
+    }
+    let forgotten: FxHashMap<&str, ContextAvailability> =
+        listed.iter().map(|(key, lists)| (*key, missing_from_most(lists))).collect();
+
+    for property in properties.iter_mut() {
+        let Some((key, available)) = enum_of(property) else { continue };
+        if let (Some(context), Some(forgotten)) = (&mut property.context, forgotten.get(key)) {
+            *context = context.union(available.intersection(*forgotten));
+        }
+    }
+}
+
+/// The environments more than half of the lists do not name.
+fn missing_from_most(lists: &[ContextAvailability]) -> ContextAvailability {
+    let most_lack = |names: fn(&ContextAvailability) -> bool| {
+        lists.iter().filter(|list| !names(list)).count() * 2 > lists.len()
+    };
+    ContextAvailability {
+        thick_client: most_lack(|list| list.thick_client),
+        thin_client: most_lack(|list| list.thin_client),
+        web_client: most_lack(|list| list.web_client),
+        server: most_lack(|list| list.server),
+        mobile_client: most_lack(|list| list.mobile_client),
+        external_connection: most_lack(|list| list.external_connection),
     }
 }
 
@@ -2551,6 +2581,50 @@ mod tests {
             data.get_property("МетодШифрованияZIP", "AES128").expect("control must exist");
         let ctx = property.context.expect("control must carry availability");
         assert!(!ctx.thin_client && !ctx.web_client, "the enumeration is absent on the client");
+    }
+
+    #[test]
+    fn system_enum_value_takes_only_environments_the_catalogue_confirms() {
+        let data =
+            PlatformDataInner::from_help(PlatformHelp::bundled(PlatformHelpRequest::Bundled, None));
+        // The model lists every environment for the first enumeration, while the catalogue
+        // of 8.3.27 has no clients there. The second exists in the 8.5.1 catalogue only.
+        for (enum_name, value) in [
+            (
+                "СпособПолученияКомпонентСвязностиРасчетаСистемЛинейныхУравнений",
+                "КомпонентыСильнойСвязности",
+            ),
+            ("АвтоШиринаВТаблице", "ПоДанным"),
+        ] {
+            let property = data.get_property(enum_name, value).expect("value must exist");
+            let ctx = property.context.expect("value must carry availability");
+            assert!(
+                ctx.thick_client && !ctx.thin_client && !ctx.web_client && !ctx.mobile_client,
+                "{enum_name}.{value}: {ctx:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_enum_value_keeps_a_list_its_neighbours_do_not_share() {
+        let data =
+            PlatformDataInner::from_help(PlatformHelp::bundled(PlatformHelpRequest::Bundled, None));
+        for (enum_name, value, neighbour) in [
+            ("ПоложениеСтрокиПоиска", "ПотянутьСверху", "Верх"),
+            ("ПоложениеСтрокиПоиска", "ЗаголовокФормы", "Низ"),
+            ("ОтображениеСтраницФормы", "Пролистывание", "ЗакладкиСнизу"),
+        ] {
+            let context = |name| {
+                let property = data.get_property(enum_name, name).expect("value must exist");
+                property.context.expect("value must carry availability")
+            };
+            let ctx = context(value);
+            assert!(
+                ctx.mobile_client && !ctx.thick_client && !ctx.thin_client && !ctx.web_client,
+                "{enum_name}.{value}: {ctx:?}"
+            );
+            assert!(context(neighbour).thin_client, "{enum_name}.{neighbour}");
+        }
     }
 
     #[test]

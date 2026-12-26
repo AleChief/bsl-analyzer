@@ -969,6 +969,10 @@ EndProcedure
 Процедура НастроитьНаКлиенте()
     Режим = РежимРедактированияКолонки.Непосредственно;
     Метод = МетодШифрованияZIP.AES128;
+    Способ = СпособПолученияКомпонентСвязностиРасчетаСистемЛинейныхУравнений.КомпонентыСильнойСвязности;
+    Поиск = ПоложениеСтрокиПоиска.Верх;
+    Поиск = ПоложениеСтрокиПоиска.ПотянутьСверху;
+    Страницы = ОтображениеСтраницФормы.Пролистывание;
 КонецПроцедуры
 "#;
         let diags = env_diags(fixture);
@@ -976,8 +980,18 @@ EndProcedure
             diags.iter().any(|d| d.0.starts_with("Тип 'МетодШифрованияZIP' недоступен")),
             "the client-side control must be flagged, got: {diags:?}"
         );
+        let absent = ["КомпонентыСильнойСвязности", "ПотянутьСверху", "Пролистывание"];
+        for name in absent {
+            assert!(
+                diags.iter().any(|d| d.0.starts_with(&format!("Свойство '{name}' недоступно"))),
+                "{name}: a value the client does not have must be flagged, got: {diags:?}"
+            );
+        }
         assert!(
-            diags.iter().all(|d| d.0.contains("МетодШифрованияZIP") || d.0.contains("AES128")),
+            diags.iter().all(|d| {
+                let refused = ["МетодШифрованияZIP", "AES128", "СпособПолученияКомпонентСвязности"];
+                absent.iter().chain(&refused).any(|name| d.0.contains(name))
+            }),
             "values of enumerations available there must stay silent, got: {diags:?}"
         );
     }
