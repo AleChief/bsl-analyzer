@@ -13,6 +13,9 @@ use stdx::path_exclusion::ExcludedPaths;
 
 use crate::scoped_fs::ScopedFs;
 
+mod edt;
+use edt::{load_all_edt_metadata_parallel, ChildDirIndex};
+
 pub fn load_from_directory(path: impl AsRef<Path>) -> Result<Configuration> {
     load_from_directory_scoped(path, &ExcludedPaths::default())
 }
@@ -225,230 +228,6 @@ fn relative_module_uri(root: &Path, body: &Path) -> String {
     body.strip_prefix(root).unwrap_or(body).to_string_lossy().replace('\\', "/")
 }
 
-fn load_all_edt_metadata_parallel(
-    path: &Path,
-    scope: &ScopedFs<'_>,
-    source_origin: &(dyn Fn(&Path) -> String + Sync),
-    include_inspection: bool,
-) -> LoadedMetadata {
-    let start = std::time::Instant::now();
-    let common_modules = discover_common_module_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            let mut cm = parse_common_module_from_text(&xml)?;
-            if let Some(body) = item.module_file {
-                cm.set_uri(Some(relative_module_uri(path, &body)));
-            }
-            Some(cm)
-        })
-        .collect();
-
-    let all_mdos: Vec<MetadataObject> = discover_metadata_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            let mut obj = if include_inspection {
-                parse_metadata_object_from_texts(item.mdo_type, &xml, None)?
-            } else {
-                parse_metadata_object_from_texts_semantic(item.mdo_type, &xml, None)?
-            };
-            if include_inspection {
-                let origin = source_origin(&item.main);
-                if !origin.is_empty() {
-                    obj.read_properties.set_source_origin(&origin);
-                }
-            }
-            Some(obj)
-        })
-        .collect();
-
-    let mut catalogs = Vec::new();
-    let mut documents = Vec::new();
-    let mut charts_char_types = Vec::new();
-    let mut constants = Vec::new();
-    let mut exchange_plans = Vec::new();
-    let mut business_processes = Vec::new();
-    let mut enums = Vec::new();
-    let mut tasks = Vec::new();
-    let mut charts_accounts = Vec::new();
-    let mut charts_calc_types = Vec::new();
-    let mut data_processors = Vec::new();
-    let mut reports = Vec::new();
-    let mut queues = Vec::new();
-    let mut palette_colors = Vec::new();
-    for obj in all_mdos {
-        match obj.mdo_type {
-            MdoType::Catalog => catalogs.push(obj),
-            MdoType::Document => documents.push(obj),
-            MdoType::ChartOfCharacteristicTypes => charts_char_types.push(obj),
-            MdoType::Constant => constants.push(obj),
-            MdoType::ExchangePlan => exchange_plans.push(obj),
-            MdoType::BusinessProcess => business_processes.push(obj),
-            MdoType::Enum => enums.push(obj),
-            MdoType::Task => tasks.push(obj),
-            MdoType::ChartOfAccounts => charts_accounts.push(obj),
-            MdoType::ChartOfCalculationTypes => charts_calc_types.push(obj),
-            MdoType::DataProcessor => data_processors.push(obj),
-            MdoType::Report => reports.push(obj),
-            MdoType::Queue => queues.push(obj),
-            MdoType::PaletteColor => palette_colors.push(obj),
-            _ => {}
-        }
-    }
-
-    let external_data_sources =
-        edt_mdo_children(scope, &collection_dir(scope, path, "ExternalDataSources"))
-            .into_iter()
-            .map(|(name, _)| MetadataObject::new(MdoType::ExternalDataSource, name))
-            .collect();
-
-    let all_registers: Vec<crate::register::Register> = discover_register_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            let mut reg = if include_inspection {
-                parse_register_from_text(item.mdo_type, &xml)?
-            } else {
-                parse_register_from_text_semantic(item.mdo_type, &xml)?
-            };
-            if include_inspection {
-                let origin = source_origin(&item.main);
-                if !origin.is_empty() {
-                    reg.read_properties_mut().set_source_origin(&origin);
-                }
-            }
-            Some(reg)
-        })
-        .collect();
-    let mut info_registers = Vec::new();
-    let mut accum_registers = Vec::new();
-    let mut account_registers = Vec::new();
-    let mut calc_registers = Vec::new();
-    for reg in all_registers {
-        match reg.mdo_type() {
-            MdoType::InformationRegister => info_registers.push(reg),
-            MdoType::AccumulationRegister => accum_registers.push(reg),
-            MdoType::AccountingRegister => account_registers.push(reg),
-            MdoType::CalculationRegister => calc_registers.push(reg),
-            _ => {}
-        }
-    }
-
-    let event_subscriptions = discover_event_subscription_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            parse_event_subscription_from_text(&xml)
-        })
-        .collect();
-    let scheduled_jobs = discover_scheduled_job_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            parse_scheduled_job_from_text(&xml)
-        })
-        .collect();
-    let roles = discover_role_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            let rights = item.rights.and_then(|p| stdx::read_gate::read_to_string(p).ok());
-            parse_role_from_texts(&xml, rights.as_deref())
-        })
-        .collect();
-    let defined_types = discover_defined_type_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            parse_defined_type_from_text(&xml)
-        })
-        .collect();
-    let http_services = discover_http_service_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            let mut svc = parse_http_service_from_text(&xml, &item.name)?;
-            if let Some(body) = item.module_file {
-                svc.set_uri(relative_module_uri(path, &body));
-            }
-            Some(svc)
-        })
-        .collect();
-    let web_services = discover_web_service_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            let mut svc = parse_web_service_from_text(&xml, &item.name)?;
-            if let Some(body) = item.module_file {
-                svc.set_uri(relative_module_uri(path, &body));
-            }
-            Some(svc)
-        })
-        .collect();
-    let integration_services = discover_integration_service_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            parse_integration_service_from_text(&xml, &item.name)
-        })
-        .collect();
-    let subsystems = discover_subsystem_structure(path, scope)
-        .into_par_iter()
-        .filter_map(|item| {
-            let xml = stdx::read_gate::read_to_string(&item.main).ok()?;
-            let mut sub = parse_subsystem_from_text(&xml)?;
-            sub.set_source_identity(path, &item.main);
-            Some(sub)
-        })
-        .collect();
-    let mut common_attributes = crate::common_attribute::CommonAttributeSet::default();
-    for item in discover_common_attribute_structure(path, scope) {
-        let parsed = stdx::read_gate::read_to_string(&item.main)
-            .ok()
-            .and_then(|xml| parse_common_attribute_from_text(&xml));
-        common_attributes.push_parsed(parsed);
-    }
-    let document_journals = discover_document_journal_structure(path, scope);
-
-    tracing::debug!(
-        elapsed_ms = start.elapsed().as_millis(),
-        "parallel EDT metadata load finished"
-    );
-    LoadedMetadata {
-        common_modules,
-        catalogs,
-        documents,
-        info_registers,
-        accum_registers,
-        account_registers,
-        calc_registers,
-        event_subscriptions,
-        scheduled_jobs,
-        roles,
-        defined_types,
-        charts_char_types,
-        constants,
-        exchange_plans,
-        business_processes,
-        enums,
-        tasks,
-        charts_accounts,
-        charts_calc_types,
-        external_data_sources,
-        http_services,
-        web_services,
-        integration_services,
-        data_processors,
-        reports,
-        queues,
-        palette_colors,
-        subsystems,
-        common_attributes,
-        document_journals,
-    }
-}
-
 fn load_all_metadata_parallel(
     path: &Path,
     scope: &ScopedFs<'_>,
@@ -557,8 +336,31 @@ fn load_all_metadata_parallel(
                 load_scheduled_jobs_parallel(scope, &collection_dir(scope, path, "ScheduledJobs"))
         });
         s.spawn(|_| {
-            *roles.lock().unwrap() =
-                load_roles_parallel(scope, &collection_dir(scope, path, "Roles"))
+            let en_dir = collection_dir(scope, path, "Roles");
+            let mut loaded = load_roles_parallel(scope, &en_dir);
+            let ru_dir = collection_dir(scope, path, "Роли");
+            if scope.kind_of(&ru_dir) == Some(bsl_conventions::EntryKind::Dir) {
+                let mut en_seen: rustc_hash::FxHashSet<String> =
+                    loaded.iter().map(|r| r.name().fold_lower()).collect();
+                if let Ok(entries) = scope.read_dir(&en_dir) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_file()
+                            && bsl_conventions::has_extension(&p, bsl_conventions::XML_EXTENSION)
+                        {
+                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                                en_seen.insert(stem.fold_lower());
+                            }
+                        }
+                    }
+                }
+                for role in load_roles_parallel(scope, &ru_dir) {
+                    if !en_seen.contains(&role.name().fold_lower()) {
+                        loaded.push(role);
+                    }
+                }
+            }
+            *roles.lock().unwrap() = loaded;
         });
         s.spawn(|_| {
             *defined_types.lock().unwrap() =
@@ -942,12 +744,17 @@ fn load_common_modules_parallel(
     // The XML declares the module and the directory only accompanies a body, the
     // rule `discover_common_module_structure` keys the structure listing on: a
     // module checked out without its directory is still a module of the configuration.
+    let child_dirs = ChildDirIndex::from_dir(scope, dir);
     loose_xml_children(scope, dir)
         .into_par_iter()
         .filter_map(|(name, xml_path)| {
             let name = name.as_str();
-            let module_dir = dir.join(name);
-            // Excluding the module's directory from the sources excludes the module.
+            // Check exclusion on the descriptor's exact companion path BEFORE falling back to
+            // an NFC-equivalent sibling so an excluded directory cannot be bypassed.
+            if scope.is_excluded(&dir.join(name)) {
+                return None;
+            }
+            let module_dir = child_dirs.resolve(dir, name);
             if scope.is_excluded(&module_dir) {
                 return None;
             }
@@ -959,19 +766,23 @@ fn load_common_modules_parallel(
             let xml = stdx::read_gate::read_to_string(&xml_path).ok()?;
             let mut module = xml_parser::parse_common_module_xml(&xml).ok()?;
 
-            let is_protected = module_bin_path.is_some() && module_bsl_path.is_none();
+            let bsl_is_protected = module_bsl_path
+                .as_ref()
+                .is_some_and(|p| crate::source_layout::is_protected_module_file(p));
+            let is_protected =
+                bsl_is_protected || (module_bin_path.is_some() && module_bsl_path.is_none());
 
-            if let Some(found) = &module_bsl_path {
+            if let Some(found) = module_bsl_path.as_ref().filter(|_| !bsl_is_protected) {
                 let suffix = found
                     .strip_prefix(&module_dir)
                     .unwrap_or(found.as_path())
                     .to_string_lossy()
                     .replace('\\', "/");
-                // Сегмент коллекции — тоже реальное написание: `dir` пришёл из
-                // пробы каталога коллекции.
+                // Сегмент коллекции и имя каталога — реальное написание с диска.
                 let collection =
                     dir.file_name().and_then(|n| n.to_str()).unwrap_or("CommonModules");
-                let uri = format!("{}/{}/{}", collection, name, suffix);
+                let dir_name = module_dir.file_name().and_then(|n| n.to_str()).unwrap_or(name);
+                let uri = format!("{}/{}/{}", collection, dir_name, suffix);
                 module.set_uri(Some(uri));
                 module.set_protected(false);
             } else if is_protected {
@@ -1024,7 +835,7 @@ where
         .filter_map(|entry| {
             let path = entry.path();
             if path.is_dir() {
-                path.file_name()?.to_str().map(|s| s.to_string())
+                path.file_name()?.to_str().map(|s| stdx::unicode::normalize_nfc(s).into_owned())
             } else {
                 None
             }
@@ -1081,7 +892,7 @@ where
             } else if bsl_conventions::has_extension(&path, bsl_conventions::XML_EXTENSION) {
                 let file_stem = path.file_stem()?.to_str()?;
 
-                if dir_names.contains(file_stem) {
+                if dir_names.contains(stdx::unicode::normalize_nfc(file_stem).as_ref()) {
                     return None;
                 }
 
@@ -1282,14 +1093,24 @@ pub fn discover_metadata_structure(root: &Path, tree: &dyn DirTree) -> Vec<Disco
             }
             for (subdir, mdo_type) in SIMPLE_XML_DIRS {
                 for (name, main) in loose_xml_children(tree, &collection_dir(tree, root, subdir)) {
-                    out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+                    out.push(DiscoveredMdo {
+                        mdo_type: *mdo_type,
+                        name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                        main,
+                        predefined: None,
+                    });
                 }
             }
         }
         crate::source_layout::SourceFormat::Edt => {
             for (subdir, mdo_type) in METADATA_OBJECT_DIRS.iter().chain(SIMPLE_XML_DIRS.iter()) {
                 for (name, main) in edt_mdo_children(tree, &collection_dir(tree, root, subdir)) {
-                    out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+                    out.push(DiscoveredMdo {
+                        mdo_type: *mdo_type,
+                        name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                        main,
+                        predefined: None,
+                    });
                 }
             }
         }
@@ -1319,7 +1140,9 @@ fn discover_dir_with_predefined(
     let dir_names: std::collections::HashSet<String> = entries
         .iter()
         .filter(|entry| entry.is_dir())
-        .filter_map(|entry| entry.path.file_name()?.to_str().map(|s| s.to_string()))
+        .filter_map(|entry| {
+            entry.path.file_name()?.to_str().map(|s| stdx::unicode::normalize_nfc(s).into_owned())
+        })
         .collect();
 
     for entry in &entries {
@@ -1336,15 +1159,21 @@ fn discover_dir_with_predefined(
             };
             let predefined =
                 probe_ext_child(tree, path, bsl_conventions::ConventionalName::PredefinedXml);
-            out.push(DiscoveredMdo { mdo_type, name: name.to_string(), main, predefined });
+            out.push(DiscoveredMdo {
+                mdo_type,
+                name: stdx::unicode::normalize_nfc(name).into_owned(),
+                main,
+                predefined,
+            });
         } else if bsl_conventions::has_extension(path, bsl_conventions::XML_EXTENSION) {
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-            if dir_names.contains(stem) {
+            let nfc_stem = stdx::unicode::normalize_nfc(stem);
+            if dir_names.contains(nfc_stem.as_ref()) {
                 continue;
             }
             out.push(DiscoveredMdo {
                 mdo_type,
-                name: stem.to_string(),
+                name: nfc_stem.into_owned(),
                 main: path.clone(),
                 predefined: None,
             });
@@ -1352,8 +1181,9 @@ fn discover_dir_with_predefined(
     }
 }
 
-/// The `<name>.xml` files directly under a collection directory, each with the
-/// stem that names its object. The shape every loose-XML family shares.
+/// The `<name>.xml` files directly under a collection directory, each with its
+/// raw on-disk stem. Callers that emit logical names normalize to NFC while
+/// keeping the raw stem for companion-directory lookup and exclusion checks.
 fn loose_xml_children(tree: &dyn DirTree, dir: &Path) -> Vec<(String, PathBuf)> {
     tree.entries(dir)
         .into_iter()
@@ -1381,15 +1211,16 @@ fn find_stored_mdo_file(tree: &dyn DirTree, obj_dir: &Path, name: &str) -> Optio
     (tree.kind_of(&path) == Some(bsl_conventions::EntryKind::File)).then_some(path)
 }
 
-/// The `<name>/<name>.mdo` entries under an EDT collection directory.
+/// The `<name>/<name>.mdo` entries under an EDT collection directory, carrying
+/// each object's raw on-disk directory name alongside the stored `.mdo` path.
 fn edt_mdo_children(tree: &dyn DirTree, dir: &Path) -> Vec<(String, PathBuf)> {
     tree.entries(dir)
         .into_iter()
         .filter(|entry| entry.is_dir())
         .filter_map(|entry| {
-            let name = entry.path.file_name()?.to_str()?.to_string();
-            let main = find_stored_mdo_file(tree, &entry.path, &name)?;
-            Some((name, main))
+            let raw_name = entry.path.file_name()?.to_str()?;
+            let main = find_stored_mdo_file(tree, &entry.path, raw_name)?;
+            Some((raw_name.to_string(), main))
         })
         .collect()
 }
@@ -1442,7 +1273,12 @@ pub fn discover_register_structure(root: &Path, tree: &dyn DirTree) -> Vec<Disco
     let mut out = Vec::new();
     for (subdir, mdo_type) in REGISTER_DIRS {
         for (name, main) in collection_items(format, tree, &collection_dir(tree, root, subdir)) {
-            out.push(DiscoveredMdo { mdo_type: *mdo_type, name, main, predefined: None });
+            out.push(DiscoveredMdo {
+                mdo_type: *mdo_type,
+                name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                main,
+                predefined: None,
+            });
         }
     }
     out.sort_by(|a, b| {
@@ -1544,7 +1380,10 @@ pub fn discover_defined_type_structure(
     let dir = collection_dir(tree, root, "DefinedTypes");
     let mut out: Vec<DiscoveredDefinedType> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredDefinedType { name, main })
+        .map(|(name, main)| DiscoveredDefinedType {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     // Stable order so a structure listing built from this compares equal across
     // watch events on an unchanged filesystem (see `discover_metadata_structure`).
@@ -1563,7 +1402,10 @@ pub fn discover_event_subscription_structure(
     let dir = collection_dir(tree, root, "EventSubscriptions");
     let mut out: Vec<DiscoveredEventSubscription> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredEventSubscription { name, main })
+        .map(|(name, main)| DiscoveredEventSubscription {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
@@ -1580,7 +1422,10 @@ pub fn discover_scheduled_job_structure(
     let dir = collection_dir(tree, root, "ScheduledJobs");
     let mut out: Vec<DiscoveredScheduledJob> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredScheduledJob { name, main })
+        .map(|(name, main)| DiscoveredScheduledJob {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
@@ -1599,15 +1444,93 @@ pub fn discover_read_object_structure(
 ) -> Vec<DiscoveredReadObject> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let mut objects = Vec::new();
-    for kind in crate::read_object::ReadObjectKind::ALL {
-        objects.extend(
-            collection_items(format, tree, &collection_dir(tree, root, kind.collection()))
-                .into_iter()
-                .map(|(name, main)| DiscoveredReadObject { kind, name, main }),
-        );
+    for dir_os in tree.child_names(root) {
+        let Some(dir_name) = dir_os.to_str() else {
+            continue;
+        };
+        let Some(kind) = crate::read_object::ReadObjectKind::parse(dir_name) else {
+            continue;
+        };
+        let dir_path = root.join(&dir_os);
+        if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
+            continue;
+        }
+        objects.extend(collection_items(format, tree, &dir_path).into_iter().map(
+            |(name, main)| DiscoveredReadObject {
+                kind,
+                name: stdx::unicode::normalize_nfc(&name).into_owned(),
+                main,
+            },
+        ));
     }
     objects.sort_by(|a, b| a.main.cmp(&b.main));
+    objects.dedup_by(|a, b| a.main == b.main);
     objects
+}
+
+fn is_nested_designer_collection_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Tables")
+        || stdx::case::eq_ignore_case(name, "Таблицы")
+        || name.eq_ignore_ascii_case("Cubes")
+        || stdx::case::eq_ignore_case(name, "Кубы")
+        || name.eq_ignore_ascii_case("DimensionTables")
+        || stdx::case::eq_ignore_case(name, "ТаблицыИзмерений")
+}
+
+fn collect_designer_object_commands(
+    object_dir: &Path,
+    tree: &dyn DirTree,
+    files: &mut Vec<PathBuf>,
+) {
+    for child_os in tree.child_names(object_dir) {
+        let Some(child_name) = child_os.to_str() else {
+            continue;
+        };
+        let child_path = object_dir.join(&child_os);
+        if child_name.eq_ignore_ascii_case(bsl_conventions::ConventionalName::Commands.canonical())
+            || stdx::case::eq_ignore_case(child_name, "Команды")
+        {
+            if tree.kind_of(&child_path) != Some(bsl_conventions::EntryKind::Dir) {
+                continue;
+            }
+            for entry in tree.entries(&child_path) {
+                if entry.kind == bsl_conventions::EntryKind::File
+                    && bsl_conventions::has_extension(&entry.path, bsl_conventions::XML_EXTENSION)
+                {
+                    files.push(entry.path);
+                }
+            }
+        } else if is_nested_designer_collection_dir(child_name)
+            && tree.kind_of(&child_path) == Some(bsl_conventions::EntryKind::Dir)
+        {
+            for nested in tree
+                .entries(&child_path)
+                .into_iter()
+                .filter(|e| e.kind == bsl_conventions::EntryKind::Dir)
+            {
+                collect_designer_object_commands(&nested.path, tree, files);
+            }
+        }
+    }
+}
+
+/// Designer collections no listing reads, enrolled because a rename needs the whole dump.
+const RENAME_ONLY_COLLECTIONS: &[&str] = &["Languages", "SessionParameters"];
+
+/// Main discovery (`discover_metadata_structure` / `discover_register_structure`) only walks
+/// English collection directories; Russian-named directories (e.g. `Справочники`) and non-`MdoType`
+/// or external collections must be enrolled by `discover_read_metadata_files`.
+fn is_enrolled_by_main_discovery(dir_name: &str) -> bool {
+    dir_name.is_ascii()
+        && (dir_name.eq_ignore_ascii_case("EventSubscriptions")
+            || crate::module_path::collection_directory(dir_name).is_some_and(|mdo| {
+                !matches!(
+                    mdo,
+                    MdoType::ExternalDataSource
+                        | MdoType::ExternalDataProcessor
+                        | MdoType::ExternalReport
+                )
+            }))
 }
 
 /// Additional read-only metadata inputs stored in the same versioned source root.
@@ -1617,10 +1540,12 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
         discover_read_object_structure(root, tree).into_iter().map(|value| value.main).collect();
     if format == crate::source_layout::SourceFormat::Designer {
         let directory = collection_dir(tree, root, "ExchangePlans");
+        let ep_dirs = ChildDirIndex::from_dir(tree, &directory);
         for (name, _) in loose_xml_children(tree, &directory) {
+            let ep_dir = ep_dirs.resolve(&directory, &name);
             if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
                 tree,
-                &directory.join(name),
+                &ep_dir,
                 &[
                     bsl_conventions::ConventionalName::Ext.canonical(),
                     bsl_conventions::ConventionalName::ContentXml.canonical(),
@@ -1629,10 +1554,46 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
                 files.push(file);
             }
         }
+        for collection in RENAME_ONLY_COLLECTIONS {
+            let directory = collection_dir(tree, root, collection);
+            files.extend(loose_xml_children(tree, &directory).into_iter().map(|(_, file)| file));
+        }
+        files.extend(
+            bsl_conventions::find_stored_child_ci_in(
+                tree,
+                root,
+                bsl_conventions::ConventionalName::ConfigDumpInfoXml.canonical(),
+            )
+            .filter(|file| tree.kind_of(file) == Some(bsl_conventions::EntryKind::File)),
+        );
     }
     files.extend(crate::inspection_sources::discover(root, tree));
     match format {
         crate::source_layout::SourceFormat::Designer => {
+            for dir_os in tree.child_names(root) {
+                let Some(dir_name) = dir_os.to_str() else {
+                    continue;
+                };
+                if !crate::inspection_sources::is_owner_collection_dir(dir_name) {
+                    continue;
+                }
+                let dir_path = root.join(&dir_os);
+                if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
+                    continue;
+                }
+                if !is_enrolled_by_main_discovery(dir_name) {
+                    files.extend(
+                        loose_xml_children(tree, &dir_path).into_iter().map(|(_, file)| file),
+                    );
+                }
+                for object in tree
+                    .entries(&dir_path)
+                    .into_iter()
+                    .filter(|e| e.kind == bsl_conventions::EntryKind::Dir)
+                {
+                    collect_designer_object_commands(&object.path, tree, &mut files);
+                }
+            }
             let mut command_owners = vec![root.to_path_buf()];
             command_owners.extend(
                 discover_subsystem_structure(root, tree)
@@ -1653,6 +1614,28 @@ pub fn discover_read_metadata_files(root: &Path, tree: &dyn DirTree) -> Vec<Path
             }
         }
         crate::source_layout::SourceFormat::Edt => {
+            // Enroll EDT owner `<Object>/<Object>.mdo` for collections that can hold inline
+            // `<forms>`/`<commands>` but are not already enrolled by `discover_metadata_structure`
+            // or `discover_register_structure` (e.g. `DocumentJournals`, `ExternalDataSources`,
+            // `FilterCriteria`, `SettingsStorages`).
+            for dir_os in tree.child_names(root) {
+                let Some(dir_name) = dir_os.to_str() else {
+                    continue;
+                };
+                if !crate::inspection_sources::is_owner_collection_dir(dir_name) {
+                    continue;
+                }
+                if is_enrolled_by_main_discovery(dir_name) {
+                    continue;
+                }
+                let dir_path = root.join(&dir_os);
+                if tree.kind_of(&dir_path) != Some(bsl_conventions::EntryKind::Dir) {
+                    continue;
+                }
+                for (_, mdo_path) in edt_mdo_children(tree, &dir_path) {
+                    files.push(mdo_path);
+                }
+            }
             if let Some(file) = bsl_conventions::resolve_stored_chain_ci_in(
                 tree,
                 root,
@@ -1692,7 +1675,9 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let parts: Vec<_> = relative.iter().filter_map(|part| part.to_str()).collect();
+    let Some(parts) = relative.iter().map(|part| part.to_str()).collect::<Option<Vec<_>>>() else {
+        return false;
+    };
     if let [owners @ .., ext, file] = parts.as_slice() {
         if ext.eq_ignore_ascii_case(bsl_conventions::ConventionalName::Ext.canonical())
             && file.eq_ignore_ascii_case(
@@ -1728,20 +1713,54 @@ pub fn is_read_metadata_file(root: &Path, path: &Path) -> bool {
         }
     }
     match parts.as_slice() {
+        [file] => {
+            bsl_conventions::conventional_of(file)
+                == Some(bsl_conventions::ConventionalName::ConfigDumpInfoXml)
+        }
         [collection, file] => {
-            crate::read_object::ReadObjectKind::parse(collection).is_some()
+            (crate::read_object::ReadObjectKind::parse(collection).is_some()
+                || RENAME_ONLY_COLLECTIONS.iter().any(|c| c.eq_ignore_ascii_case(collection))
+                || (crate::inspection_sources::is_owner_collection_dir(collection)
+                    && !is_enrolled_by_main_discovery(collection)))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::XML_EXTENSION)
         }
         [collection, name, file] => {
-            crate::read_object::ReadObjectKind::parse(collection).is_some()
+            (crate::read_object::ReadObjectKind::parse(collection).is_some()
+                || crate::inspection_sources::is_owner_collection_dir(collection))
                 && bsl_conventions::has_extension(Path::new(file), bsl_conventions::MDO_EXTENSION)
                 && Path::new(file).file_stem().and_then(|s| s.to_str()) == Some(*name)
         }
-        [collection, _, ext, file] => {
-            collection.eq_ignore_ascii_case("ExchangePlans")
+        [collection, _, ext, file]
+            if collection.eq_ignore_ascii_case("ExchangePlans")
                 && ext.eq_ignore_ascii_case(bsl_conventions::ConventionalName::Ext.canonical())
-                && file
-                    .eq_ignore_ascii_case(bsl_conventions::ConventionalName::ContentXml.canonical())
+                && file.eq_ignore_ascii_case(
+                    bsl_conventions::ConventionalName::ContentXml.canonical(),
+                ) =>
+        {
+            true
+        }
+        [collection, _, rest @ ..]
+            if crate::inspection_sources::is_owner_collection_dir(collection) =>
+        {
+            let mut cur = rest;
+            while let [nested_col, _, after @ ..] = cur {
+                if is_nested_designer_collection_dir(nested_col) {
+                    cur = after;
+                } else {
+                    break;
+                }
+            }
+            matches!(
+                cur,
+                [commands, file]
+                    if (commands
+                        .eq_ignore_ascii_case(bsl_conventions::ConventionalName::Commands.canonical())
+                        || stdx::case::eq_ignore_case(commands, "Команды"))
+                        && bsl_conventions::has_extension(
+                            Path::new(file),
+                            bsl_conventions::XML_EXTENSION,
+                        )
+            )
         }
         _ => false,
     }
@@ -1785,7 +1804,10 @@ fn collect_edt_subsystem_structure(
             let path = entry.path;
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
             if let Some(mdo) = find_stored_mdo_file(tree, &path, name) {
-                out.push(DiscoveredSubsystem { name: name.to_string(), main: mdo });
+                out.push(DiscoveredSubsystem {
+                    name: stdx::unicode::normalize_nfc(name).into_owned(),
+                    main: mdo,
+                });
             }
             let nested = collection_dir(tree, &path, "Subsystems");
             if tree.kind_of(&nested) == Some(bsl_conventions::EntryKind::Dir) {
@@ -1804,7 +1826,10 @@ fn collect_subsystem_structure(tree: &dyn DirTree, dir: &Path, out: &mut Vec<Dis
                 && bsl_conventions::has_extension(&path, bsl_conventions::XML_EXTENSION)
             {
                 let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-                out.push(DiscoveredSubsystem { name: stem.to_string(), main: path });
+                out.push(DiscoveredSubsystem {
+                    name: stdx::unicode::normalize_nfc(stem).into_owned(),
+                    main: path,
+                });
             } else if entry.kind == bsl_conventions::EntryKind::Dir {
                 stack.push(collection_dir(tree, &path, "Subsystems"));
             }
@@ -1868,11 +1893,20 @@ pub fn discover_common_module_structure(
 ) -> Vec<DiscoveredCommonModule> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "CommonModules");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredCommonModule> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
-            DiscoveredCommonModule { name, main, module_file }
+        .filter_map(|(raw_name, main)| {
+            if tree.is_excluded(&dir.join(&raw_name)) {
+                return None;
+            }
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            if tree.is_excluded(&obj_dir) {
+                return None;
+            }
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
+            Some(DiscoveredCommonModule { name, main, module_file })
         })
         .collect();
     // Stable order so a structure listing built from this compares equal across
@@ -1887,10 +1921,13 @@ pub fn discover_http_service_structure(
 ) -> Vec<DiscoveredHTTPService> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "HTTPServices");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredHTTPService> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
+        .map(|(raw_name, main)| {
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
             DiscoveredHTTPService { name, main, module_file }
         })
         .collect();
@@ -1905,10 +1942,13 @@ pub fn discover_web_service_structure(
 ) -> Vec<DiscoveredWebService> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "WebServices");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredWebService> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
+        .map(|(raw_name, main)| {
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
             DiscoveredWebService { name, main, module_file }
         })
         .collect();
@@ -1923,10 +1963,13 @@ pub fn discover_integration_service_structure(
 ) -> Vec<DiscoveredIntegrationService> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "IntegrationServices");
+    let child_dirs = ChildDirIndex::from_dir(tree, &dir);
     let mut out: Vec<DiscoveredIntegrationService> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| {
-            let module_file = probe_module_body(format, tree, &dir.join(&name));
+        .map(|(raw_name, main)| {
+            let obj_dir = child_dirs.resolve(&dir, &raw_name);
+            let module_file = probe_module_body(format, tree, &obj_dir);
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
             DiscoveredIntegrationService { name, main, module_file }
         })
         .collect();
@@ -1971,7 +2014,10 @@ pub fn discover_common_attribute_structure(
     let dir = collection_dir(tree, root, "CommonAttributes");
     let mut out: Vec<DiscoveredCommonAttribute> = collection_items(format, tree, &dir)
         .into_iter()
-        .map(|(name, main)| DiscoveredCommonAttribute { name, main })
+        .map(|(name, main)| DiscoveredCommonAttribute {
+            name: stdx::unicode::normalize_nfc(&name).into_owned(),
+            main,
+        })
         .collect();
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
     out
@@ -1983,8 +2029,10 @@ pub fn discover_common_attribute_structure(
 pub fn discover_document_journal_structure(root: &Path, tree: &dyn DirTree) -> Vec<String> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
     let dir = collection_dir(tree, root, "DocumentJournals");
-    let mut names: Vec<String> =
-        collection_items(format, tree, &dir).into_iter().map(|(name, _)| name).collect();
+    let mut names: Vec<String> = collection_items(format, tree, &dir)
+        .into_iter()
+        .map(|(name, _)| stdx::unicode::normalize_nfc(&name).into_owned())
+        .collect();
     names.sort_by(|a, b| (a.fold_lower(), a.as_str()).cmp(&(b.fold_lower(), b.as_str())));
     let mut unique: Vec<String> = Vec::with_capacity(names.len());
     for name in names {
@@ -2071,11 +2119,22 @@ pub fn parse_role_from_texts(
 /// files, with optional rights under `Roles/<name>/Ext/Rights.xml`.
 pub fn discover_role_structure(root: &Path, tree: &dyn DirTree) -> Vec<DiscoveredRole> {
     let format = crate::source_layout::detect_root_format_in(root, tree);
-    let dir = collection_dir(tree, root, "Roles");
-    let mut out: Vec<DiscoveredRole> = collection_items(format, tree, &dir)
-        .into_iter()
-        .map(|(name, main)| {
-            let role_dir = dir.join(&name);
+    let mut out = Vec::new();
+    let mut en_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    for (dir_idx, dir_name) in ["Roles", "Роли"].into_iter().enumerate() {
+        let dir = collection_dir(tree, root, dir_name);
+        if tree.kind_of(&dir) != Some(bsl_conventions::EntryKind::Dir) {
+            continue;
+        }
+        let child_dirs = ChildDirIndex::from_dir(tree, &dir);
+        for (raw_name, main) in collection_items(format, tree, &dir) {
+            let name = stdx::unicode::normalize_nfc(&raw_name).into_owned();
+            if dir_idx == 0 {
+                en_names.insert(name.fold_lower());
+            } else if en_names.contains(&name.fold_lower()) {
+                continue;
+            }
+            let role_dir = child_dirs.resolve(&dir, &raw_name);
             let rights = match format {
                 crate::source_layout::SourceFormat::Designer => {
                     probe_ext_child(tree, &role_dir, bsl_conventions::ConventionalName::RightsXml)
@@ -2089,11 +2148,12 @@ pub fn discover_role_structure(root: &Path, tree: &dyn DirTree) -> Vec<Discovere
                 }
             }
             .filter(|p| tree.kind_of(p) == Some(bsl_conventions::EntryKind::File));
-            DiscoveredRole { name, main, rights }
-        })
-        .collect();
+            out.push(DiscoveredRole { name, main, rights });
+        }
+    }
 
     out.sort_by(|a, b| (a.name.fold_lower(), &a.main).cmp(&(b.name.fold_lower(), &b.main)));
+    out.dedup_by(|a, b| a.main == b.main);
     out
 }
 
@@ -2286,6 +2346,7 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
         Err(_) => return Vec::new(),
     };
 
+    let child_dirs = ChildDirIndex::from_dir(scope, dir);
     entries
         .into_par_iter()
         .filter_map(|entry| {
@@ -2300,11 +2361,9 @@ fn load_roles_parallel(scope: &ScopedFs<'_>, dir: &Path) -> Vec<crate::role::Rol
             let xml = stdx::read_gate::read_to_string(&path).ok()?;
             let mut role = xml_parser::parse_role_xml(&xml).ok()?;
 
-            let rights_path = probe_ext_child(
-                scope,
-                &dir.join(name),
-                bsl_conventions::ConventionalName::RightsXml,
-            );
+            let role_dir = child_dirs.resolve(dir, name);
+            let rights_path =
+                probe_ext_child(scope, &role_dir, bsl_conventions::ConventionalName::RightsXml);
             if let Some(rights_path) = rights_path {
                 if let Ok(rights_xml) = stdx::read_gate::read_to_string(&rights_path) {
                     if let Ok(rights_data) = xml_parser::parse_rights_xml(&rights_xml) {
@@ -2490,7 +2549,11 @@ fn load_simple_metadata_objects_parallel(
             let name = obj_dir.file_name()?.to_str()?;
             probe_sibling_xml(scope, dir, name)?;
 
-            Some(MetadataObject::new(mdo_type, name))
+            let mut object =
+                MetadataObject::new(mdo_type, stdx::unicode::normalize_nfc(name).into_owned());
+            // Loaded by name without parsing XML, so extension ownership is unread.
+            object.set_object_belonging(crate::ObjectBelonging::Unknown);
+            Some(object)
         })
         .collect()
 }
@@ -2598,6 +2661,51 @@ mod tests {
             root,
             &root.join("Catalogs/Partners/Ext/CommandInterface.xml")
         ));
+    }
+
+    #[test]
+    fn languages_session_parameters_and_the_dump_manifest_are_designer_inputs() {
+        let directory = stdx::test_temp::tempdir().unwrap();
+        let write = |path: &Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "<MetaDataObject/>").unwrap();
+        };
+        let inputs =
+            ["Languages/Русский.xml", "SessionParameters/Область.xml", "ConfigDumpInfo.xml"];
+        let designer = directory.path().join("designer");
+        write(&designer.join("Configuration.xml"));
+        let edt = directory.path().join("edt");
+        write(&edt.join("Configuration/Configuration.mdo"));
+        for input in inputs {
+            write(&designer.join(input));
+            write(&edt.join(input));
+        }
+        write(&designer.join("Languages/Русский/ConfigDumpInfo.xml"));
+
+        let discovered = discover_read_metadata_files(&designer, &bsl_conventions::RealFs);
+        for input in inputs {
+            assert!(discovered.contains(&designer.join(input)), "{input}: {discovered:?}");
+            assert!(is_read_metadata_file(&designer, &designer.join(input)), "{input}");
+        }
+        assert_eq!(discovered.len(), inputs.len(), "{discovered:?}");
+        assert!(!is_read_metadata_file(
+            &designer,
+            &designer.join("Languages/Русский/ConfigDumpInfo.xml")
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let bad = std::ffi::OsStr::from_bytes(&[0xff]);
+            assert!(!is_read_metadata_file(
+                &designer,
+                &designer.join(bad).join("ConfigDumpInfo.xml")
+            ));
+            assert!(!is_read_metadata_file(
+                &designer,
+                &designer.join("CommonForms").join(bad).join("ConfigDumpInfo.xml")
+            ));
+        }
+        assert!(discover_read_metadata_files(&edt, &bsl_conventions::RealFs).is_empty());
     }
 
     #[test]
@@ -5229,5 +5337,377 @@ mod tree_source_tests {
         );
         assert_eq!(sub.address(), "Operations.Subsystem.Rules");
         assert_eq!(sub.parent.as_deref(), Some("Operations"));
+
+        let designer_root = dir.path().join("designer_eds");
+        let dim_cmd = designer_root
+            .join("ExternalDataSources/Db/Cubes/C1/DimensionTables/T1/Commands/Cmd.xml");
+        fs::create_dir_all(dim_cmd.parent().unwrap()).unwrap();
+        fs::write(&dim_cmd, "<MetaDataObject/>").unwrap();
+        assert!(discover_read_metadata_files(&designer_root, &bsl_conventions::RealFs)
+            .contains(&dim_cmd));
+        assert!(is_read_metadata_file(&designer_root, &dim_cmd));
+    }
+
+    #[test]
+    fn designer_and_edt_parity_across_registers_families_and_vendor_support() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let des = dir.path().join("designer");
+        let edt = dir.path().join("edt");
+        let write = |root: &Path, rel: &str, body: &str| {
+            let p = root.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, body).unwrap();
+        };
+
+        let root_uuid = "11111111-1111-4111-8111-111111111101";
+        let reg_uuid = "11111111-1111-4111-8111-111111111102";
+
+        // Configuration + VendorSupport
+        write(
+            &des,
+            "Configuration.xml",
+            &format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Configuration uuid="{root_uuid}"><Properties><Name>App</Name></Properties></Configuration></MetaDataObject>"#
+            ),
+        );
+        write(
+            &des,
+            "Ext/ParentConfigurations.bin",
+            &format!("{{6,0,1,0f6a1c2e-0000-4000-8000-0000000000a1,0,0f6a1c2e-0000-4000-8000-0000000000a2,\"1.0\",\"V\",\"App\",2,1,0,{root_uuid},{root_uuid},2,0,{reg_uuid},{reg_uuid},0}}"),
+        );
+        write(
+            &edt,
+            "Configuration/Configuration.mdo",
+            &format!(
+                r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{root_uuid}"><name>App</name></mdclass:Configuration>"#
+            ),
+        );
+        write(
+            &edt,
+            "Configuration/Configuration.distr",
+            &format!(
+                r#"<distributionSupport:DistributionSupport xmlns:distributionSupport="http://g5.1c.ru/v8/dt/distribution/model" version="6"><parentConfigurationInfos id="0f6a1c2e-0000-4000-8000-0000000000a1" configName="App"><items userId="{root_uuid}" parentId="{root_uuid}" userMode="ChangesAllowed"/><items userId="{reg_uuid}" parentId="{reg_uuid}"/></parentConfigurationInfos></distributionSupport:DistributionSupport>"#
+            ),
+        );
+
+        // InformationRegister + AccountingRegister + AccumulationRegister + CalculationRegister
+        write(
+            &des,
+            "InformationRegisters/Курсы.xml",
+            &format!(
+                r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><InformationRegister uuid="{reg_uuid}"><Properties><Name>Курсы</Name><InformationRegisterPeriodicity>Nonperiodical</InformationRegisterPeriodicity><WriteMode>Independent</WriteMode></Properties><ChildObjects><Dimension uuid="22222222-2222-4222-8222-222222222201"><Properties><Name>Валюта</Name><Type><v8:Type>xs:string</v8:Type></Type><Indexing>DontIndex</Indexing></Properties></Dimension><Resource uuid="22222222-2222-4222-8222-222222222202"><Properties><Name>Курс</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties></Resource></ChildObjects></InformationRegister></MetaDataObject>"#
+            ),
+        );
+        write(
+            &edt,
+            "InformationRegisters/Курсы/Курсы.mdo",
+            &format!(
+                r#"<mdclass:InformationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="{reg_uuid}"><name>Курсы</name><dimensions uuid="22222222-2222-4222-8222-222222222201"><name>Валюта</name><type><types>String</types></type></dimensions><resources uuid="22222222-2222-4222-8222-222222222202"><name>Курс</name><type><types>Number</types></type></resources></mdclass:InformationRegister>"#
+            ),
+        );
+        write(
+            &des,
+            "AccumulationRegisters/Остатки.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><AccumulationRegister uuid="22222222-2222-4222-8222-222222222203"><Properties><Name>Остатки</Name><RegisterType>Balance</RegisterType></Properties></AccumulationRegister></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "AccumulationRegisters/Остатки/Остатки.mdo",
+            r#"<mdclass:AccumulationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222203"><name>Остатки</name></mdclass:AccumulationRegister>"#,
+        );
+        write(
+            &des,
+            "AccountingRegisters/Хозрасчетный.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><AccountingRegister uuid="22222222-2222-4222-8222-222222222204"><Properties><Name>Хозрасчетный</Name><ChartOfAccounts>ChartOfAccounts.План</ChartOfAccounts><Correspondence>true</Correspondence></Properties></AccountingRegister></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "AccountingRegisters/Хозрасчетный/Хозрасчетный.mdo",
+            r#"<mdclass:AccountingRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222204"><name>Хозрасчетный</name><chartOfAccounts>ChartOfAccounts.План</chartOfAccounts><correspondence>true</correspondence></mdclass:AccountingRegister>"#,
+        );
+        write(
+            &des,
+            "CalculationRegisters/Начисления.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><CalculationRegister uuid="22222222-2222-4222-8222-222222222205"><Properties><Name>Начисления</Name></Properties></CalculationRegister></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "CalculationRegisters/Начисления/Начисления.mdo",
+            r#"<mdclass:CalculationRegister xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222205"><name>Начисления</name></mdclass:CalculationRegister>"#,
+        );
+
+        // DefinedType, CommonAttribute, EventSubscription, ScheduledJob, Role+Rights, Subsystem, Services
+        write(
+            &des,
+            "DefinedTypes/Сумма.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><DefinedType uuid="22222222-2222-4222-8222-222222222206"><Properties><Name>Сумма</Name><Type><v8:Type>xs:decimal</v8:Type></Type></Properties></DefinedType></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "DefinedTypes/Сумма/Сумма.mdo",
+            r#"<mdclass:DefinedType xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222206"><name>Сумма</name><type><types>Number</types></type></mdclass:DefinedType>"#,
+        );
+        write(
+            &des,
+            "CommonAttributes/Область.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" xmlns:v8="http://v8.1c.ru/8.1/data/core"><CommonAttribute uuid="22222222-2222-4222-8222-222222222207"><Properties><Name>Область</Name><Type><v8:Type>xs:decimal</v8:Type></Type><AutoUse>Use</AutoUse><DataSeparation>Separate</DataSeparation><SeparatedDataUse>Independently</SeparatedDataUse><ConfigurationExtensionsSeparation>Separate</ConfigurationExtensionsSeparation></Properties></CommonAttribute></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "CommonAttributes/Область/Область.mdo",
+            r#"<mdclass:CommonAttribute xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222207"><name>Область</name><type><types>Number</types></type></mdclass:CommonAttribute>"#,
+        );
+        write(
+            &des,
+            "EventSubscriptions/Подп.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><EventSubscription uuid="22222222-2222-4222-8222-222222222208"><Properties><Name>Подп</Name><Event>OnWrite</Event><Handler>CommonModule.М.Обработчик</Handler></Properties></EventSubscription></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "EventSubscriptions/Подп/Подп.mdo",
+            r#"<mdclass:EventSubscription xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222208"><name>Подп</name><event>OnWrite</event><handler>CommonModule.М.Обработчик</handler></mdclass:EventSubscription>"#,
+        );
+        write(
+            &des,
+            "ScheduledJobs/Регл.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><ScheduledJob uuid="22222222-2222-4222-8222-222222222209"><Properties><Name>Регл</Name><MethodName>CommonModule.М.Задание</MethodName><Predefined>true</Predefined><Use>false</Use></Properties></ScheduledJob></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "ScheduledJobs/Регл/Регл.mdo",
+            r#"<mdclass:ScheduledJob xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222209"><name>Регл</name><methodName>CommonModule.М.Задание</methodName><predefined>true</predefined></mdclass:ScheduledJob>"#,
+        );
+        write(
+            &des,
+            "Roles/Админ.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Role uuid="22222222-2222-4222-8222-222222222210"><Properties><Name>Админ</Name></Properties></Role></MetaDataObject>"#,
+        );
+        let rights_xml = r#"<Rights xmlns="http://v8.1c.ru/8.2/roles"><setForNewObjects>true</setForNewObjects><object><name>Catalog.Товары</name><right><name>Read</name><value>true</value></right></object></Rights>"#;
+        write(&des, "Roles/Админ/Ext/Rights.xml", rights_xml);
+        write(
+            &edt,
+            "Roles/Админ/Админ.mdo",
+            r#"<mdclass:Role xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222210"><name>Админ</name></mdclass:Role>"#,
+        );
+        write(&edt, "Roles/Админ/Rights.rights", rights_xml);
+        write(
+            &des,
+            "Subsystems/Верх.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Subsystem uuid="22222222-2222-4222-8222-222222222211"><Properties><Name>Верх</Name><Content/></Properties><ChildObjects><Subsystem>Низ</Subsystem></ChildObjects></Subsystem></MetaDataObject>"#,
+        );
+        write(
+            &des,
+            "Subsystems/Верх/Subsystems/Низ.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><Subsystem uuid="22222222-2222-4222-8222-222222222212"><Properties><Name>Низ</Name><Content><Item>Catalog.Товары</Item></Content></Properties></Subsystem></MetaDataObject>"#,
+        );
+        write(
+            &edt,
+            "Subsystems/Верх/Верх.mdo",
+            r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222211"><name>Верх</name><subsystems>Низ</subsystems></mdclass:Subsystem>"#,
+        );
+        write(
+            &edt,
+            "Subsystems/Верх/Subsystems/Низ/Низ.mdo",
+            r#"<mdclass:Subsystem xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222212"><name>Низ</name><content>Catalog.Товары</content></mdclass:Subsystem>"#,
+        );
+        write(
+            &des,
+            "HTTPServices/API.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><HTTPService uuid="22222222-2222-4222-8222-222222222213"><Properties><Name>API</Name><RootURL>api</RootURL></Properties><ChildObjects><URLTemplate><Properties><Name>T</Name><Template>/ping</Template></Properties><ChildObjects><Method><Properties><Name>Ping</Name><HTTPMethod>GET</HTTPMethod><Handler>PingGet</Handler></Properties></Method></ChildObjects></URLTemplate></ChildObjects></HTTPService></MetaDataObject>"#,
+        );
+        write(&des, "HTTPServices/API/Ext/Module.bsl", "");
+        write(
+            &edt,
+            "HTTPServices/API/API.mdo",
+            r#"<mdclass:HTTPService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222213"><name>API</name><rootURL>api</rootURL><urlTemplates><name>T</name><template>/ping</template><methods><name>Ping</name><handler>PingGet</handler></methods></urlTemplates></mdclass:HTTPService>"#,
+        );
+        write(&edt, "HTTPServices/API/Module.bsl", "");
+        write(
+            &des,
+            "WebServices/SOAP.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><WebService uuid="22222222-2222-4222-8222-222222222214"><Properties><Name>SOAP</Name><Namespace>urn:test</Namespace></Properties><ChildObjects><Operation><Properties><Name>Op</Name><ProcedureName>RunOp</ProcedureName></Properties></Operation></ChildObjects></WebService></MetaDataObject>"#,
+        );
+        write(&des, "WebServices/SOAP/Ext/Module.bsl", "");
+        write(
+            &edt,
+            "WebServices/SOAP/SOAP.mdo",
+            r#"<mdclass:WebService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222214"><name>SOAP</name><namespace>urn:test</namespace><operations><name>Op</name><procedureName>RunOp</procedureName></operations></mdclass:WebService>"#,
+        );
+        write(&edt, "WebServices/SOAP/Module.bsl", "");
+        write(
+            &des,
+            "IntegrationServices/Bus.xml",
+            r#"<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses"><IntegrationService uuid="22222222-2222-4222-8222-222222222215"><Properties><Name>Bus</Name></Properties><ChildObjects><IntegrationServiceChannel><Properties><Name>In</Name><ReceiveMessageProcessing>OnMsg</ReceiveMessageProcessing></Properties></IntegrationServiceChannel></ChildObjects></IntegrationService></MetaDataObject>"#,
+        );
+        write(&des, "IntegrationServices/Bus/Ext/Module.bsl", "");
+        write(
+            &edt,
+            "IntegrationServices/Bus/Bus.mdo",
+            r#"<mdclass:IntegrationService xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass" uuid="22222222-2222-4222-8222-222222222215"><name>Bus</name><integrationServiceChannels><name>In</name><receiveMessageProcessing>OnMsg</receiveMessageProcessing></integrationServiceChannels></mdclass:IntegrationService>"#,
+        );
+        write(&edt, "IntegrationServices/Bus/Module.bsl", "");
+
+        let d_cfg = load_from_directory(&des).unwrap();
+        let e_cfg = load_from_directory(&edt).unwrap();
+
+        assert_eq!(d_cfg.registers().len(), 4);
+        assert_eq!(e_cfg.registers().len(), 4);
+        for d_reg in d_cfg.registers() {
+            let e_reg = e_cfg.find_register(d_reg.name()).expect("matching EDT register");
+            assert_eq!(d_reg.mdo_type(), e_reg.mdo_type());
+            assert_eq!(d_reg.periodicity(), e_reg.periodicity());
+            assert_eq!(d_reg.register_type(), e_reg.register_type());
+            assert_eq!(d_reg.is_recorder_subordinate(), e_reg.is_recorder_subordinate());
+            assert_eq!(d_reg.correspondence(), e_reg.correspondence());
+            assert_eq!(d_reg.chart_of_accounts(), e_reg.chart_of_accounts());
+            assert_eq!(d_reg.dimensions().len(), e_reg.dimensions().len());
+            for (dd, ed) in d_reg.dimensions().iter().zip(e_reg.dimensions()) {
+                assert_eq!(dd.indexing(), ed.indexing());
+            }
+        }
+        assert_eq!(d_cfg.defined_types().len(), 1);
+        assert_eq!(e_cfg.defined_types().len(), 1);
+        assert_eq!(d_cfg.common_attribute_set().attributes.len(), 1);
+        assert_eq!(e_cfg.common_attribute_set().attributes.len(), 1);
+        assert_eq!(
+            d_cfg.common_attribute_set().attributes[0].auto_use,
+            e_cfg.common_attribute_set().attributes[0].auto_use
+        );
+        assert_eq!(
+            d_cfg.common_attribute_set().attributes[0].data_separation,
+            e_cfg.common_attribute_set().attributes[0].data_separation
+        );
+        assert_eq!(
+            d_cfg.common_attribute_set().attributes[0].configuration_extensions_separation,
+            e_cfg.common_attribute_set().attributes[0].configuration_extensions_separation
+        );
+        assert_eq!(d_cfg.event_subscriptions(), e_cfg.event_subscriptions());
+        assert_eq!(d_cfg.scheduled_jobs(), e_cfg.scheduled_jobs());
+        assert_eq!(d_cfg.roles(), e_cfg.roles());
+        assert_eq!(d_cfg.subsystems().len(), 2);
+        assert_eq!(e_cfg.subsystems().len(), 2);
+        let d_child = d_cfg.subsystems().iter().find(|s| s.name() == "Низ").unwrap();
+        let e_child = e_cfg.subsystems().iter().find(|s| s.name() == "Низ").unwrap();
+        assert_eq!(d_child.address(), e_child.address());
+        assert_eq!(d_child.content(), e_child.content());
+        assert_eq!(
+            d_cfg.http_services()[0].url_templates()[0].methods()[0].http_method(),
+            e_cfg.http_services()[0].url_templates()[0].methods()[0].http_method()
+        );
+        assert_eq!(
+            d_cfg.web_services()[0].operations()[0].procedure_name(),
+            e_cfg.web_services()[0].operations()[0].procedure_name()
+        );
+        assert_eq!(
+            d_cfg.integration_services()[0].receive_handlers().collect::<Vec<_>>(),
+            e_cfg.integration_services()[0].receive_handlers().collect::<Vec<_>>()
+        );
+
+        // VendorSupport parity
+        let d_vs = crate::VendorSupport::load(&des).unwrap().unwrap();
+        let e_vs = crate::VendorSupport::load(&edt).unwrap().unwrap();
+        assert_eq!(d_vs, e_vs);
+    }
+
+    #[test]
+    fn roles_and_russian_roles_dirs_select_same_role_in_loader_and_discovery() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("Configuration.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Configuration uuid='10000000-0000-0000-0000-000000000000'><Properties><Name>Cfg</Name></Properties></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("Roles")).unwrap();
+        std::fs::create_dir_all(root.join("Роли")).unwrap();
+        std::fs::write(
+            root.join("Roles/Reader.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Role uuid='10000000-0000-0000-0000-000000000001'><Properties><Name>Reader</Name></Properties></Role></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Роли/Reader.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Role uuid='10000000-0000-0000-0000-000000000002'><Properties><Name>Reader</Name></Properties></Role></MetaDataObject>",
+        )
+        .unwrap();
+        let cfg = load_from_directory(root).unwrap();
+        let discovered = discover_role_structure(root, &bsl_conventions::RealFs);
+        assert_eq!(discovered.len(), 1);
+        assert!(discovered[0].main.ends_with("Roles/Reader.xml"));
+        assert_eq!(
+            cfg.find_role("Reader").unwrap().uuid().to_string(),
+            "10000000-0000-0000-0000-000000000001"
+        );
+        // Broken Roles/Reader.xml still shadows Роли/Reader.xml consistently across both loaders.
+        std::fs::write(root.join("Roles/Reader.xml"), "<broken").unwrap();
+        let cfg_broken = load_from_directory(root).unwrap();
+        assert!(cfg_broken.find_role("Reader").is_none());
+
+        // Case-variant roles inside Роли/ alone match discover_role_structure multiplicity.
+        std::fs::remove_file(root.join("Roles/Reader.xml")).unwrap();
+        std::fs::write(
+            root.join("Роли/reader.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Role uuid='10000000-0000-0000-0000-000000000003'><Properties><Name>reader</Name></Properties></Role></MetaDataObject>",
+        )
+        .unwrap();
+        assert_eq!(
+            load_from_directory(root).unwrap().roles().len(),
+            discover_role_structure(root, &bsl_conventions::RealFs).len()
+        );
+
+        // Designer CommonModule whose `Ext/Module.bsl` carries V8 container magic is marked protected.
+        let cm_dir = root.join("CommonModules/Секрет/Ext");
+        std::fs::create_dir_all(&cm_dir).unwrap();
+        std::fs::write(
+            root.join("CommonModules/Секрет.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><CommonModule uuid='10000000-0000-0000-0000-000000000009'><Properties><Name>Секрет</Name><Server>true</Server></Properties></CommonModule></MetaDataObject>",
+        )
+        .unwrap();
+        let mut payload = crate::source_layout::V8_CONTAINER_MAGIC.to_vec();
+        payload.extend_from_slice(&[1, 0, 0, 0]);
+        std::fs::write(cm_dir.join("Module.bsl"), payload).unwrap();
+        let cfg_prot = load_from_directory(root).unwrap();
+        use crate::traits::Module;
+        let cm = cfg_prot.find_common_module("Секрет").unwrap();
+        assert!(cm.is_protected());
+        assert!(cm.uri().is_none());
+    }
+
+    #[test]
+    fn name_only_external_data_sources_report_unknown_belonging_in_designer_and_edt() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+
+        let designer = dir.path().join("designer");
+        std::fs::create_dir_all(designer.join("ExternalDataSources/Склад")).unwrap();
+        std::fs::write(
+            designer.join("Configuration.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Configuration uuid='10000000-0000-0000-0000-000000000000'><Properties><Name>Ext</Name></Properties></Configuration></MetaDataObject>",
+        )
+        .unwrap();
+        std::fs::write(
+            designer.join("ExternalDataSources/Склад.xml"),
+            "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><ExternalDataSource uuid='10000000-0000-0000-0000-000000000010'><Properties><Name>Склад</Name></Properties></ExternalDataSource></MetaDataObject>",
+        )
+        .unwrap();
+        let d_cfg = load_from_directory(&designer).unwrap();
+        let d_eds = d_cfg.find_metadata_object(MdoType::ExternalDataSource, "Склад").unwrap();
+        assert_eq!(d_eds.object_belonging(), crate::ObjectBelonging::Unknown);
+
+        let edt = dir.path().join("edt");
+        std::fs::create_dir_all(edt.join("Configuration")).unwrap();
+        std::fs::create_dir_all(edt.join("ExternalDataSources/Склад")).unwrap();
+        std::fs::write(
+            edt.join("Configuration/Configuration.mdo"),
+            "<mdclass:Configuration xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000000'><name>ExtEdt</name></mdclass:Configuration>",
+        )
+        .unwrap();
+        std::fs::write(
+            edt.join("ExternalDataSources/Склад/Склад.mdo"),
+            "<mdclass:ExternalDataSource xmlns:mdclass='http://g5.1c.ru/v8/dt/metadata/mdclass' uuid='20000000-0000-0000-0000-000000000010'><name>Склад</name></mdclass:ExternalDataSource>",
+        )
+        .unwrap();
+        let e_cfg = load_from_directory(&edt).unwrap();
+        let e_eds = e_cfg.find_metadata_object(MdoType::ExternalDataSource, "Склад").unwrap();
+        assert_eq!(e_eds.object_belonging(), crate::ObjectBelonging::Unknown);
     }
 }

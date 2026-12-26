@@ -140,8 +140,10 @@ impl CheckExecutorConfig {
 
 #[derive(Subcommand)]
 pub enum McpCommand {
+    /// Run the MCP server.
     Serve(McpServeArgs),
 
+    /// Add the MCP server to the configuration of an MCP client.
     Install(McpInstallArgs),
 }
 
@@ -324,7 +326,9 @@ impl McpCommand {
         let opt_in = match opt_in.map(str::trim) {
             None | Some("" | "0" | "false" | "no" | "off") => return None,
             Some("1" | "true" | "yes" | "on") => None,
-            Some(path) => Some(PathBuf::from(path)),
+            Some(path) => {
+                Some(super::logging::expand_log_file_path(PathBuf::from(path), std::process::id()))
+            }
         };
         // Both the cache log and a caller-selected log are prepared only after
         // the same frozen Project/scope gate. Install source selection first so
@@ -1290,7 +1294,10 @@ fn run_mcp_daemon(
     inputs: ServerInputs,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     require_workspace_broker(profile, inputs.source_dir.clone())?;
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?;
     let result = rt.block_on(shared::run_daemon(inputs));
     rt.shutdown_timeout(Duration::from_secs(2));
     result?;
@@ -1613,7 +1620,10 @@ fn run_mcp_server(
         "Starting MCP server (stdio)"
     );
 
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?;
     // A signal between taking the workspace lease and serving must still run `shutdown`,
     // which releases the lease; otherwise the record looks live to the next process.
     let signal = {
@@ -1665,7 +1675,10 @@ fn run_mcp_http(
     let mut process_record =
         ProcessRecordGuard::acquire(profile, source_dir.clone(), requested_address)?;
 
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(16 * 1024 * 1024)
+        .enable_all()
+        .build()?;
     let signal = {
         let _runtime = rt.enter();
         shutdown_signal()?
@@ -3983,6 +3996,16 @@ mod tests {
             .expect("missing parent directories are created, not fatal");
         assert_eq!(path, custom);
         assert!(path.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn daemon_log_explicit_path_expands_pid_placeholder() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let template = dir.path().join("daemon-{pid}.log");
+        let path = serve_command(McpServeMode::Daemon, dir.path())
+            .daemon_log_file_for(Some(template.to_str().unwrap()))
+            .unwrap();
+        assert_eq!(path, dir.path().join(format!("daemon-{}.log", std::process::id())));
     }
 
     #[test]

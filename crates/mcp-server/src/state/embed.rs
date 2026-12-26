@@ -1526,6 +1526,7 @@ impl SharedState {
                 // Restore the flight claim on any abnormal exit; a clean release calls
                 // `disarm()` first so this never stomps a later owner that already re-claimed.
                 let mut claim_guard = EmbedClaimGuard::new(Arc::clone(&flight));
+                let mut config = config;
                 let mut progress_pass = progress_pass;
                 // Restore the runtime status on any abnormal exit so it never sticks `Indexing`.
                 let mut status_guard = EmbedStatusGuard::new(Arc::clone(&runtime), worker_record);
@@ -1553,7 +1554,13 @@ impl SharedState {
                     if FORCE_EMBED_PASS_PANIC.load(Ordering::SeqCst) {
                         panic!("forced embedding pass panic");
                     }
-                    let publication_epoch = engine.acquire_for_owner(&stop).ok().and_then(|guard| guard.as_ref().map(|engine| engine.semantic_index_qualification().epoch));
+                    let publication_epoch = engine.acquire_for_owner(&stop).ok().and_then(|guard| {
+                        let engine = guard.as_ref()?;
+                        if config.embedder.dim.is_none() {
+                            config.embedder.native_dim = engine.embedding_dimension();
+                        }
+                        Some(engine.semantic_index_qualification().epoch)
+                    });
                     let mut retry_refusal = false;
                     match SearchEngine::embed_pending_chunks_fenced_retrying_owned(
                         &db_path,
@@ -1909,14 +1916,16 @@ impl SharedState {
         lease: &crate::workspace_lease::WorkspaceLease,
         stop: &super::OwnerStop,
     ) -> bool {
-        if lease.scope_matches_project() {
-            true
-        } else {
-            // A scope mismatch is terminal even if the configuration is repaired later.
-            // Keep the existing owner stop as the admission signal; do not release the
-            // lease here, since the embedding worker may still be unwinding its claim.
-            stop.stop_for_scope_change();
-            false
+        match lease.verify_scope_with_stop(Some(stop)) {
+            crate::workspace_lease::LeaseScopeCheck::Matches => true,
+            crate::workspace_lease::LeaseScopeCheck::Stopped => false,
+            crate::workspace_lease::LeaseScopeCheck::Mismatch => {
+                // A scope mismatch is terminal even if the configuration is repaired later.
+                // Keep the existing owner stop as the admission signal; do not release the
+                // lease here, since the embedding worker may still be unwinding its claim.
+                stop.stop_for_scope_change();
+                false
+            }
         }
     }
 }
@@ -5029,6 +5038,37 @@ mod tests {
             .load_pending_embedding_documents("code")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn scope_matches_project_or_stop_does_not_cancel_transport_on_normal_stop() {
+        let workspace = stdx::test_temp::tempdir().unwrap();
+        let cache_parent = stdx::test_temp::tempdir().unwrap();
+        std::fs::write(workspace.path().join("Configuration.xml"), "<Configuration/>").unwrap();
+        let project = crate::project::at(workspace.path()).unwrap();
+        let cache = crate::cache::WorkspaceCacheLayout::for_project(
+            &project,
+            Some(&cache_parent.path().join("cache")),
+            cache_parent.path(),
+            None,
+        )
+        .unwrap();
+        cache.ensure().unwrap();
+        let lease = crate::workspace_lease::WorkspaceLease::claim_cache(&cache);
+        let owners = crate::state::OwnerStop::default();
+        let transport = tokio_util::sync::CancellationToken::new();
+        owners.set_scope_transport_stop(transport.clone());
+
+        std::fs::write(
+            workspace.path().join("bsl-analyzer.toml"),
+            "[source]\nexclude = [\"generated\"]\n",
+        )
+        .unwrap();
+        owners.stop();
+
+        assert!(!SharedState::scope_matches_project_or_stop(&lease, &owners));
+        assert!(!transport.is_cancelled());
+        assert!(!owners.backend_retired().is_cancelled());
     }
 
     #[test]

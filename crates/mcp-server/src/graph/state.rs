@@ -1687,17 +1687,20 @@ impl GraphState {
 
     /// Revalidate the immutable namespace before an on-disk graph preparation or publication.
     pub(crate) fn validate_workspace_scope(&self) -> bool {
-        let Ok(_disk_read) = self.disk_gate.try_read() else { return true };
         let (Some(root), Some(cache)) = (self.workspace_root.as_deref(), self.cache.as_ref())
         else {
             return true;
         };
-        let validation = crate::project::at(root)
-            .map_err(|error| error.to_string())
-            .and_then(|project| cache.verify_project(&project).map_err(|error| error.to_string()));
-        match validation {
-            Ok(()) => true,
-            Err(error) => {
+        match crate::project::verify_project_with_grace(
+            root,
+            Some(cache),
+            Some(&self.stop),
+            Some(&self.disk_gate),
+        ) {
+            crate::project::ScopeVerification::Valid(_)
+            | crate::project::ScopeVerification::Deferred => true,
+            crate::project::ScopeVerification::Stopped => false,
+            crate::project::ScopeVerification::Mismatch { reason: error, .. } => {
                 tracing::error!(%error, "workspace cache scope changed before graph publication");
                 self.stop.stop_for_scope_change();
                 if let Some(stop) = &self.scope_transport_stop {
@@ -1771,6 +1774,27 @@ impl GraphState {
     pub(crate) fn is_workspace_config_path(&self, path: &Path) -> bool {
         let Ok(_disk_read) = self.disk_gate.try_read() else { return true };
         let Some(root) = self.workspace_root.as_deref() else { return false };
+        if bsl_metadata::source_layout::is_edt_project_manifest_path(path) {
+            let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            // Only an immediate `<search_parent>/<sibling>/DT-INF/PROJECT.PMF` (where
+            // `search_parent` is the project's `edt_sibling_search_parent()`, defaulting
+            // to `workspace_root`) can change this workspace's sibling extension topology.
+            let expected_parent = crate::project::at(root)
+                .ok()
+                .and_then(|p| p.edt_sibling_search_parent().map(Path::to_path_buf))
+                .unwrap_or_else(|| root.to_path_buf());
+            let canonical_expected =
+                std::fs::canonicalize(&expected_parent).unwrap_or_else(|_| expected_parent.clone());
+            if !canonical_expected.starts_with(&canonical_root) {
+                return false;
+            }
+            let sibling_parent = path.parent().and_then(Path::parent).and_then(Path::parent);
+            return sibling_parent.is_some_and(|sp| {
+                sp == expected_parent
+                    || std::fs::canonicalize(sp).unwrap_or_else(|_| sp.to_path_buf())
+                        == canonical_expected
+            });
+        }
         if !path
             .file_name()
             .and_then(|name| name.to_str())
@@ -6166,6 +6190,36 @@ mod tests {
         }
         let sibling = dir.path().with_extension("other").join("bsl-analyzer.toml");
         assert!(!graph.is_workspace_config_path(&sibling));
+
+        let direct_pmf = dir.path().join("ext/DT-INF/PROJECT.PMF");
+        let nested_pmf = dir.path().join("nested/project/DT-INF/PROJECT.PMF");
+        std::fs::create_dir_all(direct_pmf.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(nested_pmf.parent().unwrap()).unwrap();
+        std::fs::write(&direct_pmf, "Base-Project: cf\n").unwrap();
+        std::fs::write(&nested_pmf, "Base-Project: cf\n").unwrap();
+        assert!(graph.is_workspace_config_path(&direct_pmf));
+        assert!(!graph.is_workspace_config_path(&nested_pmf));
+
+        // Nested [source].root = "projects/cf" admits projects/ext/DT-INF/PROJECT.PMF.
+        let nested_ws = stdx::test_temp::tempdir().unwrap();
+        let nroot = nested_ws.path();
+        std::fs::create_dir_all(nroot.join("projects/cf/src/Configuration")).unwrap();
+        std::fs::write(
+            nroot.join("projects/cf/src/Configuration/Configuration.mdo"),
+            r#"<mdclass:Configuration xmlns:mdclass="http://g5.1c.ru/v8/dt/metadata/mdclass"><name>CF</name></mdclass:Configuration>"#,
+        )
+        .unwrap();
+        std::fs::write(nroot.join("bsl-analyzer.toml"), "[source]\nroot = \"projects/cf\"\n")
+            .unwrap();
+        let proj_pmf = nroot.join("projects/ext/DT-INF/PROJECT.PMF");
+        std::fs::create_dir_all(proj_pmf.parent().unwrap()).unwrap();
+        std::fs::write(&proj_pmf, "Base-Project: cf\n").unwrap();
+        let other_pmf = nroot.join("other/DT-INF/PROJECT.PMF");
+        std::fs::create_dir_all(other_pmf.parent().unwrap()).unwrap();
+        std::fs::write(&other_pmf, "Base-Project: cf\n").unwrap();
+        let ngraph = GraphState::for_workspace(nroot.to_path_buf());
+        assert!(ngraph.is_workspace_config_path(&proj_pmf));
+        assert!(!ngraph.is_workspace_config_path(&other_pmf));
     }
 
     #[test]

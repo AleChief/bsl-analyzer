@@ -36,6 +36,19 @@ static EMBEDDING_PUBLISH_RETRY_BUDGET_WARNINGS: std::sync::atomic::AtomicUsize =
 thread_local! {
     static BOOT_GRAPH_RETRY_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    static USE_MANUAL_HUB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn start_workspace_change_hub(
+    targets: Vec<crate::change_hub::WatchTarget>,
+    excluded: Vec<PathBuf>,
+    user_excluded: project_model::ExcludedPaths,
+) -> WorkspaceChangeHub {
+    #[cfg(test)]
+    if USE_MANUAL_HUB.with(std::cell::Cell::get) {
+        return WorkspaceChangeHub::start_manual(targets, excluded, user_excluded);
+    }
+    WorkspaceChangeHub::start_targets_scoped(targets, excluded, user_excluded)
 }
 
 type ReferenceInitError = (String, String, Option<EmbeddingFailure>);
@@ -45,8 +58,13 @@ struct OpenedSearchEngine {
     semantic_failure: Option<EmbeddingFailure>,
 }
 
-fn is_token_layout_refusal(error: &SearchError) -> bool {
+fn is_semantic_open_failure(
+    error: &SearchError,
+    prefixes: &super::types::EmbeddingPrefixes,
+) -> bool {
     matches!(error, SearchError::Index(message) if message == "token layout mismatch")
+        || is_invalid_token_profile_only(error, prefixes)
+        || (error.embedding_failure().is_some() && !is_invalid_embedding_config(error))
 }
 
 fn is_invalid_embedding_config(error: &SearchError) -> bool {
@@ -911,6 +929,23 @@ impl SharedState {
         Self::workspace_with_cache(root, cache)
     }
 
+    /// Construct workspace state with a manual change hub (no OS watcher thread),
+    /// for tests verifying stale-miss rescan behavior without racing live file events.
+    #[cfg(test)]
+    pub(crate) fn workspace_with_manual_hub(
+        source_dir: PathBuf,
+    ) -> Result<Self, WorkspaceInitError> {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                USE_MANUAL_HUB.with(|flag| flag.set(self.0));
+            }
+        }
+        let previous = USE_MANUAL_HUB.with(|flag| flag.replace(true));
+        let _reset = Reset(previous);
+        Self::workspace(source_dir)
+    }
+
     /// Construct workspace state with all rebuildable derived files rooted in `cache`.
     pub fn workspace_with_cache(
         source_dir: PathBuf,
@@ -1000,11 +1035,8 @@ impl SharedState {
         // refuse, one target over.
         let mut watch_roots = project.source_roots();
         watch_roots.extend(project.semantic_dependency_roots());
-        let watched: Vec<PathBuf> =
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots)
-                .into_iter()
-                .map(|target| target.path)
-                .collect();
+        let mut watched = watch_roots.clone();
+        watched.push(project.root.clone());
         let placement_exclusions = cache.placement_exclusions(&project.root);
         if let Some((hole, root)) =
             project_model::PathScope::new(&watched, &placement_exclusions).hole_covering_a_root()
@@ -1091,8 +1123,13 @@ impl SharedState {
         // about the tree being analyzed — and the service directories of the workspace root.
         // The user's `[source].exclude` is kept apart from that list: it follows the
         // project on every re-declaration, and nothing declared inside it is carved out.
-        let change_hub = WorkspaceChangeHub::start_targets_scoped(
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots),
+        let change_hub = start_workspace_change_hub(
+            crate::change_hub::watch_targets_for_scoped(
+                &project.root,
+                &watch_roots,
+                project.source_exclusions(),
+                project.auto_discovers_topology(),
+            ),
             source_exclusions.clone(),
             project.source_exclusions().clone(),
         );
@@ -1385,6 +1422,7 @@ impl SharedState {
             std::thread::Builder::new().name("workspace-cache-scope".to_owned()).spawn(move || {
                 let _live = thread_owners.enter();
                 let cursor = hub.subscribe();
+                let mut pending_scope_check = false;
                 loop {
                     if thread_owners.is_stopped() {
                         break;
@@ -1406,43 +1444,67 @@ impl SharedState {
                     let batch = hub.drain(cursor);
                     let project_input_changed = batch.rescan_required
                         || batch.entries.iter().any(|entry| {
-                            entry
-                                .canonical
-                                .file_name()
-                                .and_then(|name| name.to_str())
-                                .is_some_and(project_model::is_project_input_file_name)
+                            let is_cfg = |p: &Path| {
+                                p.file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(project_model::is_project_input_file_name)
+                            };
+                            if is_cfg(&entry.canonical)
+                                || is_cfg(&entry.raw)
+                                || bsl_metadata::source_layout::is_configuration_descriptor_path(
+                                    &entry.canonical,
+                                )
+                                || bsl_metadata::source_layout::is_configuration_descriptor_path(
+                                    &entry.raw,
+                                )
+                            {
+                                return true;
+                            }
+                            if !bsl_metadata::source_layout::is_edt_project_manifest_path(
+                                &entry.canonical,
+                            ) && !bsl_metadata::source_layout::is_edt_project_manifest_path(
+                                &entry.raw,
+                            ) {
+                                return false;
+                            }
+                            let sibling_parent = crate::project::at(&root)
+                                .ok()
+                                .and_then(|p| p.edt_sibling_search_parent().map(Path::to_path_buf));
+                            project_model::is_workspace_project_input_path(
+                                &root,
+                                sibling_parent.as_deref(),
+                                &entry.canonical,
+                            ) || project_model::is_workspace_project_input_path(
+                                &root,
+                                sibling_parent.as_deref(),
+                                &entry.raw,
+                            )
                         });
-                    if project_input_changed {
-                        let still_same_scope = crate::project::at(&root)
-                            .map_err(|error| error.to_string())
-                            .and_then(|project| {
-                                lease.report_external_discovery(&project);
-                                cache.verify_project(&project).map_err(|error| error.to_string())
-                            });
-                        if still_same_scope.is_err() {
-                            tracing::warn!("workspace project inputs could not be accepted");
-                            thread_owners.stop_for_scope_change();
-                            if thread_owners.is_stopped() {
-                                break;
+                    drop(disk_read);
+                    pending_scope_check |= project_input_changed;
+                    if pending_scope_check {
+                        let gate = hub.disk_gate();
+                        match crate::project::run_scope_guard_step(
+                            &root,
+                            &cache,
+                            &lease,
+                            &thread_owners,
+                            &gate,
+                        ) {
+                            crate::project::GuardStep::Deferred => {
+                                if thread_owners.sleep(std::time::Duration::from_millis(25)) {
+                                    break;
+                                }
+                                continue;
                             }
-                        } else if thread_owners.holds_invalid_configuration()
-                            || !thread_owners.backend_identity_matches()
-                        {
-                            // The predicate may compare private configuration values. Keep
-                            // both its inputs and any failure details out of logs.
-                            tracing::warn!(
-                                "workspace backend identity changed; stopping this backend"
-                            );
-                            thread_owners.stop_for_scope_change();
-                            if thread_owners.is_stopped() {
-                                break;
-                            }
+                            crate::project::GuardStep::Break => break,
+                            crate::project::GuardStep::Continue => pending_scope_check = false,
                         }
                     }
                     if let Some(diagnostics) = &disk_updates {
-                        diagnostics.poll_pending_drift();
+                        let _ =
+                            hub.disk_gate().try_read().map(|_| diagnostics.poll_pending_drift());
                     }
-                    drop(disk_read);
                     hub.wait_for_change_or(
                         generation,
                         std::time::Duration::from_secs(24 * 60 * 60),
@@ -1854,11 +1916,8 @@ impl SharedState {
         }
         let mut watch_roots = project.source_roots();
         watch_roots.extend(project.semantic_dependency_roots());
-        let watched: Vec<PathBuf> =
-            crate::change_hub::watch_targets_for(&project.root, &watch_roots)
-                .into_iter()
-                .map(|target| target.path)
-                .collect();
+        let mut watched = watch_roots.clone();
+        watched.push(project.root.clone());
         if let Some((hole, scan_root)) =
             project_model::PathScope::new(&watched, &placement_exclusions).hole_covering_a_root()
         {
@@ -2054,6 +2113,7 @@ impl SharedState {
                 base_url,
                 model,
                 dim,
+                native_dim: None,
                 api_key: std::env::var("EMBEDDING_API_KEY").ok(),
                 provider: std::env::var("EMBEDDING_PROVIDER").ok(),
                 query_prefix: prefixes.map_or_else(
@@ -2183,24 +2243,17 @@ impl SharedState {
     fn open_semantic_search_engine(
         db_path: &Path,
         config: bsl_search::SearchConfig,
-    ) -> Option<SearchEngine> {
+    ) -> Result<SearchEngine, SearchError> {
         let model = config.embedder.model.clone();
-        match SearchEngine::new(db_path, config) {
-            Ok(engine) => {
-                tracing::info!(
-                    files = engine.file_count().unwrap_or(0),
-                    chunks = engine.chunk_count().unwrap_or(0),
-                    vectors = engine.vector_count(),
-                    model,
-                    "search engine loaded (FTS + semantic)"
-                );
-                Some(engine)
-            }
-            Err(e) => {
-                tracing::warn!("failed to init search engine with embedder: {e}");
-                None
-            }
-        }
+        let engine = SearchEngine::new(db_path, config)?;
+        tracing::info!(
+            files = engine.file_count().unwrap_or(0),
+            chunks = engine.chunk_count().unwrap_or(0),
+            vectors = engine.vector_count(),
+            model,
+            "search engine loaded (FTS + semantic)"
+        );
+        Ok(engine)
     }
 
     fn open_fts_only_search_engine(db_path: &Path) -> Option<SearchEngine> {
@@ -2222,23 +2275,46 @@ impl SharedState {
 
     #[cfg(test)]
     fn open_search_engine(db_path: &Path) -> Result<Option<SearchEngine>, SearchError> {
-        Self::open_search_engine_with_prefixes(db_path, None)
+        Ok(Self::open_search_engine_with_prefixes(db_path, None)?.map(|opened| opened.engine))
     }
 
     fn open_search_engine_with_prefixes(
         db_path: &Path,
         prefixes: Option<&super::types::EmbeddingPrefixes>,
-    ) -> Result<Option<SearchEngine>, SearchError> {
+    ) -> Result<Option<OpenedSearchEngine>, SearchError> {
+        let fallback_prefixes = super::types::EmbeddingPrefixes::default();
+        let effective_prefixes = prefixes.unwrap_or(&fallback_prefixes);
         match Self::embedding_config_with_prefixes(prefixes) {
-            Ok(Some(config)) => Ok(Self::open_semantic_search_engine(db_path, config)
-                .or_else(|| Self::open_fts_only_search_engine(db_path))),
-            Ok(None) => Ok(Self::open_fts_only_search_engine(db_path)),
+            Ok(Some(config)) => match Self::open_semantic_search_engine(db_path, config) {
+                Ok(engine) => Ok(Some(OpenedSearchEngine { engine, semantic_failure: None })),
+                Err(error) if is_semantic_open_failure(&error, effective_prefixes) => {
+                    tracing::warn!("failed to init search engine with embedder: {error}");
+                    let semantic_failure = Some(error.embedding_failure().unwrap_or_else(|| {
+                        EmbeddingFailure::new(
+                            bsl_search::EmbeddingFailureCode::EmbeddingInvalidConfig,
+                        )
+                    }));
+                    Ok(Self::open_fts_only_search_engine(db_path)
+                        .map(|engine| OpenedSearchEngine { engine, semantic_failure }))
+                }
+                Err(error) if is_invalid_embedding_config(&error) => Err(error),
+                Err(error) => {
+                    tracing::warn!("failed to init search engine with embedder: {error}");
+                    Ok(Self::open_fts_only_search_engine(db_path)
+                        .map(|engine| OpenedSearchEngine { engine, semantic_failure: None }))
+                }
+            },
+            Ok(None) => Ok(Self::open_fts_only_search_engine(db_path)
+                .map(|engine| OpenedSearchEngine { engine, semantic_failure: None })),
             Err(error)
                 if prefixes
                     .is_some_and(|prefixes| is_invalid_token_profile_only(&error, prefixes)) =>
             {
                 tracing::warn!("embedding configuration is invalid; opening lexical search only");
-                Ok(Self::open_fts_only_search_engine(db_path))
+                Ok(Self::open_fts_only_search_engine(db_path).map(|engine| OpenedSearchEngine {
+                    engine,
+                    semantic_failure: error.embedding_failure(),
+                }))
             }
             Err(error) => Err(error),
         }
@@ -2502,10 +2578,7 @@ impl SharedState {
                 Self::startup_apply_checkpointed(lease, stop, apply)
             }) {
                 Ok(opened) => Ok(opened),
-                Err(error)
-                    if is_token_layout_refusal(&error)
-                        || is_invalid_token_profile_only(&error, embedding_prefixes) =>
-                {
+                Err(error) if is_semantic_open_failure(&error, embedding_prefixes) => {
                     semantic_failure = Some(error.embedding_failure().unwrap_or_else(|| {
                         EmbeddingFailure::new(
                             bsl_search::EmbeddingFailureCode::EmbeddingInvalidConfig,
@@ -2561,10 +2634,7 @@ impl SharedState {
                     Self::startup_apply_checkpointed(lease, stop, apply)
                 }) {
                     Ok(opened) => Ok(opened),
-                    Err(error)
-                        if is_token_layout_refusal(&error)
-                            || is_invalid_token_profile_only(&error, embedding_prefixes) =>
-                    {
+                    Err(error) if is_semantic_open_failure(&error, embedding_prefixes) => {
                         semantic_failure = Some(error.embedding_failure().unwrap_or_else(|| {
                             EmbeddingFailure::new(
                                 bsl_search::EmbeddingFailureCode::EmbeddingInvalidConfig,
@@ -3267,16 +3337,18 @@ impl SharedState {
                 .map_err(|error| (error.to_string(), "storage_error".to_owned(), None))?;
         }
 
-        let mut engine = Self::open_search_engine_with_prefixes(db_path, prefixes)
-            .map_err(search_failure)?
-            .ok_or_else(|| {
-                (
-                    "failed to open reference search engine".to_owned(),
-                    "storage_error".to_owned(),
-                    None,
-                )
-            })?;
+        let OpenedSearchEngine { mut engine, semantic_failure: open_failure } =
+            Self::open_search_engine_with_prefixes(db_path, prefixes)
+                .map_err(search_failure)?
+                .ok_or_else(|| {
+                    (
+                        "failed to open reference search engine".to_owned(),
+                        "storage_error".to_owned(),
+                        None,
+                    )
+                })?;
         let requested_token_failure = prefixes.and_then(token_profile_failure);
+        let initial_failure = open_failure.or(requested_token_failure);
         let embedding_failure = if external_baseline
             .as_ref()
             .is_some_and(|baseline| matches!(baseline.corpus(), CorpusId::Reference))
@@ -3325,11 +3397,11 @@ impl SharedState {
             tracing::info!(
                 "external reference baseline is configured; lexical search uses the shared snapshot and semantic cache is synchronized locally"
             );
-            requested_token_failure
+            initial_failure
         } else {
             Self::index_platform_docs(&mut engine, progress, cancelled)
                 .map_err(search_failure)?
-                .or(requested_token_failure)
+                .or(initial_failure)
         };
         Ok((engine, embedding_failure))
     }
@@ -3455,8 +3527,12 @@ impl SharedState {
         prefixes: &super::types::EmbeddingPrefixes,
     ) -> Option<String> {
         let config = Self::embedding_config_with_prefixes(Some(prefixes)).ok().flatten()?;
+        let explicit_dim = config.embedder.dim;
         let embedder = bsl_search::Embedder::new(config.embedder);
-        let identity = format!("{}:{}", embedder.storage_identity(), embedder.dimension());
+        let identity = match explicit_dim {
+            Some(dim) => format!("{}:{dim}", embedder.storage_identity()),
+            None => format!("{}:native", embedder.storage_identity()),
+        };
         Some(blake3::hash(identity.as_bytes()).to_hex()[..16].to_owned())
     }
 
@@ -3930,6 +4006,27 @@ mod tests {
             !unopened.exists(),
             "invalid legacy byte limit must still fail before storage opens"
         );
+    }
+
+    #[test]
+    fn unavailable_native_width_keeps_lexical_search_available() {
+        let _lock = env_lock();
+        let _enabled = EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9");
+        let _model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _dim = EnvVarGuard::unset("EMBEDDING_DIM");
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let opened = SharedState::open_search_engine_fenced(
+            &dir.path().join("search.db"),
+            &crate::workspace_lease::WorkspaceLease::unmanaged(),
+            &super::super::OwnerStop::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(opened.semantic_failure.is_some());
+        assert!(!opened.engine.has_semantic());
+        assert!(opened.engine.text_search("probe", 1, Some("code")).is_ok());
     }
 
     #[test]
@@ -4872,7 +4969,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(state.search_engine().lock().unwrap().is_some(), "search startup completed");
-        let before_revision = state.graph().status_report().revision.expect("graph is ready");
+        let before_revision = wait_until_graph_revision(state.graph());
         let inventory = || {
             state
                 .search_engine()
@@ -4923,8 +5020,8 @@ mod tests {
         );
         assert_eq!(inventory(), before_keys, "cache writes do not enter search key inventory");
         assert_eq!(
-            state.graph().status_report().revision,
-            Some(before_revision),
+            wait_until_graph_revision(state.graph()),
+            before_revision,
             "cache writes do not publish a graph rebuild"
         );
 
@@ -5405,6 +5502,7 @@ mod tests {
         // one here; otherwise the ambient env decides whether the engine is semantic, which
         // is what made this test pass locally but fail in CI.
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "1024");
 
         let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
@@ -5471,6 +5569,7 @@ mod tests {
         // one here; otherwise the ambient env decides whether the engine is semantic, which
         // is what made this test pass locally but fail in CI.
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "1024");
 
         let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path();
@@ -7224,6 +7323,7 @@ mod tests {
         let _embedding_enabled = EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
         let _embedding_url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9/v1");
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "1024");
 
         let dir = stdx::test_temp::tempdir().unwrap();
         let workspace = dir.path().to_path_buf();
@@ -7799,7 +7899,7 @@ mod tests {
         let mut revision = None;
         crate::graph::test_support::wait_until_within(
             graph,
-            test_utils::wait::ceiling(std::time::Duration::from_secs(60)),
+            test_utils::wait::hang_guard(std::time::Duration::from_secs(60)),
             "a readable graph revision",
             || {
                 revision = graph.status_report().revision;
@@ -7904,6 +8004,9 @@ mod tests {
             (canonical(&workspace.join("ext-a")), true),
             (canonical(&workspace.join("ext-b")), true),
             (canonical(&workspace), false),
+            // Existing `<workspace>/src` is watched non-recursively while external auto-discovery
+            // is enabled so creating `src/epf` or `src/erf` is observed live.
+            (canonical(&workspace.join("src")), false),
         ];
         expected.sort();
         assert_eq!(
@@ -8181,6 +8284,7 @@ mod tests {
         let _embedding_enabled = EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
         let _embedding_url = EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9/v1");
         let _embedding_model = EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _embedding_dim = EnvVarGuard::set("EMBEDDING_DIM", "1024");
 
         let (_dir, workspace) = workspace_with_two_extensions();
         let init = SharedState::init_workspace_search_engine_unmanaged(
@@ -8960,5 +9064,109 @@ mod lite_tests {
             _ => panic!("lite resident expected Ready"),
         }
         lite.shutdown();
+    }
+
+    #[test]
+    fn unavailable_native_width_with_token_policy_keeps_fts_writable() {
+        let _lock = crate::state::test_support::env_lock();
+        let _enabled = crate::state::test_support::EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _url =
+            crate::state::test_support::EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9/v1");
+        let _model = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _dim = crate::state::test_support::EnvVarGuard::unset("EMBEDDING_DIM");
+        let _max_bytes =
+            crate::state::test_support::EnvVarGuard::unset("EMBEDDING_MAX_REQUEST_BYTES");
+
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let db_path = dir.path().join("fresh-search.db");
+        let tokenizer = dir.path().join("tokenizer.json");
+        std::fs::write(
+            &tokenizer,
+            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0,"document":1,"query":2},"unk_token":"[UNK]"}}"#,
+        )
+        .unwrap();
+        let tokenizer_sha256 = "0140e7cf55bacdcb49a072e767dd1bc0114c690d6796d3729a0f2cb41cc27bc5";
+        let profile = crate::state::types::EmbeddingPrefixes {
+            token_profile: Some(crate::state::types::EmbeddingTokenProfile {
+                max_input_tokens: 128,
+                tokenizer_file: tokenizer.clone(),
+                tokenizer_sha256: tokenizer_sha256.to_owned(),
+                token_policy: Some(
+                    bsl_search::TokenPolicy::load(&tokenizer, tokenizer_sha256, 128).unwrap(),
+                ),
+            }),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.path().join("Module.bsl"),
+            "Procedure Probe()\n    LayoutFallbackProbe = 1;\nEndProcedure",
+        )
+        .unwrap();
+
+        let mut opened = SharedState::open_search_engine_fenced(
+            &db_path,
+            &crate::workspace_lease::WorkspaceLease::unmanaged(),
+            &crate::state::OwnerStop::default(),
+            &profile,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(opened.semantic_failure.is_some());
+        assert!(!opened.engine.has_semantic());
+        assert_eq!(opened.engine.index_directory_fts(dir.path()).unwrap(), 1);
+    }
+
+    #[test]
+    fn lite_embedding_failure_without_declared_dim_surfaces_semantic_failure() {
+        let _env = crate::state::test_support::env_lock();
+        let xdg = stdx::test_temp::tempdir().unwrap();
+        let xdg_s = xdg.path().to_string_lossy().into_owned();
+        let _xdg = crate::state::test_support::EnvVarGuard::set("XDG_CACHE_HOME", &xdg_s);
+        let _test_embedding =
+            crate::state::test_support::EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _url =
+            crate::state::test_support::EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9");
+        let _model = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "test-model");
+        let _dim = crate::state::test_support::EnvVarGuard::unset("EMBEDDING_DIM");
+        let _bytes =
+            crate::state::test_support::EnvVarGuard::set("EMBEDDING_MAX_REQUEST_BYTES", "1");
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        diag_support::sample_workspace(root);
+        let lite = SharedState::lite(root.to_path_buf()).expect("lite state");
+        join_help_ready(&lite);
+        assert!(
+            lite.reference_semantic_runtime()
+                .lock()
+                .unwrap()
+                .embedding_failure()
+                .is_some_and(|failure| failure.code
+                    == bsl_search::EmbeddingFailureCode::EmbeddingInputTooLarge),
+            "reference runtime must preserve probe failure when EMBEDDING_DIM is unset"
+        );
+        lite.shutdown();
+    }
+
+    #[test]
+    fn lite_profile_suffix_separates_unset_dim_from_explicit_1024() {
+        let _env = crate::state::test_support::env_lock();
+        let dir = stdx::test_temp::tempdir().unwrap();
+        diag_support::sample_workspace(dir.path());
+        let project = crate::project::at(dir.path()).expect("project");
+        let _enabled = crate::state::test_support::EnvVarGuard::set("BSL_TEST_EMBEDDING", "1");
+        let _url =
+            crate::state::test_support::EnvVarGuard::set("EMBEDDING_URL", "http://127.0.0.1:9");
+        let _model = crate::state::test_support::EnvVarGuard::set("EMBEDDING_MODEL", "model-a");
+
+        let _unset = crate::state::test_support::EnvVarGuard::unset("EMBEDDING_DIM");
+        let native_suffix = SharedState::lite_embedding_profile_suffix(&project, dir.path())
+            .expect("native suffix");
+        let expected_native = blake3::hash(b"model-a:native").to_hex()[..16].to_owned();
+        assert_eq!(native_suffix, expected_native);
+
+        let _explicit = crate::state::test_support::EnvVarGuard::set("EMBEDDING_DIM", "1024");
+        let explicit_suffix = SharedState::lite_embedding_profile_suffix(&project, dir.path())
+            .expect("explicit suffix");
+        assert_ne!(native_suffix, explicit_suffix);
     }
 }

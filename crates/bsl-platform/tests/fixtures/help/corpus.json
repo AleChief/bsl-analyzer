@@ -27,6 +27,16 @@
    "min_version": "8.3.23"
   },
   {
+   "name": "КоллекцияКолонокДереваЗначений",
+   "english_name": "ValueTreeColumnCollection",
+   "min_version": "8.0"
+  },
+  {
+   "name": "ЧтениеДанных",
+   "english_name": "DataReader",
+   "min_version": "8.3.9"
+  },
+  {
    "name": "ПланыОбменаМенеджер",
    "english_name": "ExchangePlansManager",
    "min_version": "8.0"
@@ -271,6 +281,34 @@
      "name": "Объект",
      "is_optional": false,
      "param_type": "ОбъектМетаданных: ТаблицаИзмерения, ОбъектМетаданных: ВнешнийИсточникДанных, ОбъектМетаданных: Поле, ОбъектМетаданных: Таблица, ОбъектМетаданных: HTTPСервис"
+    }
+   ]
+  },
+  {
+   "id": 14,
+   "type_name": "ValueTreeColumnCollection",
+   "name": "Удалить",
+   "english_name": "Delete",
+   "min_version": "8.0",
+   "parameters": [
+    {
+     "name": "Индекс",
+     "is_optional": false,
+     "param_type": "Число, КолонкаДереваЗначений"
+    }
+   ]
+  },
+  {
+   "id": 15,
+   "type_name": "DataReader",
+   "name": "КопироватьВ",
+   "english_name": "CopyTo",
+   "min_version": "8.3.10",
+   "parameters": [
+    {
+     "name": "Поток",
+     "is_optional": false,
+     "param_type": "ЗаписьДанных"
     }
    ]
   },
@@ -716,6 +754,28 @@
       {"name": "ТипПодключения", "param_type": "ТипПодключенияВнешнейКомпоненты", "is_optional": true}
      ]
     }
+   ]
+  },
+  {
+   "id": 25,
+   "name": "ПоказатьПредупреждение",
+   "english_name": "ShowMessageBox",
+   "min_version": "8.3.8",
+   "parameters": [
+    {"name": "ОписаниеОповещенияОЗавершении", "param_type": "ОписаниеОповещения", "is_optional": false},
+    {"name": "ТекстПредупреждения", "param_type": "Строка, ФорматированнаяСтрока", "is_optional": false},
+    {"name": "Таймаут", "param_type": "Число", "is_optional": true},
+    {"name": "Заголовок", "param_type": "Строка", "is_optional": true}
+   ]
+  },
+  {
+   "id": 26,
+   "name": "ПоказатьЗначение",
+   "english_name": "ShowValue",
+   "min_version": "8.3.8",
+   "parameters": [
+    {"name": "ОписаниеОповещенияОЗавершении", "param_type": "ОписаниеОповещения", "is_optional": false},
+    {"name": "Значение", "param_type": "Произвольный", "is_optional": true}
    ]
   }
  ],

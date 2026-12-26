@@ -63,10 +63,7 @@ pub fn check(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let unbound: Vec<TextRange> =
         super::unbound_form_event_handler::check(ctx).into_iter().map(|d| d.range).collect();
 
-    let owner = peh::ModuleOwner {
-        module_type: metadata.module_type,
-        mdo_type: metadata.mdo.as_ref().map(|mdo| mdo.mdo_type),
-    };
+    let owner = peh::ModuleOwner::new(ctx, &metadata);
 
     // What the fix needs - the tree and every string literal of the module - is
     // gathered only for a surface that shows fixes: it walks the whole module.
@@ -161,7 +158,8 @@ pub(crate) fn collect_called_methods(
             // ultimately runs `Форма.ПодключитьОбработчикОжидания("ОбновитьЗависимости…")`
             // — so the local procedure sharing its name remains reachable despite there
             // being no bare call to it.
-            hir::call_graph::CallTarget::QualifiedModule { method_name, .. } => {
+            hir::call_graph::CallTarget::QualifiedModule { method_name, .. }
+            | hir::call_graph::CallTarget::DynamicMethod { method_name, bare_receiver: true } => {
                 if member_calls_count {
                     called_methods.insert(NormName::intern(method_name.as_str()));
                 }
@@ -178,6 +176,7 @@ pub(crate) fn collect_called_methods(
             }
             hir::call_graph::CallTarget::ManagerAccess { method_name: None, .. }
             | hir::call_graph::CallTarget::RegisterMovement { .. }
+            | hir::call_graph::CallTarget::DynamicMethod { bare_receiver: false, .. }
             | hir::call_graph::CallTarget::Unresolved => {}
         }
     }
@@ -492,7 +491,9 @@ fn is_handler_method(name_lower: &str, owner: peh::ModuleOwner) -> bool {
         return true;
     }
 
-    if peh::is_report_object_module_event_handler(name_lower, owner) {
+    if peh::is_report_object_module_event_handler(name_lower, owner)
+        || peh::is_settings_storage_manager_module_event_handler(name_lower, owner)
+    {
         return true;
     }
 
@@ -1415,6 +1416,29 @@ mod tests {
 "#;
 
         check_diagnostics_snapshot_for(code, DiagnosticCode::UnusedLocalMethod, expect![[r#""#]]);
+    }
+
+    #[test]
+    fn test_chained_dynamic_member_call_does_not_suppress_unused_local() {
+        let code = r#"
+Процедура Удалить()
+КонецПроцедуры
+
+Процедура Тест(Таблица)
+    Таблица.Строки.Удалить(0);
+КонецПроцедуры
+
+Тест(Неопределено);
+"#;
+
+        check_diagnostics_snapshot_for(
+            code,
+            DiagnosticCode::UnusedLocalMethod,
+            expect![[r#"
+UnusedLocalMethod @ 2:11..2:18
+  message: Неиспользуемый локальный метод "Удалить"
+  severity: Warning"#]],
+        );
     }
 
     #[test]

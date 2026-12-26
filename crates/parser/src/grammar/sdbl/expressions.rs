@@ -1,5 +1,5 @@
 use crate::event::NodeKind;
-use crate::parser::Parser;
+use crate::parser::{CompletedMarker, Marker, Parser};
 
 pub(super) fn is_expression_start(p: &Parser) -> bool {
     if at_a_keyword_qualifier(p) {
@@ -381,7 +381,7 @@ fn primary_expr(p: &mut Parser) {
     }
 
     if p.at_keyword("CASE") || p.at_keyword("ВЫБОР") {
-        case_expr(p);
+        super::case::case_expr(p);
         return;
     }
 
@@ -629,14 +629,74 @@ fn comparison_expr(p: &mut Parser) {
     predicate_expr(p);
 }
 
+/// Maximum CST path depth permitted when wrapping a predicate in another tail via `precede`.
+///
+/// Downstream recursive consumers (`sdbl-hir` lowering and `ExprHir` drop) descend one stack
+/// frame per wrapped node, so predicate chains cannot share BSL's 5 000-link concatenation cap
+/// without overflowing a 1 MiB stack in unoptimized builds. Counting both open ancestors and the
+/// completed left operand's height prevents interleaved parentheses and chains from bypassing it.
+const MAX_PREDICATE_TREE_DEPTH: u32 = crate::parser::MAX_NESTING_DEPTH;
+
 fn predicate_expr(p: &mut Parser) {
     let m = p.start();
 
     additive_expr(p);
 
-    if p.at(T![KwNot]) {
-        p.bump();
+    // The platform reads `А = Б В (...)` as `(А = Б) В (...)` and `А = Н ЕСТЬ NULL` as
+    // `(А = Н) ЕСТЬ NULL` (8.3.27), so tails group to the left: each further tail takes
+    // what was completed so far as its left operand. Which tail may follow depends on the
+    // node just completed, see `at_predicate_tail`.
+    let mut done = predicate_tail(p, m);
+    while let Some((left, kind)) = done {
+        if !at_predicate_tail(p, kind) {
+            break;
+        }
+        p.check_iteration_limit();
+        if p.tree_path_is_too_deep(&left, MAX_PREDICATE_TREE_DEPTH) {
+            break;
+        }
+        let wrapper = left.precede(p);
+        done = predicate_tail(p, wrapper);
     }
+}
+
+/// Whether a tail that follows a predicate of kind `last` starts here, and
+/// `predicate_tail` is certain to complete it.
+///
+/// Measured on 8.3.27: comparisons and `[НЕ] В (...)` chain with each other without limit
+/// and may also follow `ПОДОБНО`; one `ЕСТЬ [НЕ] NULL` may follow such a chain;
+/// `[НЕ] МЕЖДУ` may follow any predicate but `МЕЖДУ` itself; after `ЕСТЬ NULL` or `ССЫЛКА`
+/// only `МЕЖДУ` is accepted, and after `МЕЖДУ` nothing. `ПОДОБНО` and `ССЫЛКА` never take
+/// a predicate as their left operand (it is a boolean), so they are not tails here and the
+/// query stays an error.
+fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
+    let chain_level = matches!(
+        last,
+        NodeKind::SdblComparisonExpr
+            | NodeKind::SdblInExpr
+            | NodeKind::SdblInHierarchyExpr
+            | NodeKind::SdblLikeExpr
+    );
+    let between_follows = last != NodeKind::SdblBetweenExpr
+        && (p.at_keyword("BETWEEN")
+            || p.at_keyword("МЕЖДУ")
+            || (p.at(T![KwNot])
+                && (p.nth_at_keyword(1, "BETWEEN") || p.nth_at_keyword(1, "МЕЖДУ"))));
+    if !chain_level {
+        return between_follows;
+    }
+    match p.current() {
+        Some(T![Eq] | T![Neq] | T![Lt] | T![Le] | T![Gt] | T![Ge]) => true,
+        // `В` in front of a dot is the alias of a source spelled with a reserved word.
+        Some(T![KwIn]) => !next_is_a_qualifying_dot(p),
+        Some(T![KwNot]) => p.nth(1) == Some(T![KwIn]) || between_follows,
+        _ => between_follows || p.at_keyword("IS") || p.at_keyword("ЕСТЬ"),
+    }
+}
+
+/// One predicate tail after its left operand; `None` when the marker was abandoned.
+fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKind)> {
+    let has_not = p.eat(T![KwNot]);
 
     if p.at(T![KwIn]) {
         p.bump();
@@ -645,8 +705,10 @@ fn predicate_expr(p: &mut Parser) {
             p.bump();
 
             if !p.expect(T![LParen]) {
-                m.complete(p, NodeKind::SdblInHierarchyExpr);
-                return;
+                return Some((
+                    m.complete(p, NodeKind::SdblInHierarchyExpr),
+                    NodeKind::SdblInHierarchyExpr,
+                ));
             }
             let mut checkpoint = p.error_checkpoint();
 
@@ -670,11 +732,10 @@ fn predicate_expr(p: &mut Parser) {
 
                 finish_parenthesized(p, checkpoint);
             });
-            m.complete(p, NodeKind::SdblInHierarchyExpr);
+            Some((m.complete(p, NodeKind::SdblInHierarchyExpr), NodeKind::SdblInHierarchyExpr))
         } else {
             if !p.expect(T![LParen]) {
-                m.complete(p, NodeKind::SdblInExpr);
-                return;
+                return Some((m.complete(p, NodeKind::SdblInExpr), NodeKind::SdblInExpr));
             }
             let mut checkpoint = p.error_checkpoint();
 
@@ -696,7 +757,7 @@ fn predicate_expr(p: &mut Parser) {
 
                 finish_parenthesized(p, checkpoint);
             });
-            m.complete(p, NodeKind::SdblInExpr);
+            Some((m.complete(p, NodeKind::SdblInExpr), NodeKind::SdblInExpr))
         }
     } else if p.at_keyword("IS") || p.at_keyword("ЕСТЬ") {
         p.bump();
@@ -705,27 +766,28 @@ fn predicate_expr(p: &mut Parser) {
             p.bump();
         }
 
-        if !p.at_keyword("NULL") {
-            m.abandon(p);
-            return;
+        if !p.eat_keyword("NULL") {
+            p.error_missing_word("ожидалось 'NULL' после 'ЕСТЬ' / 'IS'");
         }
-        p.bump();
 
-        m.complete(p, NodeKind::SdblIsNullExpr);
+        Some((m.complete(p, NodeKind::SdblIsNullExpr), NodeKind::SdblIsNullExpr))
     } else if p.at_keyword("BETWEEN") || p.at_keyword("МЕЖДУ") {
         p.bump();
 
+        let checkpoint = p.error_checkpoint();
         additive_expr(p);
 
         if !p.at(T![KwAnd]) {
-            m.complete(p, NodeKind::SdblBetweenExpr);
-            return;
+            if !p.has_error_here_since(checkpoint) {
+                p.error_missing_word("ожидалось 'И' / 'AND' в выражении BETWEEN");
+            }
+            return Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr));
         }
         p.bump();
 
         additive_expr(p);
 
-        m.complete(p, NodeKind::SdblBetweenExpr);
+        Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr))
     } else if p.at_keyword("LIKE") || p.at_keyword("ПОДОБНО") {
         p.bump();
 
@@ -736,7 +798,7 @@ fn predicate_expr(p: &mut Parser) {
             additive_expr(p);
         }
 
-        m.complete(p, NodeKind::SdblLikeExpr);
+        Some((m.complete(p, NodeKind::SdblLikeExpr), NodeKind::SdblLikeExpr))
     } else if p.at_keyword("REFS") || p.at_keyword("ССЫЛКА") {
         p.bump();
 
@@ -754,6 +816,8 @@ fn predicate_expr(p: &mut Parser) {
                     // it is a fragment, is worse than not reporting it here.
                     if at_property_name(p) {
                         report_missing_name(p, "ожидалось имя объекта после '.'");
+                    } else {
+                        p.fail_attempt();
                     }
                     break;
                 }
@@ -766,21 +830,40 @@ fn predicate_expr(p: &mut Parser) {
             report_missing_name(p, "ожидалось имя таблицы после 'ССЫЛКА' / 'REFS'");
         }
 
-        m.complete(p, NodeKind::SdblRefsExpr);
+        Some((m.complete(p, NodeKind::SdblRefsExpr), NodeKind::SdblRefsExpr))
     } else if matches!(
         p.current(),
         Some(T![Eq]) | Some(T![Neq]) | Some(T![Lt]) | Some(T![Le]) | Some(T![Gt]) | Some(T![Ge])
     ) {
+        if has_not {
+            report_missing_predicate(p);
+        }
         p.bump();
         additive_expr(p);
-        m.complete(p, NodeKind::SdblComparisonExpr);
+        Some((m.complete(p, NodeKind::SdblComparisonExpr), NodeKind::SdblComparisonExpr))
     } else {
+        if has_not {
+            report_missing_predicate(p);
+        }
         m.abandon(p);
+        None
     }
+}
+
+/// `НЕ` stands here only before `В`, `МЕЖДУ` and `ПОДОБНО`. `НЕ ЕСТЬ` and `НЕ ССЫЛКА` are not
+/// among the documented forms, but no operator is missing there.
+fn report_missing_predicate(p: &mut Parser) {
+    p.error_missing_word(
+        "ожидалось 'В' / 'IN', 'МЕЖДУ' / 'BETWEEN' или 'ПОДОБНО' / 'LIKE' после 'НЕ' / 'NOT'",
+    );
 }
 
 fn is_cast_function(p: &Parser) -> bool {
     p.at_keyword("CAST") || p.at_keyword("ВЫРАЗИТЬ")
+}
+
+fn report_missing_cast_type(p: &mut Parser) {
+    p.error_missing_word("ожидалось 'КАК' / 'AS' и тип в 'ВЫРАЗИТЬ' / 'CAST'");
 }
 
 fn parse_cast_type(p: &mut Parser) {
@@ -917,6 +1000,18 @@ fn column_or_function(p: &mut Parser) {
                         p.bump();
                         parse_cast_type(p);
                     } else {
+                        // Without a `)` ahead the call itself is unfinished, and that is
+                        // reported at this same place.
+                        if is_cast && !p.has_error_here_since(checkpoint) && p.closing_paren_ahead()
+                        {
+                            report_missing_cast_type(p);
+                            // A stray comma before `КАК` is the same fault, not an argument.
+                            if p.at(T![Comma])
+                                && (p.nth_at_keyword(1, "AS") || p.nth_at_keyword(1, "КАК"))
+                            {
+                                recover_to_delimiter(p, false, at_closing_paren);
+                            }
+                        }
                         if !p.at(T![Comma]) && !p.at(T![RParen]) {
                             recover_expression_tail(p, checkpoint);
                         }
@@ -953,6 +1048,8 @@ fn column_or_function(p: &mut Parser) {
                         recover_expression_tail(p, checkpoint);
                     }
                 }
+            } else if is_cast {
+                report_missing_cast_type(p);
             }
 
             finish_parenthesized(p, checkpoint);
@@ -978,57 +1075,4 @@ fn inline_table_fields(p: &mut Parser) {
     });
 
     m.complete(p, NodeKind::SdblInlineTableFields);
-}
-
-fn case_expr(p: &mut Parser) {
-    let m = p.start();
-
-    p.bump();
-
-    let is_searched_case = p.at_keyword("WHEN") || p.at_keyword("КОГДА");
-
-    if !is_searched_case {
-        expression(p);
-    }
-
-    let mut has_when = false;
-    while p.at_keyword("WHEN") || p.at_keyword("КОГДА") {
-        has_when = true;
-        when_clause(p);
-    }
-
-    if !has_when {
-        p.error_custom("в выражении CASE отсутствует 'КОГДА' / 'WHEN'");
-    }
-
-    if p.at_keyword("ELSE") || p.at_keyword("ИНАЧЕ") {
-        p.bump();
-        expression(p);
-    }
-
-    if !p.at_keyword("END") && !p.at_keyword("КОНЕЦ") {
-        p.error_custom("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
-    } else {
-        p.bump();
-    }
-
-    m.complete(p, NodeKind::SdblCaseExpr);
-}
-
-fn when_clause(p: &mut Parser) {
-    let m = p.start();
-
-    p.bump();
-
-    expression(p);
-
-    if !p.at_keyword("THEN") && !p.at_keyword("ТОГДА") {
-        m.complete(p, NodeKind::SdblWhenClause);
-        return;
-    }
-    p.bump();
-
-    expression(p);
-
-    m.complete(p, NodeKind::SdblWhenClause);
 }

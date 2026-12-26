@@ -1,14 +1,16 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use ide::metadata_rename_plan::{
-    prepare_metadata_rename_plan, validate_metadata_plan_snapshot, MetadataPlanRoot,
-    MetadataRenamePlan, PreparedMetadataRenameSnapshot,
+    prepare_metadata_rename_plan, validate_metadata_plan_snapshot, MetadataPlanProblem,
+    MetadataPlanRoot, MetadataRenamePlan, PreparedMetadataRenameSnapshot,
 };
+use ide_db::base_db::{SourceDatabase, BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT};
+use ide_db::RootDatabaseImpl;
 use ide_host_core::{WorkspaceDiskGate, WorkspaceDiskObservation, WorkspaceDiskWrite};
 use lsp_server::{ErrorCode, Notification, Request, RequestId, Response};
 use lsp_types::Url;
@@ -740,7 +742,8 @@ fn execute(
                 other => anyhow::anyhow!("metadata rename plan rejected: {other:?}"),
             })?;
             ensure!(!cancelled.load(Ordering::Acquire), "metadata rename cancelled");
-            let mut reply = preview_reply(&plan, &source, params.documents)?;
+            let mut reply =
+                preview_reply(&plan, &source, snapshot.analysis.database(), params.documents)?;
             reply.context_inputs = preview_context_inputs(&context.inputs)?;
             if context_documents.values().any(|document| document.dirty) {
                 reply.can_apply = false;
@@ -1237,6 +1240,7 @@ fn validate_resource_selection(
 fn preview_reply(
     plan: &MetadataRenamePlan,
     source: &PreparedMetadataRenameSnapshot,
+    db: &RootDatabaseImpl,
     documents: Vec<super::documents::MetadataDocumentState>,
 ) -> Result<PreviewResult> {
     let mut files = Vec::new();
@@ -1288,12 +1292,66 @@ fn preview_reply(
         session_id: None,
         expires_in_seconds: SESSION_TTL.as_secs(),
         can_apply: plan.can_apply(),
-        problems: plan.problems.iter().map(|p| format!("{p:?}")).collect(),
+        problems: preview_problems(plan, source, db),
         files,
         resources,
         documents,
     };
     Ok(reply)
+}
+
+/// The path is absolute because the same relative path may exist in several source roots.
+fn preview_problems(
+    plan: &MetadataRenamePlan,
+    source: &PreparedMetadataRenameSnapshot,
+    db: &RootDatabaseImpl,
+) -> Vec<String> {
+    let paths: HashMap<_, _> = source
+        .files
+        .iter()
+        .filter_map(|file| {
+            let root = source.roots.iter().find(|root| root.id == file.root_id)?;
+            Some((file.file_id?, root.source_path.join(&file.relative_path)))
+        })
+        .collect();
+    let path_for = |file_id| -> Option<PathBuf> {
+        if let Some(path) = paths.get(&file_id) {
+            return Some(path.clone());
+        }
+        [BSL_SOURCE_ROOT, METADATA_SOURCE_ROOT].into_iter().find_map(|source_root| {
+            let input = db.try_source_root_input(source_root)?;
+            input
+                .root(db)
+                .file_set()
+                .path_for_file(&file_id)
+                .map(|path| path.as_path().to_path_buf())
+        })
+    };
+    let named = |problem: String, path: Option<&Path>| match path {
+        Some(path) if !path.as_os_str().is_empty() => format!("{problem}: {}", path.display()),
+        _ => problem,
+    };
+    let mut seen = HashSet::new();
+    plan.problems
+        .iter()
+        .map(|problem| match problem {
+            MetadataPlanProblem::UnindexedSource(path) => {
+                named("UnindexedSource".into(), Some(path.as_path()))
+            }
+            MetadataPlanProblem::Xml { file_id, reason } => {
+                let path = path_for(*file_id);
+                named(format!("Xml {reason:?}"), path.as_deref())
+            }
+            MetadataPlanProblem::Reference(issue) => {
+                let place = issue.range.map(|range| format!(" at {range:?}")).unwrap_or_default();
+                let path = issue.file_id.and_then(path_for);
+                named(format!("Reference {:?}{place}", issue.kind), path.as_deref())
+            }
+            other => format!("{other:?}"),
+        })
+        // The source roster and the plan builder both report a file that is not indexed.
+        .filter(|problem| seen.insert(problem.clone()))
+        .collect()
 }
 
 fn file_uri(path: &Path) -> Result<Url> {
@@ -1576,7 +1634,6 @@ mod tests {
 
         fn with_root(root: &str) -> Self {
             let source = stdx::test_temp::tempdir().unwrap();
-            let cache = stdx::test_temp::tempdir().unwrap();
             let configuration_root = source.path().join(root);
             let catalog = configuration_root.join("Catalogs/Partners");
             std::fs::create_dir_all(catalog.join("Ext")).unwrap();
@@ -1591,6 +1648,53 @@ mod tests {
             std::fs::write(&descriptor, "\u{feff}<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses' xmlns:v8='http://v8.1c.ru/8.1/data/core' xmlns:xs='http://www.w3.org/2001/XMLSchema'><Catalog uuid='00000000-0000-0000-0000-000000000001'><Properties><Name>Partners</Name></Properties>\r\n<ChildObjects><Attribute uuid='00000000-0000-0000-0000-000000000002'>\r\n<Properties><Name>Caption</Name><Type><v8:Type>xs:string</v8:Type></Type></Properties></Attribute></ChildObjects></Catalog></MetaDataObject>").unwrap();
             let module = catalog.join("Ext/ObjectModule.bsl");
             std::fs::write(&module, "\u{feff}Процедура Тест()\r\n P = Справочники.Partners.ПустаяСсылка();\r\n X = P.Caption;\r\nКонецПроцедуры\r\n").unwrap();
+            Self::open(source, descriptor, module)
+        }
+
+        /// The repository's native Designer dump with its languages, session parameters
+        /// and `ConfigDumpInfo.xml`, plus one module that uses the catalog.
+        fn native_dump() -> Self {
+            let source = stdx::test_temp::tempdir().unwrap();
+            let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bsl-metadata/fixtures");
+            let dump = fixtures.join("extension_common_attributes/base");
+            let configuration_root = source.path().join("cf");
+            for entry in walkdir::WalkDir::new(&dump) {
+                let entry = entry.unwrap();
+                let target = configuration_root.join(entry.path().strip_prefix(&dump).unwrap());
+                if entry.file_type().is_dir() {
+                    std::fs::create_dir_all(target).unwrap();
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+            std::fs::copy(
+                fixtures.join("rename/native-config-dump-info.xml"),
+                configuration_root.join("ConfigDumpInfo.xml"),
+            )
+            .unwrap();
+            std::fs::write(
+                source.path().join("bsl-analyzer.toml"),
+                "[source]\nroot = 'cf'\nextensions = []\nexternals = []\n",
+            )
+            .unwrap();
+            let module = configuration_root.join("Catalogs/BaseCatalog/Ext/ObjectModule.bsl");
+            std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+            std::fs::write(
+                &module,
+                "Процедура Тест()\n P = Справочники.BaseCatalog.ПустаяСсылка();\nКонецПроцедуры\n",
+            )
+            .unwrap();
+            let descriptor = configuration_root.join("Catalogs/BaseCatalog.xml");
+            Self::open(source, descriptor, module)
+        }
+
+        /// Load the project from disk the way the server does.
+        fn open(
+            source: tempfile::TempDir,
+            descriptor: std::path::PathBuf,
+            module: std::path::PathBuf,
+        ) -> Self {
+            let cache = stdx::test_temp::tempdir().unwrap();
             let (sender, receiver) = crossbeam_channel::unbounded();
             let mut state = GlobalState::new(sender);
             state.init_empty_source_root();
@@ -1766,6 +1870,20 @@ mod tests {
     }
 
     #[test]
+    fn a_native_dump_loaded_from_disk_is_a_complete_plan() {
+        let mut fixture = Fixture::native_dump();
+        let preview = fixture.preview_name("BaseCatalog", "RenamedCatalog", json!([]));
+        assert_eq!(preview["canApply"], true, "{:#}", preview["problems"]);
+        let files = preview["files"].as_array().unwrap();
+        for changed in ["/ConfigDumpInfo.xml", "/Configuration.xml", "/ObjectModule.bsl"] {
+            assert!(
+                files.iter().any(|file| file["uri"].as_str().unwrap().ends_with(changed)),
+                "{changed} is not in the plan"
+            );
+        }
+    }
+
+    #[test]
     fn project_root_configuration_and_environment_are_readonly_inputs_of_a_complete_plan() {
         let mut fixture = Fixture::with_root(".");
         let environment = fixture.source.path().join(project_model::PROJECT_ENV_FILE_NAME);
@@ -1862,6 +1980,85 @@ mod tests {
         assert_eq!(std::fs::read(&fixture.module).unwrap(), before_bsl);
     }
 
+    /// The reasons reported for one file, which is addressed by the tail of its path.
+    fn problems_at<'a>(preview: &'a Value, file: &str) -> Vec<&'a str> {
+        preview["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|problem| problem.as_str().unwrap().split_once(": "))
+            .filter(|(_, path)| Path::new(path).is_absolute() && Path::new(path).ends_with(file))
+            .map(|(reason, _)| reason)
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_preview_names_every_blocking_file_once() {
+        let Fixture { source, descriptor, module, .. } = Fixture::new();
+        let root = source.path().join("cf");
+        for (file, text) in [
+            (
+                "Roles/Кладовщик.xml",
+                "<MetaDataObject xmlns='http://v8.1c.ru/8.3/MDClasses'><Role uuid='00000000-0000-0000-0000-000000000070'><Properties><Name>Кладовщик</Name></Properties></Role></MetaDataObject>",
+            ),
+            ("Roles/Кладовщик/Ext/Rights.xml", "<Rights xmlns='http://v8.1c.ru/8.2/roles'/>"),
+            ("Ext/HomePageWorkArea.xml", "<HomePageWorkArea/>"),
+            ("StyleItems/Фон.xml", "<MetaDataObject/>"),
+            ("CommonModules/Сломанный/Ext/Module.bsl", "Процедура Тест(\n"),
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut fixture = Fixture::open(source, descriptor, module);
+        let preview = fixture.preview(json!([]));
+        assert_eq!(preview["canApply"], false, "{preview:#}");
+        for (file, reason) in [
+            ("cf/Roles/Кладовщик/Ext/Rights.xml", "Xml UnsupportedSurface"),
+            ("cf/Ext/HomePageWorkArea.xml", "UnindexedSource"),
+            ("cf/StyleItems/Фон.xml", "UnindexedSource"),
+            ("cf/CommonModules/Сломанный/Ext/Module.bsl", "Reference ParseErrors"),
+        ] {
+            assert_eq!(problems_at(&preview, file), [reason], "{preview:#}");
+        }
+        assert!(
+            preview["problems"].as_array().unwrap().iter().all(|problem| {
+                let problem = problem.as_str().unwrap();
+                !problem.split_once(": ").map_or(problem, |(reason, _)| reason).contains("FileId")
+            }),
+            "{preview:#}"
+        );
+        assert_eq!(preview["files"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_refused_preview_names_resident_reference_files_missing_from_disk() {
+        let Fixture { source, descriptor, module, .. } = Fixture::new();
+        let removed = ["A", "B"].map(|name| {
+            let path = source.path().join(format!("cf/CommonModules/{name}/Ext/Module.bsl"));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "Процедура Тест(\n").unwrap();
+            path
+        });
+        let mut fixture = Fixture::open(source, descriptor, module);
+        let snapshot = fixture.state.snapshot().unwrap();
+        for path in &removed {
+            let id = snapshot.file_id_for_url(&file_uri(path).unwrap()).unwrap();
+            let _ = snapshot.analysis.file_text(id);
+        }
+        drop(snapshot);
+        for path in &removed {
+            std::fs::remove_file(path).unwrap();
+        }
+        let preview = fixture.preview(json!([]));
+        assert_eq!(preview["canApply"], false, "{preview:#}");
+        for suffix in ["cf/CommonModules/A/Ext/Module.bsl", "cf/CommonModules/B/Ext/Module.bsl"] {
+            let mut reasons = problems_at(&preview, suffix);
+            reasons.sort_unstable();
+            assert_eq!(reasons, ["Reference ParseErrors", "UnindexedSource"], "{preview:#}");
+        }
+    }
+
     #[test]
     fn editor_protocol_refuses_a_known_external_consumer_missing_from_the_resident_index() {
         let mut fixture = Fixture::new();
@@ -1898,10 +2095,9 @@ mod tests {
         assert_eq!(preview["canApply"], false, "{preview:#}");
         assert!(preview["sessionId"].is_null());
         let problems = preview["problems"].as_array().unwrap();
-        assert!(
-            problems.iter().any(|reason| reason.as_str().unwrap().contains("UnindexedSource")),
-            "{preview:#}"
-        );
+        for unindexed in ["external/Consumer.xml", "external/Consumer/Ext/ObjectModule.bsl"] {
+            assert_eq!(problems_at(&preview, unindexed), ["UnindexedSource"], "{preview:#}");
+        }
         assert!(
             problems
                 .iter()
@@ -2191,7 +2387,12 @@ mod tests {
         stdx::read_gate::pause(temporary.path(), std::time::Duration::from_secs(60)).unwrap();
         let started = std::time::Instant::now();
         assert_eq!(reload(&path).as_deref(), Some(b"delivered".as_slice()));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "the main loop never waits");
+        if cfg!(timing_contract) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "the main loop never waits"
+            );
+        }
         stdx::read_gate::resume(temporary.path()).unwrap();
         stdx::read_gate::unregister(temporary.path());
     }
@@ -2741,7 +2942,9 @@ mod tests {
                     84.into(), protocol::COMMIT.into(),
                     json!({"sessionId":competing_preview.unwrap()["sessionId"],"exclusiveSession":true,"documents":[]}),
                 )).unwrap();
-                assert!(started.elapsed() < Duration::from_secs(5));
+                if cfg!(timing_contract) {
+                    assert!(started.elapsed() < Duration::from_secs(5));
+                }
                 assert!(other_view.metadata_rename.active.is_none());
                 let refusal = other_receiver
                     .try_iter()

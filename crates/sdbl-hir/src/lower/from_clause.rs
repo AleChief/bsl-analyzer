@@ -5,7 +5,7 @@ use crate::standard_fields::{
     register_table_of_path, virtual_table_parameters, ParameterSlot, VirtualTableType,
 };
 use crate::SdblType;
-use bsl_metadata::{is_standard_attribute_name, MdoType};
+use bsl_metadata::{is_standard_attribute_for, MdoType};
 use rustc_hash::FxHashSet;
 use stdx::case::{eq_case_folded, eq_ignore_case, CaseExt};
 use syntax::ast::AstNode;
@@ -204,6 +204,7 @@ impl LoweringContext<'_> {
                         owner_kind: *mdo_type,
                         owner_name: name.clone(),
                         members: Vec::new(),
+                        is_expression_object_ref: false,
                     },
                 );
             }
@@ -220,6 +221,7 @@ impl LoweringContext<'_> {
                                 kind: "TabularSection".into(),
                                 name: parts[2].to_string(),
                             }],
+                            is_expression_object_ref: false,
                         },
                     );
                 }
@@ -620,12 +622,21 @@ impl LoweringContext<'_> {
         );
 
         if is_register {
-            let resolved = self.build_register_resolved(
-                mdo_type,
-                object_name,
-                &full_name_for_logging,
-                register_table,
-            );
+            let resolved = if self.resolver.is_some() {
+                self.build_register_resolved(
+                    mdo_type,
+                    object_name,
+                    &full_name_for_logging,
+                    register_table,
+                )
+            } else {
+                Some(ResolvedTable::Metadata {
+                    mdo_type,
+                    name: object_name.clone(),
+                    fields: Vec::new(),
+                    field_model_complete: false,
+                })
+            };
             return (Some(mdo_type), resolved);
         }
 
@@ -1163,8 +1174,11 @@ impl LoweringContext<'_> {
 
                     for attribute in &obj.attributes {
                         let ty = self.resolve_attribute_type(&attribute.attr_type);
-                        let is_standard = is_standard_attribute_name(&attribute.name)
-                            || attribute.name_en.as_deref().is_some_and(is_standard_attribute_name);
+                        let is_standard = is_standard_attribute_for(mdo_type, &attribute.name)
+                            || attribute
+                                .name_en
+                                .as_deref()
+                                .is_some_and(|en| is_standard_attribute_for(mdo_type, en));
                         fields.push(FieldDef::new_with_names(
                             attribute.name.clone(),
                             attribute.name_en.clone(),
@@ -1943,7 +1957,7 @@ fn is_recorder_field(operand: &syntax::SyntaxNode) -> bool {
 
 /// Descends through the nodes the tree wraps every operand in — one per precedence level, and
 /// parentheses — while they hold a single child and no operator of their own.
-fn unwrap_operand(node: &syntax::SyntaxNode) -> syntax::SyntaxNode {
+pub(super) fn unwrap_operand(node: &syntax::SyntaxNode) -> syntax::SyntaxNode {
     use syntax::SyntaxKind;
 
     let mut node = node.clone();

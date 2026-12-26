@@ -1,10 +1,7 @@
 use std::hash::{Hash, Hasher};
 
 use bsl_metadata::MdoType;
-use bsl_platform::{
-    platform_method_query, prefixed_method_query, MethodLookupInput, PlatformMethod,
-    PrefixedMethodLookupInput,
-};
+use bsl_platform::{prefixed_method_query, PlatformMethod, PrefixedMethodLookupInput};
 use bsl_types::builders::Builders;
 use bsl_types::intern::TypeKernelDb;
 use bsl_types::kind::{MetadataKind, TypeId, TypeKind};
@@ -17,7 +14,8 @@ use crate::method_lookup::{
     build_tabular_section_method_info, platform_type_key_id, to_method_info, MethodInfo,
 };
 use crate::platform_manager_lookup::{
-    build_resolution, metadata_kind_to_prefix_and_mdo, object_kind_to_parent_mdo,
+    build_any_metadata_ref_resolution, build_resolution, metadata_kind_to_prefix_and_mdo,
+    object_kind_to_parent_mdo,
 };
 
 #[derive(Debug, Clone)]
@@ -128,7 +126,9 @@ fn resolve_method_inner(
             }
         }
         let mut result = chosen?;
-        result.return_ty = kernel_db.union(returns);
+        let unknown = kernel_db.unknown();
+        result.return_ty =
+            if returns.contains(&unknown) { unknown } else { kernel_db.union(returns) };
         result.candidates = CallCandidateSet::merge_by_id(kernel_db, signatures).ok()?;
         result.env = env;
         return Some(result);
@@ -161,6 +161,25 @@ fn resolve_method_inner(
             &Name::new(facet.name.as_str()),
             method_name,
         ),
+        TypeKind::AnyMetadataRef { mdo_type } => {
+            let ref_kind = MetadataKind::ref_kind_for(*mdo_type)?;
+            let (prefix, parent_mdo) = metadata_kind_to_prefix_and_mdo(ref_kind)?;
+            let method = lookup_prefixed(salsa_db, prefix, method_name.as_str())?;
+            let resolution = build_any_metadata_ref_resolution(kernel_db, method, parent_mdo);
+            Some(ResolvedPlatformMethod {
+                handle: PlatformMethodHandle {
+                    method_id: method.id,
+                    origin: PlatformMethodOrigin::Prefixed {
+                        prefix: SmolStr::from(prefix),
+                        mdo_type: parent_mdo,
+                        mdo_name: Name::new(""),
+                    },
+                },
+                return_ty: resolution.return_ty,
+                candidates: resolution.candidates,
+                env: resolution.env,
+            })
+        }
         _ => {
             let key = platform_type_key_id(kernel_db, receiver)?;
             let method = lookup_scalar(salsa_db, &key, method_name.as_str())?;
@@ -262,12 +281,13 @@ fn resolve_metadata_ref(
 }
 
 fn lookup_scalar<'db>(
-    db: &'db dyn salsa::Database,
+    _db: &'db dyn salsa::Database,
     type_name: &str,
     method_name: &str,
 ) -> Option<&'db PlatformMethod> {
-    let input = MethodLookupInput::new(db, type_name.to_string(), method_name.to_string());
-    platform_method_query(db, input)
+    // Platform method metadata lives in a static read-only map; direct lookup avoids
+    // String allocations, Salsa interning, and LRU lock contention per method call.
+    bsl_platform::PlatformDataInner::instance().get_method(type_name, method_name)
 }
 
 fn lookup_prefixed<'db>(
@@ -502,5 +522,18 @@ mod tests {
         let info = res.into_method_info();
         assert_eq!(info.return_ty, return_ty);
         assert_eq!(info.candidates, candidates);
+    }
+
+    #[test]
+    fn union_with_nameless_catalog_ref_keeps_unknown_return() {
+        let salsa_db = db();
+        let k = InMemoryDb::new();
+        let recv = k.union(vec![
+            k.metadata_ref(MetadataKind::CatalogRef, "Валюты".to_string(), &RootConfigCtx),
+            k.any_metadata_ref(MdoType::Catalog),
+        ]);
+        let r = resolve_for_test(&salsa_db, &k, recv, &Name::new("ПолучитьОбъект"))
+            .expect("ПолучитьОбъект must resolve on CatalogRef union");
+        assert_eq!(r.return_ty, k.unknown());
     }
 }

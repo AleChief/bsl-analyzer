@@ -5,6 +5,7 @@ use smallvec::smallvec;
 #[macro_use]
 pub(crate) mod input;
 mod block_words;
+pub(crate) mod recovery;
 pub mod token_set;
 mod torn_if;
 
@@ -41,11 +42,26 @@ const MAX_CHAIN_DEPTH: u32 = 5_000;
 
 const TOO_DEEP_MESSAGE: &str = "слишком глубокая вложенность";
 
+/// How the postfix chain that began a statement ended.
+#[derive(Clone, Copy)]
+pub(crate) struct StatementChain {
+    pub(crate) end: usize,
+    pub(crate) ends_in_call: bool,
+    pub(crate) before_eq: bool,
+}
+
 pub struct Parser<'a> {
     input: Input<'a>,
     /// Позиция среди ЗНАЧИМЫХ токенов, а не среди лексем.
     pos: usize,
+    /// Where the input ends for the rules: nearer than it really does while
+    /// [`Parser::attempt`] reads a part of it.
+    end: usize,
     events: Vec<Event>,
+    /// What is being read may still be taken back by [`Parser::attempt`].
+    attempting: bool,
+    /// Set by [`Parser::fail_attempt`] when a rule recovers without an error event.
+    attempt_failed: bool,
     iteration_count: usize,
     nesting_depth: u32,
     /// The deepest level at which a rule asked to descend, past the bound or
@@ -67,16 +83,40 @@ pub struct Parser<'a> {
     conditionals: std::cell::OnceCell<Vec<torn_if::Conditional>>,
     closers_ahead: std::cell::OnceCell<Vec<Option<bool>>>,
     /// The torn conditional groups whose branch is being read: where the
-    /// branch ends and where the group closes.
-    open_torn_ifs: Vec<(usize, usize)>,
+    /// branch ends, where the group closes, and whether skipping the group
+    /// (when it has no `#Иначе`) leaves an enclosing expression unterminated.
+    open_torn_ifs: Vec<(usize, usize, bool)>,
+    /// Where the statement being read began, and how the postfix chain begun
+    /// there ended: its last position, whether it ended in a call, and whether
+    /// `=` followed it.
+    statement_chain: Option<(usize, Option<StatementChain>)>,
+    /// Whether the immediately preceding live statement ended in an expression
+    /// (or `Возврат`) without `;`, so a following preprocessor boundary may
+    /// have torn that expression.
+    unterminated_expr: bool,
+    /// Significant-token position where an expression torn by an extension
+    /// block or an unterminated `#Если` directive may continue.
+    torn_tail_pos: Option<usize>,
+    /// Where [`Parser::error_missing_word`] last reported.
+    missing_word_pos: Option<usize>,
+    /// `open_group_count()` at each open SDBL `CASE … END` expression.
+    open_cases: Vec<u32>,
+    /// Whether the immediately enclosing `CASE` is reading a `WHEN` condition (expecting `THEN`).
+    case_outer_expects_then: bool,
+    /// Lazily built O(1) lookup table for SDBL `CASE` recovery scans.
+    sdbl_case_scan: std::cell::OnceCell<Vec<recovery::CaseScan>>,
 }
 
 impl<'a> Parser<'a> {
     pub fn new(tokens: &'a [Token]) -> Self {
+        let input = Input::new(tokens);
         Self {
-            input: Input::new(tokens),
+            end: input.len(),
+            input,
             pos: 0,
             events: Vec::new(),
+            attempting: false,
+            attempt_failed: false,
             iteration_count: 0,
             nesting_depth: 0,
             deepest_nesting: 0,
@@ -94,6 +134,13 @@ impl<'a> Parser<'a> {
             conditionals: std::cell::OnceCell::new(),
             closers_ahead: std::cell::OnceCell::new(),
             open_torn_ifs: Vec::new(),
+            statement_chain: None,
+            unterminated_expr: false,
+            torn_tail_pos: None,
+            missing_word_pos: None,
+            open_cases: Vec::new(),
+            case_outer_expects_then: false,
+            sdbl_case_scan: std::cell::OnceCell::new(),
         }
     }
 
@@ -107,7 +154,12 @@ impl<'a> Parser<'a> {
 
     /// Вид `n`-го значимого токена, считая от текущего.
     pub fn nth(&self, n: usize) -> Option<Sig> {
-        self.input.kind(self.pos + n)
+        let pos = self.pos + n;
+        if pos < self.end {
+            self.input.kind(pos)
+        } else {
+            None
+        }
     }
 
     pub fn at(&self, kind: Sig) -> bool {
@@ -140,9 +192,13 @@ impl<'a> Parser<'a> {
     }
 
     pub fn at_keyword(&self, text: &str) -> bool {
-        self.input.token(self.pos).is_some_and(|t| {
-            t.kind == TokenKind::Ident && stdx::case::eq_ignore_case(&t.text, text)
-        })
+        self.at(T![Ident]) && stdx::case::eq_ignore_case(self.current_text(), text)
+    }
+
+    /// Like [`Parser::at_keyword`] for the `n`-th significant token from the current one.
+    pub fn nth_at_keyword(&self, n: usize, text: &str) -> bool {
+        self.nth(n) == Some(T![Ident])
+            && stdx::case::eq_ignore_case(self.input.text(self.pos + n), text)
     }
 
     /// Значимых токенов больше не осталось.
@@ -150,7 +206,7 @@ impl<'a> Parser<'a> {
     /// Хвост промежутков за последним словом сюда не входит: грамматике там
     /// делать нечего, а до дерева его доводит сток.
     pub fn at_end(&self) -> bool {
-        self.pos >= self.input.len()
+        self.pos >= self.end
     }
 
     pub fn eat(&mut self, kind: Sig) -> bool {
@@ -174,11 +230,12 @@ impl<'a> Parser<'a> {
 
     /// Maintains the open-group count as tokens go by.
     ///
-    /// Kept here because `bump` is the only way a token is consumed and the
-    /// position never rewinds, so this is the one place that sees every
-    /// token exactly once. Counting it anywhere else means counting it twice
-    /// or rescanning, and rescanning a growing prefix on every decision is
-    /// quadratic on a long malformed input.
+    /// Kept here because `bump` is the only way a token is consumed and
+    /// [`Parser::attempt`], the only way back, takes the counts back with it,
+    /// so this is the one place that sees every token exactly once. Counting
+    /// it anywhere else means counting it twice or rescanning, and rescanning
+    /// a growing prefix on every decision is quadratic on a long malformed
+    /// input.
     ///
     /// The two kinds are counted apart so that a closer of one kind cannot
     /// cancel an opener of the other. Parens inside a brace region are not
@@ -444,7 +501,7 @@ impl<'a> Parser<'a> {
     /// Whether the directive here ends the branch being read of a torn group.
     pub(crate) fn at_torn_if_end(&self) -> bool {
         matches!(self.current(), Some(T![PreElsIf] | T![PreElse] | T![PreEndIf]))
-            && self.open_torn_ifs.iter().any(|&(end, _)| end == self.pos)
+            && self.open_torn_ifs.iter().any(|&(end, _, _)| end == self.pos)
     }
 
     /// The group whose `#Если` stands here.
@@ -456,17 +513,24 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Starts reading the branch of a torn group: it ends at `end`, and the
-    /// group closes at `close`.
-    pub(crate) fn open_torn_if(&mut self, end: usize, close: usize) {
-        self.open_torn_ifs.push((end, close));
+    /// Starts reading the branch of a torn group: it ends at `end`, the group
+    /// closes at `close`, and `skip_leaves_unterminated` records whether a
+    /// path that skips the group leaves an outer expression open.
+    pub(crate) fn open_torn_if(
+        &mut self,
+        end: usize,
+        close: usize,
+        skip_leaves_unterminated: bool,
+    ) {
+        self.open_torn_ifs.push((end, close, skip_leaves_unterminated));
     }
 
     /// Stops reading the branch that ends here and returns where its group
-    /// closes.
-    pub(crate) fn close_torn_if(&mut self) -> Option<usize> {
-        let index = self.open_torn_ifs.iter().position(|&(end, _)| end == self.pos)?;
-        Some(self.open_torn_ifs.remove(index).1)
+    /// closes and whether skipping the group leaves an outer expression open.
+    pub(crate) fn close_torn_if(&mut self) -> Option<(usize, bool)> {
+        let index = self.open_torn_ifs.iter().position(|&(end, _, _)| end == self.pos)?;
+        let (_, close, skip_leaves_unterminated) = self.open_torn_ifs.remove(index);
+        Some((close, skip_leaves_unterminated))
     }
 
     /// Where a look-ahead resumes past the torn-group part starting `n`
@@ -492,13 +556,58 @@ impl<'a> Parser<'a> {
                 };
                 Some(resume - self.pos)
             }
-            T![PreElsIf] | T![PreElse] | T![PreEndIf] => self
-                .open_torn_ifs
-                .iter()
-                .chain(pending.iter())
-                .find(|&&(end, _)| end == at)
-                .map(|&(_, close)| close + 1 - self.pos),
+            T![PreElsIf] | T![PreElse] | T![PreEndIf] => {
+                if let Some(index) = pending.iter().position(|&(end, _)| end == at) {
+                    let (_, close) = pending.remove(index);
+                    Some(close + 1 - self.pos)
+                } else {
+                    self.open_torn_ifs
+                        .iter()
+                        .find(|&&(end, _, _)| end == at)
+                        .map(|&(_, close, _)| close + 1 - self.pos)
+                }
+            }
             _ => None,
+        }
+    }
+
+    /// Skips a contiguous run of inline preprocessor/extension directives
+    /// starting `n` tokens ahead (`#Если` torn branches, `#Вставка`/`#КонецВставки`,
+    /// `#Удаление..#КонецУдаления`). Returns `None` if an unclosed `#Удаление`
+    /// reaches EOF.
+    pub(crate) fn skip_inline_directives_at(
+        &self,
+        mut n: usize,
+        open: &mut u32,
+        pending: &mut Vec<(usize, usize)>,
+    ) -> Option<usize> {
+        loop {
+            if let Some(resume) = self.torn_if_skip(n, pending) {
+                n = resume;
+                continue;
+            }
+            match self.nth(n) {
+                Some(T![PreInsert]) => {
+                    *open += 1;
+                    n += 1;
+                }
+                Some(T![PreEndInsert]) if *open > 0 => {
+                    *open -= 1;
+                    n += 1;
+                }
+                Some(T![PreDelete]) => loop {
+                    n += 1;
+                    match self.nth(n) {
+                        Some(T![PreEndDelete]) => {
+                            n += 1;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => return None,
+                    }
+                },
+                _ => return Some(n),
+            }
         }
     }
 
@@ -776,10 +885,91 @@ impl<'a> Parser<'a> {
         self.events.len()
     }
 
+    /// Начинает следить за постфиксной цепочкой, которая начнётся здесь.
+    pub(crate) fn watch_statement_chain(&mut self) {
+        self.statement_chain = Some((self.pos, None));
+    }
+
+    /// Запоминает, чем кончилась цепочка, начатая на `start`, если за ней следят.
+    pub(crate) fn note_chain_end(&mut self, start: usize, ends_in_call: bool, before_eq: bool) {
+        let chain = StatementChain { end: self.pos, ends_in_call, before_eq };
+        if let Some((watched, end)) = &mut self.statement_chain {
+            if *watched == start {
+                *end = Some(chain);
+            }
+        }
+    }
+
+    /// Чем кончилась цепочка, за которой следили, и перестаёт за ней следить.
+    pub(crate) fn take_statement_chain(&mut self) -> Option<StatementChain> {
+        self.statement_chain.take().and_then(|(_, end)| end)
+    }
+
+    /// Фиксирует, оставил ли только что разобранный оператор незавершённое
+    /// выражение без `;`.
+    pub(crate) fn set_unterminated_expr(&mut self, value: bool) {
+        self.unterminated_expr = value;
+    }
+
+    /// Закончился ли предшествующий живой оператор незавершённым выражением без `;`.
+    pub(crate) fn unterminated_expr(&self) -> bool {
+        self.unterminated_expr
+    }
+
+    /// Помечает текущую позицию как возможное продолжение выражения,
+    /// разорванного блоком расширения или незавершённой веткой `#Если`.
+    pub(crate) fn mark_torn_tail_pos(&mut self) {
+        self.torn_tail_pos = Some(self.pos);
+    }
+
+    /// Находится ли парсер в точке продолжения разорванного директивой выражения.
+    pub(crate) fn at_torn_tail(&self) -> bool {
+        self.torn_tail_pos == Some(self.pos)
+    }
+
+    /// После последней ошибки не прочитано ни одного токена:
+    /// - после ошибки восстановления (`Event::Error`, например `?, 1, 2)`) текущий
+    ///   фрагмент остаётся хвостом сломанной конструкции;
+    /// - после целого отклонённого оператора (`Event::ErrorWithSpan`, как `А.Б`)
+    ///   его продолжает только знак операции (`+`/`-`), но не отдельный оператор (`2;`).
+    pub(crate) fn continues_reported_statement(&self, is_sign: bool) -> bool {
+        match self.events.iter().rev().find(|event| {
+            matches!(event, Event::Token { .. } | Event::Error(_) | Event::ErrorWithSpan { .. })
+        }) {
+            Some(Event::Error(_)) => true,
+            Some(Event::ErrorWithSpan { .. }) => is_sign,
+            _ => false,
+        }
+    }
+
     pub(crate) fn has_error_since(&self, checkpoint: usize) -> bool {
         self.events[checkpoint..]
             .iter()
             .any(|event| matches!(event, Event::Error(_) | Event::ErrorWithSpan { .. }))
+    }
+
+    /// Reports a mandatory word missing here. What stands in its place may belong to no rule;
+    /// a skip that starts here covers the same fault and adds no error of its own.
+    pub(crate) fn error_missing_word(&mut self, msg: &'static str) {
+        self.missing_word_pos = Some(self.pos);
+        self.error_custom_no_bump(msg);
+    }
+
+    pub(crate) fn missing_word_reported_here(&self) -> bool {
+        self.missing_word_pos == Some(self.pos)
+    }
+
+    /// Whatever is skipped from here on still belongs to the fault reported before it.
+    pub(crate) fn missing_word_goes_on(&mut self) {
+        self.missing_word_pos = Some(self.pos);
+    }
+
+    /// Answers `question` as if the cursor stood `n` tokens further.
+    pub(crate) fn ahead<R>(&mut self, n: usize, question: impl FnOnce(&Self) -> R) -> R {
+        self.pos += n;
+        let answer = question(self);
+        self.pos -= n;
+        answer
     }
 
     /// Подчёркивает уже открытый маркером участок и называет причину.
@@ -798,7 +988,7 @@ impl<'a> Parser<'a> {
 
     fn emit_error_at_marker(&mut self, m: Marker, err: ParseError) {
         debug_assert!(err.recovery() == RecoveryKind::RecoverySpan);
-        self.events.push(Event::ErrorWithSpan { start_token: m.start_token_pos, err });
+        self.push_error(Event::ErrorWithSpan { start_token: m.start_token_pos, err });
         m.complete(self, NodeKind::Error);
     }
 
@@ -859,7 +1049,7 @@ impl<'a> Parser<'a> {
     /// would hand that closer to the enclosing `#Если` and end it early: every
     /// method after the spot would fall outside a region it lies inside. Left
     /// for the statement rules, the opener pairs with its own closer.
-    fn at_statement_separator(&self) -> bool {
+    pub(crate) fn at_statement_separator(&self) -> bool {
         self.at(T![Semicolon])
             || self.at(T![PreIf])
             || self.at_declared_boundary()
@@ -877,20 +1067,29 @@ impl<'a> Parser<'a> {
         self.at_grammar_boundary.is_some_and(|at_boundary| at_boundary(self))
     }
 
+    /// The first complaint settles an attempt, so the rules have no reason to
+    /// read the rest of its text.
+    fn push_error(&mut self, error: Event) {
+        self.events.push(error);
+        if self.attempting {
+            self.pos = self.end;
+        }
+    }
+
     fn emit_error(&mut self, err: ParseError) {
         debug_assert!(matches!(err.recovery(), RecoveryKind::BumpToken | RecoveryKind::Custom));
         let m = self.start();
         if !self.at_end() {
             self.bump();
         }
-        self.events.push(Event::Error(err));
+        self.push_error(Event::Error(err));
         m.complete(self, NodeKind::Error);
     }
 
     fn emit_missing(&mut self, err: ParseError) {
         debug_assert!(err.recovery() == RecoveryKind::MissingToken);
         let m = self.start();
-        self.events.push(Event::Error(err));
+        self.push_error(Event::Error(err));
         m.complete(self, NodeKind::Error);
     }
 
@@ -908,6 +1107,65 @@ impl<'a> Parser<'a> {
         self.nesting_depth += 1;
         rule(self);
         self.nesting_depth -= 1;
+    }
+
+    /// Ends the enclosing [`Parser::attempt`] as failed without emitting a
+    /// parse error outside an attempt.
+    ///
+    /// Used where a rule recovers silently so incomplete fragments stay quiet
+    /// at top level, yet an attempt must not accept the truncated construct as
+    /// whole.
+    pub(crate) fn fail_attempt(&mut self) {
+        if self.attempting {
+            self.attempt_failed = true;
+            self.pos = self.end;
+        }
+    }
+
+    /// Runs `rule` over the next `len` tokens as if nothing followed them, and
+    /// keeps what it read only if it took them all and reported nothing.
+    /// Otherwise the parser stands where it stood and the attempt leaves no
+    /// trace.
+    ///
+    /// For text that may hold a construct but does not promise one, where a
+    /// complaint about the construct would be false. What follows is hidden
+    /// because recovery looks for its landing place as far as it can see, and
+    /// each of many failed attempts would look through the rest of the text.
+    /// The rule must not cross the BSL preprocessor, whose bookkeeping is not
+    /// taken back.
+    pub(crate) fn attempt(&mut self, len: usize, rule: impl FnOnce(&mut Self)) -> bool {
+        let pos = self.pos;
+        let checkpoint = self.error_checkpoint();
+        let groups = (self.paren_depth, self.brace_depth);
+        let deepest_nesting = self.deepest_nesting;
+        let missing_word_pos = self.missing_word_pos;
+        let open_cases_len = self.open_cases.len();
+        let case_outer_expects_then = self.case_outer_expects_then;
+        let innermost_open = self.open_nodes.last().copied();
+
+        let outer_end = std::mem::replace(&mut self.end, pos + len);
+        let within_another = std::mem::replace(&mut self.attempting, true);
+        let outer_failed = std::mem::replace(&mut self.attempt_failed, false);
+        rule(self);
+        let took_all = self.at_end();
+        let failed = std::mem::replace(&mut self.attempt_failed, outer_failed);
+        self.attempting = within_another;
+        self.end = outer_end;
+        if took_all && !failed && !self.has_error_since(checkpoint) {
+            return true;
+        }
+
+        self.pos = pos;
+        self.events.truncate(checkpoint);
+        (self.paren_depth, self.brace_depth) = groups;
+        self.deepest_nesting = deepest_nesting;
+        self.missing_word_pos = missing_word_pos;
+        self.open_cases.truncate(open_cases_len);
+        self.case_outer_expects_then = case_outer_expects_then;
+        if let (Some(open), Some(before)) = (self.open_nodes.last_mut(), innermost_open) {
+            *open = before;
+        }
+        false
     }
 
     /// The deepest level at which [`Parser::nested`] was asked to descend.
@@ -964,6 +1222,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
+        self.unterminated_expr = false;
         self.error_custom_at_marker(m, TOO_DEEP_MESSAGE);
     }
 
@@ -994,6 +1253,18 @@ impl<'a> Parser<'a> {
     pub fn chain_is_too_deep(&mut self) -> bool {
         let depth = self.open_nodes.last().map_or(0, |&(_, depth)| depth);
         if depth < MAX_CHAIN_DEPTH {
+            return false;
+        }
+        self.skip_too_deep();
+        true
+    }
+
+    /// Whether wrapping `left` in one more node would push the CST path through it
+    /// past `max_depth`, counting both open ancestors above `left` and the height
+    /// already completed inside `left`.
+    pub(crate) fn tree_path_is_too_deep(&mut self, left: &CompletedMarker, max_depth: u32) -> bool {
+        let path_depth = left.depth.saturating_add(self.open_nodes.len() as u32);
+        if path_depth < max_depth {
             return false;
         }
         self.skip_too_deep();
@@ -1269,5 +1540,76 @@ mod closing_paren_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    use super::Parser;
+    use crate::event::NodeKind;
+
+    /// Takes one token more in a deeper group and a deeper node, whatever it is.
+    fn dig(p: &mut Parser) {
+        let outer = p.start();
+        p.nested(|p| {
+            let inner = p.start();
+            p.bump();
+            inner.complete(p, NodeKind::SdblParameter);
+        });
+        outer.complete(p, NodeKind::SdblTableRef);
+    }
+
+    /// Everything a query rule can move, as the rules after the attempt see it.
+    fn state(p: &Parser) -> impl PartialEq + std::fmt::Debug {
+        let read = (p.pos, p.end, p.events.len(), p.attempting, p.attempt_failed);
+        (read, p.open_group_count(), p.deepest_nesting, p.open_nodes.clone())
+    }
+
+    #[test]
+    fn only_a_silent_attempt_that_took_everything_moves_the_parser() {
+        let tokens = crate::sdbl_token_converter::convert_sdbl_tokens(&lexer::sdbl::tokenize_sdbl(
+            "( А ( Б",
+        ));
+        let mut p = Parser::new(&tokens);
+        let m = p.start();
+        p.bump();
+        let before = state(&p);
+
+        let unfinished = p.attempt(3, |p| {
+            p.nested(|p| p.nested(dig));
+            p.nested(dig);
+        });
+        assert!(!unfinished);
+        assert_eq!(state(&p), before);
+
+        let complained = p.attempt(3, |p| {
+            p.nested(dig);
+            p.error_custom_no_bump("жалоба");
+            assert!(p.at_end(), "the rest is not read once the attempt is lost");
+        });
+        assert!(!complained);
+        assert_eq!(state(&p), before);
+
+        let rejected_silently = p.attempt(3, |p| {
+            p.nested(dig);
+            p.fail_attempt();
+            assert!(p.at_end(), "the rest is not read once the attempt is lost");
+        });
+        assert!(!rejected_silently);
+        assert_eq!(state(&p), before);
+
+        // A lost attempt inside another costs the outer one nothing.
+        let accepted = p.attempt(2, |p| {
+            assert!(!p.attempt(1, |p| p.error_custom_no_bump("жалоба")));
+            assert!(!p.attempt(1, |p| p.fail_attempt()));
+            assert!(p.attempting);
+            dig(p);
+            dig(p);
+            assert_eq!((p.current(), p.at_end()), (None, true), "what follows is hidden");
+        });
+        assert!(accepted);
+        assert_eq!((p.pos, p.open_group_count(), p.attempting), (3, 2, false));
+        assert!(!p.has_error_since(0));
+        m.complete(&mut p, NodeKind::SdblQuery);
     }
 }

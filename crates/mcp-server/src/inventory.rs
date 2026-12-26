@@ -310,6 +310,9 @@ const WAITS: &[(&str, &str, &str, Waiting)] = &[
     // The digest lock serializes starting a cache with its removal; the holder finishes
     // its rename/removal and releases, so this lock wait is bounded by the holder.
     ("cache.rs", "acquire_digest_lock", "thread::sleep", Waiting::Bounded),
+    // Transient `Configuration.xml` vanish grace poll for callers without an `OwnerStop`,
+    // bounded in the source by `SCOPE_MISMATCH_GRACE_TOTAL` (350ms).
+    ("project.rs", "verify_project_with_grace", "thread::sleep", Waiting::Bounded),
     // Reaps a launched backend child until the backend leaves on its own lifetime.
     ("broker/proxy.rs", "detach_reaper", ".wait(", Waiting::OwnProtocol),
     ("broker/transport.rs", "observed", ".recv(", Waiting::OwnProtocol),
@@ -572,7 +575,9 @@ fn the_test_only_modules_are_the_ones_the_parent_gates() {
             "tools/diagnostics/occurrence_identity_tests.rs",
             "tools/epf_module_check/tests.rs",
             "tools/metadata/source_cards/characteristic_type_tests.rs",
+            "tools/metadata/source_cards/common_module_tests.rs",
             "tools/metadata/source_cards/subsystem_contract_tests.rs",
+            "tools/metadata/source_cards/unicode_name_case_tests.rs",
             "tools/query/execution_tests.rs",
             "tools/search/cancel_tests.rs",
             "tools/search/test_support.rs",

@@ -60,6 +60,10 @@ pub trait EmbeddingGenerator {
 
     fn dimension(&self) -> usize;
 
+    fn resolve_dimension(&self) -> Result<usize, SearchError> {
+        Ok(self.dimension())
+    }
+
     fn batch_ranges(
         &self,
         texts: &[&str],
@@ -153,6 +157,11 @@ pub trait EmbeddingStore {
         embeddings: &[(String, Vec<f32>)],
     ) -> Result<BaselineEmbeddingStats, SearchError>;
 
+    /// Read the baseline's recorded embedding identity `(model_id, dimension)`, if claimed.
+    fn read_embedding_identity(&self) -> Result<Option<(String, usize)>, SearchError> {
+        Ok(None)
+    }
+
     /// Pin or validate this baseline's embedding identity (model + dimension).
     /// The first semantic publish records it; later publishes must match, so a
     /// shared baseline can never mix vectors from different models. Default no-op
@@ -195,6 +204,18 @@ pub trait BaselineLexicalSearch {
         collection: Option<&str>,
         limit: usize,
     ) -> Result<Vec<LexicalHit>, SearchError>;
+
+    /// Path-scoped definition lookup on one snapshot for dotted `Module.Method` queries,
+    /// avoiding truncation by unrelated modules sharing the same method name.
+    fn find_code_definitions_baseline(
+        &self,
+        snapshot_id: &str,
+        symbol_name: &str,
+        _path_segment: &str,
+        limit: usize,
+    ) -> Result<Vec<LexicalHit>, SearchError> {
+        self.lexical_search_baseline(snapshot_id, symbol_name, Some("code"), limit)
+    }
 }
 
 pub trait BaselineSemanticSearch {

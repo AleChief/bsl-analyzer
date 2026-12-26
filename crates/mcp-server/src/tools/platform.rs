@@ -2,7 +2,7 @@ use crate::tools::response::{serialized_bytes, structured_with_text, truncate_te
 use bsl_platform::PlatformDataInner;
 use rmcp::model::CallToolResult;
 use rmcp::ErrorData as McpError;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -972,6 +972,7 @@ fn syntax_help_result(
     item: SyntaxHelpItem,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
+    let refusal = CardRefusal::new(&item);
     let mut body = serde_json::to_value(SyntaxHelpResponse::Card {
         schema_version: SyntaxHelpSchemaVersion::V2,
         item,
@@ -988,8 +989,8 @@ fn syntax_help_result(
     body["text_truncated"] = json!(text_truncated);
     let budget_exhausted = fit_card_to_budget(&mut body, max_output_tokens, text.len());
     body["budget_exhausted"] = json!(budget_exhausted);
-    if text.len() + serialized_bytes(&body) > max_output_tokens.saturating_mul(4) {
-        text.clear();
+    let ceiling = max_output_tokens.saturating_mul(4);
+    if text.len() + serialized_bytes(&body) > ceiling {
         body = serde_json::to_value(SyntaxHelpResponse::BudgetExhausted {
             schema_version: SyntaxHelpSchemaVersion::V2,
             status: SyntaxHelpBudgetStatus::BudgetExhausted,
@@ -997,8 +998,183 @@ fn syntax_help_result(
             budget_hint: "increase max_output_tokens or request one exact reference_id".to_owned(),
         })
         .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        text = refusal.text(ceiling.saturating_sub(serialized_bytes(&body)));
     }
     Ok(structured_with_text(text, body))
+}
+
+/// What the text says when the card does not fit the budget. An empty text reads as
+/// "there is no such help", so it names what was found and the call that fits.
+struct CardRefusal {
+    message: String,
+    /// A shorter refusal that still names the entity when `message` does not fit.
+    short_message: Option<String>,
+    /// The types whose cards were asked for at once, by the names `type_name` accepts.
+    owners: Vec<String>,
+}
+
+impl CardRefusal {
+    /// The one text that ignores the budget: when neither the full nor the short refusal fits,
+    /// there is nothing shorter to say.
+    const FLOOR: &str = "Повысьте max_output_tokens";
+
+    fn new(item: &SyntaxHelpItem) -> Self {
+        const RAISE: &str = "не помещается в max_output_tokens. Повысьте бюджет";
+        let whole = |title: String| Self {
+            message: format!("Карточка {title} {RAISE}.\n"),
+            short_message: None,
+            owners: Vec::new(),
+        };
+        match item {
+            SyntaxHelpItem::Method { matches } => match matches.as_slice() {
+                [method] => whole(callable_title(method)),
+                methods => {
+                    let Some(name) = shared_name(methods) else {
+                        return whole(methods.first().map(callable_title).unwrap_or_default());
+                    };
+                    let mut seen = FxHashSet::default();
+                    let mut owners = Vec::new();
+                    for method in methods {
+                        if let Some(owner) = owner_lookup_name(method, name) {
+                            if seen.insert(owner.clone()) {
+                                owners.push(owner);
+                            }
+                        }
+                    }
+                    if owners.len() <= 1 {
+                        return whole(
+                            methods.first().map(callable_title).unwrap_or_else(|| name.to_owned()),
+                        );
+                    }
+                    Self {
+                        message: format!(
+                            "Метод {name} найден у нескольких типов ({}), в бюджет не помещается. \
+                             Уточните: name=\"{name}\", type_name=\"ИмяТипа\".\n",
+                            owners.len()
+                        ),
+                        short_message: Some(format!("Метод {name} {RAISE}.\n")),
+                        owners,
+                    }
+                }
+            },
+            SyntaxHelpItem::Type { name, english_name, methods, .. } => {
+                let platform = PlatformDataInner::instance();
+                let (lookup, has_methods) =
+                    if !english_name.is_empty() && platform.is_ambiguous_type_name(name) {
+                        // shortcut: #1199 — type_card populates methods via ambiguous item.name;
+                        // replace with `!methods.is_empty()` once type_card queries by english_name.
+                        (
+                            display_type_name(english_name),
+                            !platform.get_type_methods(english_name).is_empty(),
+                        )
+                    } else {
+                        (display_type_name(name), !methods.is_empty())
+                    };
+                if !has_methods {
+                    return whole(lookup);
+                }
+                Self {
+                    message: format!(
+                        "Карточка {lookup} {RAISE} или запросите один метод: name=\"ИмяМетода\", \
+                         type_name=\"{lookup}\".\n"
+                    ),
+                    short_message: Some(format!("Карточка {lookup} {RAISE}.\n")),
+                    owners: Vec::new(),
+                }
+            }
+            SyntaxHelpItem::Constructor { constructor } => {
+                let created = constructor.owner_type.as_deref().unwrap_or_default();
+                whole(format!("конструктора {}", display_type_name(created)))
+            }
+            SyntaxHelpItem::GlobalFunction { function } => whole(callable_title(function)),
+            SyntaxHelpItem::Keyword { name, .. } => whole(name.clone()),
+            SyntaxHelpItem::Property { name, owner_type, .. } => {
+                whole(member_title(owner_type.as_deref(), name))
+            }
+        }
+    }
+
+    fn text(&self, budget_bytes: usize) -> String {
+        if self.message.len() > budget_bytes {
+            return self
+                .short_message
+                .as_deref()
+                .filter(|short| short.len() <= budget_bytes)
+                .unwrap_or(Self::FLOOR)
+                .to_owned();
+        }
+        let mut text = self.message.clone();
+        let listing = self.owners.iter().fold(String::new(), |mut listing, owner| {
+            let _ = writeln!(listing, "- {owner}");
+            listing
+        });
+        if text.len() + listing.len() <= budget_bytes {
+            text.push_str(&listing);
+            return text;
+        }
+        let total = self.owners.len();
+        let mut shown = 0;
+        let mut fitting = None;
+        for owner in &self.owners {
+            let _ = writeln!(text, "- {owner}");
+            shown += 1;
+            let note = format!("-- показаны типы: {shown} из {total}; повысьте бюджет --\n");
+            if text.len() + note.len() > budget_bytes {
+                break;
+            }
+            fitting = Some((text.len(), note));
+        }
+        match fitting {
+            Some((end, note)) => {
+                text.truncate(end);
+                text.push_str(&note);
+                text
+            }
+            None => self.message.clone(),
+        }
+    }
+}
+
+/// The name that opens every one of the methods found together, matching the
+/// case-insensitive RU/EN lookup rule of `syntax_help_card` (`Get` is `Получить`
+/// on most types and `Выбрать` on a few).
+fn shared_name(methods: &[SyntaxCallable]) -> Option<&str> {
+    let first = methods.first()?;
+    let matches_all = |candidate: &str| {
+        let folded = candidate.to_lowercase();
+        methods.iter().all(|method| {
+            method.name.to_lowercase() == folded
+                || method
+                    .english_name
+                    .as_deref()
+                    .is_some_and(|english| english.to_lowercase() == folded)
+        })
+    };
+    if matches_all(&first.name) {
+        return Some(&first.name);
+    }
+    first.english_name.as_deref().filter(|english| matches_all(english))
+}
+
+fn callable_title(callable: &SyntaxCallable) -> String {
+    member_title(callable.owner_type.as_deref(), &callable.name)
+}
+
+fn member_title(owner: Option<&str>, name: &str) -> String {
+    owner.map_or_else(|| name.to_owned(), |owner| format!("{owner}.{name}"))
+}
+
+/// The owner by its Russian name where the catalog has one: the catalog keys methods by the
+/// English name, while the code the answer is for is mostly written in Russian.
+fn owner_lookup_name(method: &SyntaxCallable, lookup_method: &str) -> Option<String> {
+    let owner = method.owner_type.as_deref()?;
+    let platform = PlatformDataInner::instance();
+    let named = platform.get_type(owner);
+    let russian = named.map(|named| &named.name).filter(|name| {
+        let found = platform.get_method(name, lookup_method);
+        found.is_some_and(|found| display_type_name(&found.type_name) == owner)
+    });
+    Some(russian.map_or_else(|| owner.to_owned(), |name| display_type_name(name)))
 }
 
 fn syntax_help_not_found(
@@ -1109,6 +1285,10 @@ fn syntax_help_card(
         ));
     }
 
+    if let Some(pt) = platform.get_type(name) {
+        return Ok(type_card(platform, pt));
+    }
+
     let types = platform.all_types();
     let name_lower = name.to_lowercase();
     if let Some(pt) = types.iter().find(|t| {
@@ -1131,12 +1311,12 @@ fn syntax_help_card(
             let _ = writeln!(out, "Найден у нескольких типов:\n");
         }
         for m in &matches {
-            let _ = writeln!(
-                out,
-                "## {}.{} / {}.{}\n",
-                m.type_name, m.name, m.type_name, m.english_name
-            );
-            format_method_signature(&mut out, &m.name, &m.parameters, m.return_type.as_deref());
+            let owner = display_type_name(&m.type_name);
+            let (m_name, m_en) = bsl_platform::method_display_names(m);
+            let m_name = display_type_name(&m_name);
+            let m_en = display_type_name(&m_en);
+            let _ = writeln!(out, "## {owner}.{m_name} / {owner}.{m_en}\n");
+            format_method_signature(&mut out, &m_name, &m.parameters, m.return_type.as_deref());
             if let Some(docs) = platform.get_method_docs(m.id) {
                 format_docs(&mut out, &docs);
             }
@@ -1171,6 +1351,20 @@ fn syntax_help_card(
         return Ok(property_card(platform, property));
     }
 
+    if let Some((owner, member)) = name.rsplit_once('.') {
+        let (owner, member) = (owner.trim(), member.trim());
+        // Accept `Type.Member` and single-dot template instances like `CatalogManager.<Name>.Member`,
+        // but never drop extra intermediate segments of an unrelated dotted path.
+        let owner_has_valid_shape = platform.get_type(owner).is_some()
+            || (owner.split('.').count() <= 2
+                && owner.split('.').all(|seg| !seg.trim().is_empty()));
+        if owner_has_valid_shape && !owner.is_empty() && !member.is_empty() {
+            if let Ok(found) = search_member_of_type(platform, owner, member) {
+                return Ok(found);
+            }
+        }
+    }
+
     Err(McpError::invalid_params(
         format!(
             "'{name}' не найдено среди типов, методов, свойств, глобальных функций и ключевых \
@@ -1187,8 +1381,8 @@ fn type_card(
     (
         format_type_info(platform, item),
         SyntaxHelpItem::Type {
-            name: item.name.to_string(),
-            english_name: item.english_name.to_string(),
+            name: display_type_name(&item.name),
+            english_name: display_type_name(&item.english_name),
             min_version: item.min_version.as_ref().map(ToString::to_string),
             contexts: context_names(item.context),
             iterable_element_types: item
@@ -1391,7 +1585,7 @@ fn method_card(
 /// A pattern owner as a reader writes it: the catalog keeps the placeholder
 /// HTML-escaped (`AccountingRegisterRecordSet.&lt;Accounting register name&gt;`).
 fn display_type_name(type_name: &str) -> String {
-    type_name.replace("&lt;", "<").replace("&gt;", ">")
+    type_name.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
 }
 
 fn constructor_card(
@@ -1399,8 +1593,9 @@ fn constructor_card(
     constructor: &bsl_platform::PlatformConstructor,
 ) -> (String, SyntaxHelpItem) {
     let callable = callable_from_constructor(platform, constructor);
-    let mut out = format!("# Конструктор: Новый {}\n\n", constructor.type_name);
-    format_constructor_signature(&mut out, &constructor.type_name, &constructor.parameters);
+    let owner = display_type_name(&constructor.type_name);
+    let mut out = format!("# Конструктор: Новый {owner}\n\n");
+    format_constructor_signature(&mut out, &owner, &constructor.parameters);
     if let Some(docs) = platform.get_constructor_docs(constructor.id) {
         format_doc_body(
             &mut out,
@@ -1468,12 +1663,13 @@ fn callable_from_constructor(
     platform: &PlatformDataInner,
     constructor: &bsl_platform::PlatformConstructor,
 ) -> SyntaxCallable {
+    let owner = display_type_name(&constructor.type_name);
     SyntaxCallable {
         name: "Новый".to_owned(),
         english_name: Some("New".to_owned()),
-        owner_type: Some(constructor.type_name.to_string()),
+        owner_type: Some(owner.clone()),
         variant_name: constructor.variant_name.as_ref().map(ToString::to_string),
-        return_type: Some(constructor.type_name.to_string()),
+        return_type: Some(owner),
         parameters: constructor.parameters.iter().map(parameter).collect(),
         variants: Vec::new(),
         min_version: constructor.min_version.as_ref().map(ToString::to_string),
@@ -1575,7 +1771,9 @@ fn format_global_function(
 }
 
 fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformType) -> String {
-    let mut out = format!("# {} / {}\n\n", pt.name, pt.english_name);
+    let display_ru = display_type_name(&pt.name);
+    let display_en = display_type_name(&pt.english_name);
+    let mut out = format!("# {display_ru} / {display_en}\n\n");
 
     format_constructors(&mut out, platform, &pt.name);
 
@@ -1594,7 +1792,7 @@ fn format_type_info(platform: &PlatformDataInner, pt: &bsl_platform::PlatformTyp
             let ret = m.return_type.as_deref().unwrap_or("—");
             let _ = writeln!(out, "| {} | {} | {ret} |", m.name, m.english_name);
         }
-        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{}\")` для подробной справки.", pt.name);
+        let _ = writeln!(out, "\nИспользуйте `bsl_syntax_help(name=\"ИмяМетода\", type_name=\"{display_ru}\")` для подробной справки.");
     }
 
     out
@@ -2245,6 +2443,330 @@ mod tests {
         assert!(pair_bytes(&result) <= 600 * 4 + 1024, "{} bytes", pair_bytes(&result));
     }
 
+    fn budget_exhausted_envelope() -> Value {
+        json!({
+            "schema_version": "2",
+            "status": "budget_exhausted",
+            "budget_exhausted": true,
+            "budget_hint": "increase max_output_tokens or request one exact reference_id",
+        })
+    }
+
+    fn listed_types(text: &str) -> Vec<&str> {
+        text.lines().filter_map(|line| line.strip_prefix("- ")).collect()
+    }
+
+    /// A method many types share has more cards than the default budget holds. The answer has
+    /// to name those types, and the call it suggests has to open that very method on every one
+    /// of them: otherwise it would send the caller from one dead end to another.
+    #[test]
+    fn a_method_of_many_types_over_the_budget_names_types_that_open_its_card() {
+        let platform = PlatformDataInner::instance();
+        for name in ["Добавить", "Вставить", "Количество", "Add", "Insert", "Count", "Get"]
+        {
+            let result = bsl_syntax_help(name, None, 6000).unwrap();
+            let text = extract_text(&result);
+
+            assert_eq!(structured(&result), &budget_exhausted_envelope(), "{name}");
+            assert!(pair_bytes(&result) <= 6000 * 4, "{name}: {} bytes", pair_bytes(&result));
+            let (suggested, _) = text
+                .split_once("name=\"")
+                .and_then(|(_, tail)| tail.split_once("\", type_name="))
+                .unwrap_or_else(|| panic!("{name}: no call to follow in {text}"));
+
+            let mut owners: Vec<_> = platform
+                .all_methods()
+                .iter()
+                .filter(|method| method.name == name || method.english_name == name)
+                .map(|method| display_type_name(&method.type_name))
+                .collect();
+            let mut opened: Vec<_> = listed_types(text)
+                .into_iter()
+                .map(|listed| {
+                    let (_, item) = syntax_help_card(suggested, Some(listed))
+                        .unwrap_or_else(|error| panic!("{listed}.{suggested}: {}", error.message));
+                    let SyntaxHelpItem::Method { matches } = item else {
+                        panic!("{listed}.{suggested} is not a method");
+                    };
+                    matches[0].owner_type.clone().unwrap()
+                })
+                .collect();
+            owners.sort();
+            opened.sort();
+            assert_eq!(opened, owners, "{name}");
+            assert!(listed_types(text).contains(&"Массив"), "{name}: {text}");
+        }
+        let result = bsl_syntax_help("Добавить", None, 6000).unwrap();
+        assert!(listed_types(extract_text(&result))
+            .contains(&"РегистрНакопленияНаборЗаписей.<Имя регистра накопления>"));
+    }
+
+    /// The control for the listing above: one type's card fits and is served as before.
+    #[test]
+    fn a_method_of_a_named_type_is_served_whole_under_the_same_budget() {
+        let result = bsl_syntax_help("Добавить", Some("Массив"), 6000).unwrap();
+
+        assert!(extract_text(&result).starts_with("# Array.Добавить / Array.Add\n"));
+        assert_eq!(structured(&result)["kind"], "method");
+        assert_eq!(structured(&result)["budget_exhausted"], false);
+    }
+
+    #[test]
+    fn a_list_of_types_cut_by_the_budget_says_how_many_are_missing() {
+        let whole = bsl_syntax_help("Добавить", None, 6000).unwrap();
+        let total = listed_types(extract_text(&whole)).len();
+
+        let result = bsl_syntax_help("Добавить", None, 300).unwrap();
+        let text = extract_text(&result);
+        let shown = listed_types(text);
+
+        assert!(pair_bytes(&result) <= 300 * 4, "{} bytes", pair_bytes(&result));
+        assert!(!shown.is_empty() && shown.len() < total, "{text}");
+        assert_eq!(shown, listed_types(extract_text(&whole))[..shown.len()]);
+        assert!(
+            text.ends_with(&format!(
+                "-- показаны типы: {} из {total}; повысьте бюджет --\n",
+                shown.len()
+            )),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_budget_too_small_for_any_type_still_says_how_to_ask_for_one() {
+        let methods = PlatformDataInner::instance().all_methods();
+        let total = methods.iter().filter(|method| method.name == "Добавить").count();
+
+        let result = bsl_syntax_help("Добавить", None, 90).unwrap();
+
+        assert!(pair_bytes(&result) <= 90 * 4, "{} bytes", pair_bytes(&result));
+        assert_eq!(
+            extract_text(&result),
+            format!(
+                "Метод Добавить найден у нескольких типов ({total}), в бюджет не помещается. \
+                 Уточните: name=\"Добавить\", type_name=\"ИмяТипа\".\n"
+            )
+        );
+    }
+
+    /// The text and the envelope share the ceiling, down to the size of the smallest answer
+    /// there is; below it the answer stays that one instead of losing its text.
+    #[test]
+    fn no_budget_empties_the_text_or_lets_the_pair_over_the_ceiling() {
+        let platform = PlatformDataInner::instance();
+        let id = |name: &str, kind| {
+            let listing = list_platform(Some(kind), Some(name), usize::MAX).unwrap();
+            let items = structured(&listing)["items"].as_array().unwrap().clone();
+            let item = items.iter().find(|item| item["name"] == name).unwrap();
+            item["reference_id"].as_str().unwrap().to_owned()
+        };
+        let method = id("Добавить", PlatformReferenceKind::Method);
+        let array = id("Массив", PlatformReferenceKind::Type);
+        assert!(platform.get_method("Массив", "Добавить").is_some());
+
+        let floor = CardRefusal::FLOOR.len() + serialized_bytes(&budget_exhausted_envelope());
+        let around_the_floor = floor / 4 - 2..=floor / 4 + 12;
+        for budget in around_the_floor.chain([0, 1, 20, 80, 120, 200, 400, 3000, 5999, 6000]) {
+            for (label, result) in [
+                ("Добавить", bsl_syntax_help("Добавить", None, budget)),
+                ("Insert", bsl_syntax_help("Insert", None, budget)),
+                ("Массив.Добавить", bsl_syntax_help("Добавить", Some("Массив"), budget)),
+                ("Массив", bsl_syntax_help("Массив", None, budget)),
+                ("Сообщить", bsl_syntax_help("Сообщить", None, budget)),
+                ("Если", bsl_syntax_help("Если", None, budget)),
+                ("Справочники", bsl_syntax_help("Справочники", None, budget)),
+                ("method id", bsl_syntax_help_by_reference_id(&method, budget)),
+                ("type id", bsl_syntax_help_by_reference_id(&array, budget)),
+            ] {
+                let result = result.unwrap();
+                let text = extract_text(&result);
+                assert!(!text.trim().is_empty(), "{label}, budget {budget}");
+                assert!(
+                    pair_bytes(&result) <= (budget * 4).max(floor),
+                    "{label}, budget {budget}: {} bytes",
+                    pair_bytes(&result)
+                );
+            }
+        }
+    }
+
+    /// Both sides of the smallest budget that holds an answer: under it every request gets one
+    /// constant phrase and the same 185 bytes, from it on not a byte goes over.
+    #[test]
+    fn the_smallest_answer_goes_over_the_budget_only_below_47_tokens() {
+        const SMALLEST_BUDGET: usize = 47;
+        const SMALLEST_ANSWER: usize = 185;
+
+        for budget in 0..=SMALLEST_BUDGET + 13 {
+            for (name, owner) in [
+                ("Добавить", None),
+                ("Insert", None),
+                ("Добавить", Some("Массив")),
+                ("Массив", None),
+                ("Сообщить", None),
+            ] {
+                let result = bsl_syntax_help(name, owner, budget).unwrap();
+                let bytes = pair_bytes(&result);
+                assert_eq!(structured(&result), &budget_exhausted_envelope(), "{name}, {budget}");
+                assert_eq!(structured(&result)["budget_exhausted"], true);
+                if budget < SMALLEST_BUDGET {
+                    assert_eq!(extract_text(&result), "Повысьте max_output_tokens");
+                    assert_eq!(bytes, SMALLEST_ANSWER, "{name}, budget {budget}");
+                    assert!(bytes > budget * 4, "{name}, budget {budget}");
+                } else {
+                    assert!(bytes <= budget * 4, "{name}, budget {budget}: {bytes} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_card_over_the_budget_is_named_in_the_text() {
+        let listing =
+            list_platform(Some(PlatformReferenceKind::Constructor), Some("Массив"), usize::MAX)
+                .unwrap();
+        let constructors = structured(&listing)["items"].as_array().unwrap();
+        let constructor = constructors.iter().find(|item| item["owner"] == "Массив").unwrap();
+        let constructor = constructor["reference_id"].as_str().unwrap();
+
+        for (title, result) in [
+            ("Array.Добавить", bsl_syntax_help("Добавить", Some("Массив"), 100)),
+            ("Сообщить", bsl_syntax_help("Сообщить", None, 100)),
+            ("Если", bsl_syntax_help("Если", None, 100)),
+            ("Global context.Справочники", bsl_syntax_help("Справочники", None, 80)),
+            ("конструктора Array", bsl_syntax_help_by_reference_id(constructor, 100)),
+            ("ВидДвиженияНакопления", bsl_syntax_help("ВидДвиженияНакопления", None, 100)),
+        ] {
+            let result = result.unwrap();
+            assert_eq!(structured(&result), &budget_exhausted_envelope(), "{title}");
+            assert_eq!(
+                extract_text(&result),
+                format!("Карточка {title} не помещается в max_output_tokens. Повысьте бюджет.\n")
+            );
+        }
+        for (name, shown) in [
+            ("Массив", "Массив"),
+            (
+                "РегистрНакопленияНаборЗаписей.&lt;Имя регистра накопления&gt;",
+                "РегистрНакопленияНаборЗаписей.<Имя регистра накопления>",
+            ),
+        ] {
+            assert_eq!(
+                extract_text(&bsl_syntax_help(name, None, 140).unwrap()),
+                format!(
+                    "Карточка {shown} не помещается в max_output_tokens. Повысьте бюджет или \
+                     запросите один метод: name=\"ИмяМетода\", type_name=\"{shown}\".\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn homonym_type_refusal_keeps_unambiguous_english_owner() {
+        for owner in ["Controls", "FormItems"] {
+            let result = bsl_syntax_help(owner, None, 100).unwrap();
+            let text = extract_text(&result);
+            assert_eq!(structured(&result), &budget_exhausted_envelope(), "{owner}");
+            assert!(pair_bytes(&result) <= 100 * 4, "{owner}: {} bytes", pair_bytes(&result));
+            assert_eq!(
+                text,
+                format!(
+                    "Карточка {owner} не помещается в max_output_tokens. Повысьте бюджет или \
+                     запросите один метод: name=\"ИмяМетода\", type_name=\"{owner}\".\n"
+                )
+            );
+            let follow_up = bsl_syntax_help("Количество", Some(owner), 6000).unwrap();
+            assert_eq!(structured(&follow_up)["matches"][0]["owner_type"], owner);
+        }
+
+        // Homonym without methods of its own must not suggest querying a method even when
+        // the card's method list was populated through the ambiguous Russian name.
+        let methodless_homonym = SyntaxHelpItem::Type {
+            name: "ПустаяЗаписьNDEF".to_owned(),
+            english_name: "EmptyNDEFRecord".to_owned(),
+            min_version: None,
+            contexts: Vec::new(),
+            iterable_element_types: Vec::new(),
+            xdto_name: None,
+            constructors: Vec::new(),
+            methods: vec![SyntaxMethodSummary {
+                name: "ЧужойМетод".to_owned(),
+                english_name: "OtherMethod".to_owned(),
+                return_type: None,
+                min_version: None,
+                contexts: Vec::new(),
+            }],
+            properties: Vec::new(),
+        };
+        assert_eq!(
+            CardRefusal::new(&methodless_homonym).text(400),
+            "Карточка EmptyNDEFRecord не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
+    }
+
+    #[test]
+    fn refusal_falls_back_to_short_named_message_before_floor() {
+        let long_type = bsl_syntax_help(
+            "РегистрНакопленияНаборЗаписей.&lt;Имя регистра накопления&gt;",
+            None,
+            100,
+        )
+        .unwrap();
+        assert!(pair_bytes(&long_type) <= 100 * 4, "{} bytes", pair_bytes(&long_type));
+        assert_eq!(
+            extract_text(&long_type),
+            "Карточка РегистрНакопленияНаборЗаписей.<Имя регистра накопления> \
+             не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
+
+        let long_method = bsl_syntax_help("ПроверитьЗаполнение", None, 90).unwrap();
+        assert!(pair_bytes(&long_method) <= 90 * 4, "{} bytes", pair_bytes(&long_method));
+        assert_eq!(
+            extract_text(&long_method),
+            "Метод ПроверитьЗаполнение не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
+    }
+
+    #[test]
+    fn shared_name_matches_case_insensitively_and_refusal_deduplicates_owners() {
+        let method = |owner: &str, name: &str, english_name: &str| SyntaxCallable {
+            name: name.to_owned(),
+            english_name: Some(english_name.to_owned()),
+            owner_type: Some(owner.to_owned()),
+            variant_name: None,
+            return_type: None,
+            parameters: Vec::new(),
+            variants: Vec::new(),
+            min_version: None,
+            contexts: Vec::new(),
+            documentation: None,
+        };
+
+        let mixed_case = [method("Dialog", "Выбрать", "Choose"), method("Mail", "ВЫБРАТЬ", "Get")];
+        assert_eq!(shared_name(&mixed_case), Some("Выбрать"));
+
+        let same_owner = SyntaxHelpItem::Method {
+            matches: vec![method("Stream", "Читать", "Read"), method("Stream", "Читать", "Read")],
+        };
+        let refusal = CardRefusal::new(&same_owner);
+        assert!(refusal.owners.is_empty());
+        assert_eq!(
+            refusal.text(400),
+            "Карточка Stream.Читать не помещается в max_output_tokens. Повысьте бюджет.\n"
+        );
+
+        let duplicate_among_many = SyntaxHelpItem::Method {
+            matches: vec![
+                method("Stream", "Читать", "Read"),
+                method("Stream", "Читать", "Read"),
+                method("TextReader", "Читать", "Read"),
+            ],
+        };
+        let refusal = CardRefusal::new(&duplicate_among_many);
+        assert_eq!(refusal.owners.len(), 2);
+        assert!(refusal.text(400).contains("найден у нескольких типов (2)"));
+    }
+
     /// A budget below one exact match returns the minimal envelope rather than an empty `matches`
     /// array that could be mistaken for not-found.
     #[test]
@@ -2354,6 +2876,77 @@ mod tests {
             Some("AccountingRegisterRecordSet.<Accounting register name>")
         );
         assert!(!text.contains("&lt;"), "the card shows the placeholder as written: {text}");
+    }
+
+    /// Without a type, both names of a method have to reach the same types. The catalog writes
+    /// the owner into the English name of a pattern type's method, so such types are the ones
+    /// that go missing; `Add` checks that they are not lost behind the ordinary ones.
+    #[test]
+    fn a_method_without_a_type_is_found_by_either_name() {
+        let ask = |name: &str| {
+            let (text, item) = syntax_help_card(name, None)
+                .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            let SyntaxHelpItem::Method { matches } = item else {
+                panic!("{name} is not a method card")
+            };
+            (text, matches)
+        };
+        // One Russian name can stand for several English ones: `СоздатьЭлемент` is `CreateItem`
+        // of a catalog and `CreateElement` of a DOM document.
+        let owners = |matches: &[SyntaxCallable], english: &str| {
+            let named = matches.iter().filter(|m| m.english_name.as_deref() == Some(english));
+            named.filter_map(|method| method.owner_type.clone()).collect::<Vec<_>>()
+        };
+        for (russian, english, owner) in [
+            ("НайтиПоКоду", "FindByCode", "CatalogManager.<Catalog name>"),
+            ("НайтиПоНаименованию", "FindByDescription", "CatalogManager.<Catalog name>"),
+            ("СоздатьЭлемент", "CreateItem", "CatalogManager.<Catalog name>"),
+            (
+                "ДобавитьПриход",
+                "AddReceipt",
+                "AccumulationRegisterRecordSet.<Accumulation register name>",
+            ),
+            ("Добавить", "Add", "AccumulationRegisterRecordSet.<Accumulation register name>"),
+        ] {
+            let (text, matches) = ask(english);
+            let found = owners(&matches, english);
+
+            assert_eq!(found.len(), matches.len(), "{english}: a method of another name");
+            assert_eq!(found, owners(&ask(russian).1, english), "{english}");
+            assert!(found.iter().any(|found| found == owner), "{english}: {found:?}");
+            assert_eq!(owners(&ask(&english.to_uppercase()).1, english), found, "{english}");
+            let title = format!("## {owner}.{russian} / {owner}.{english}\n");
+            assert!(text.contains(&title), "{english}: no `{title}`");
+        }
+    }
+
+    /// `list_platform` publishes bare English method names even for pattern types; partial names
+    /// and legacy placeholder-prefixed spellings are refused while a full `Owner.Member` opens.
+    #[test]
+    fn list_platform_publishes_bare_english_method_names_and_parts_are_refused() {
+        let listed = list_platform(Some(PlatformReferenceKind::Method), Some("FindByCode"), 6000)
+            .expect("list_platform for FindByCode");
+        let items = structured(&listed)["items"].as_array().expect("items array");
+        assert!(!items.is_empty(), "FindByCode must appear in list_platform");
+        assert!(
+            items.iter().all(|item| item["english_name"] == "FindByCode"),
+            "list_platform must publish bare english_name without owner placeholder: {items:?}"
+        );
+
+        let (_, item) = syntax_help_card("CatalogManager.<Catalog name>.FindByCode", None)
+            .expect("full Owner.Member spelling opens");
+        let SyntaxHelpItem::Method { matches } = item else { panic!("not a method card") };
+        assert_eq!(matches[0].owner_type.as_deref(), Some("CatalogManager.<Catalog name>"));
+
+        for part in [
+            "ByCode",
+            ".FindByCode",
+            "FindByCod",
+            "&lt;Catalog name&gt;",
+            "&lt;Catalog name&gt;.FindByCode",
+        ] {
+            assert!(syntax_help_card(part, None).is_err(), "{part}");
+        }
     }
 
     /// The pattern is no licence to answer anything: a member the record set does not

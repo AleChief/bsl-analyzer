@@ -325,6 +325,8 @@ impl PlatformDataInner {
             }
         }
 
+        let recovered_names = recover_template_method_names(&mut methods, &method_docs);
+
         // Before the docs-gap overlays: `apply_docs_gap_method_overlay` copies a global
         // function's parameters into a manager method, and the copy must carry the verdict.
         apply_parameter_passing_attestations(
@@ -338,8 +340,6 @@ impl PlatformDataInner {
         apply_docs_gap_method_variant_overlay(&mut methods);
         apply_docs_gap_member_context_overlay(&mut methods, &mut global_functions, &types);
         apply_docs_gap_property_context_overlay(&mut properties);
-
-        let recovered_names = recover_template_method_names(&mut methods, &method_docs);
 
         let mut methods_by_name = FxHashMap::default();
         let mut methods_by_type: FxHashMap<SmolStr, Vec<usize>> = FxHashMap::default();
@@ -388,22 +388,9 @@ impl PlatformDataInner {
                 push_type_key(&mut type_keys, ru_type_key.clone());
             }
 
-            // Placeholder-typed records carry `<Owner>.Name` in `english_name`; also
-            // index the bare member tail unless it is itself a placeholder.
-            let en_tail: Option<SmolStr> = en_method_key
-                .rsplit_once('.')
-                .map(|(_, tail)| tail)
-                .filter(|tail| {
-                    !tail.is_empty() && !tail.starts_with("&lt;") && !tail.starts_with('<')
-                })
-                .map(SmolStr::new);
-
             for type_key in type_keys {
                 insert_key(type_key.clone(), ru_method_key.clone());
-                insert_key(type_key.clone(), en_method_key.clone());
-                if let Some(tail) = &en_tail {
-                    insert_key(type_key, tail.clone());
-                }
+                insert_key(type_key, en_method_key.clone());
             }
         }
 
@@ -598,6 +585,8 @@ impl PlatformDataInner {
     pub fn is_ambiguous_type_name(&self, name: &str) -> bool {
         let key: SmolStr = name.fold_lower().into();
         self.ambiguous_type_names.contains(&key)
+            || escape_placeholder_key(&key)
+                .is_some_and(|escaped| self.ambiguous_type_names.contains(&escaped))
     }
 
     /// Whether the curated overlays attest that the extracted `surface` of the
@@ -645,7 +634,10 @@ impl PlatformDataInner {
 
     pub fn get_type(&self, name: &str) -> Option<&PlatformType> {
         let key: SmolStr = name.fold_lower().into();
-        let idx = *self.types_by_name.get(&key)?;
+        let idx = self.types_by_name.get(&key).copied().or_else(|| {
+            let escaped = escape_placeholder_key(&key)?;
+            self.types_by_name.get(&escaped).copied()
+        })?;
         self.types.get(idx)
     }
 
@@ -686,12 +678,7 @@ impl PlatformDataInner {
         };
         let type_key: SmolStr = type_name.fold_lower().into();
         let idxs = lookup(&type_key).or_else(|| {
-            // Callers spell placeholder types bare (`<Catalog name>`) while the
-            // corpus keeps them HTML-escaped; mirror `get_method` on miss.
-            if !type_key.contains('<') && !type_key.contains('>') {
-                return None;
-            }
-            let escaped: SmolStr = type_key.replace('<', "&lt;").replace('>', "&gt;").into();
+            let escaped = escape_placeholder_key(&type_key)?;
             lookup(&escaped)
         });
         match idxs {
@@ -1226,23 +1213,17 @@ fn apply_docs_gap_predefined_item_name_overlay(methods: &mut Vec<PlatformMethod>
     for type_name in DOCS_GAP_PREDEFINED_ITEM_NAME_MANAGERS {
         let exists = methods.iter().any(|m| {
             m.type_name == *type_name
-                && (m.name.fold_lower() == RUSSIAN.fold_lower()
-                    || m.english_name.rsplit_once('.').is_some_and(|(_, n)| n == ENGLISH))
+                && (m.name.fold_lower() == RUSSIAN.fold_lower() || m.english_name == ENGLISH)
         });
         if exists {
             continue;
         }
-        let Some(find_by_code) = methods.iter().find(|m| {
-            m.type_name == *type_name
-                && m.english_name.rsplit_once('.').is_some_and(|(_, n)| n == "FindByCode")
-        }) else {
+        let Some(find_by_code) =
+            methods.iter().find(|m| m.type_name == *type_name && m.english_name == "FindByCode")
+        else {
             continue;
         };
-        let template = find_by_code
-            .english_name
-            .rsplit_once('.')
-            .map_or(find_by_code.english_name.as_str(), |(owner, _)| owner);
-        let english_name = SmolStr::new(format!("{template}.{ENGLISH}"));
+        let english_name = SmolStr::new(ENGLISH);
         let ref_type = find_by_code.return_type.clone();
         let context = find_by_code.context;
         let Some(next_id) = methods.iter().map(|m| m.id).max().unwrap_or(0).checked_add(1) else {
@@ -1514,6 +1495,16 @@ fn get_keyword_docs_static(keyword: &str) -> Option<crate::types::KeywordDocs> {
 
 pub type PlatformData = PlatformDataInner;
 
+/// Callers spell placeholder types bare (`<Catalog name>`) while the corpus
+/// keeps them HTML-escaped; return the escaped lookup key when `key` carries
+/// angle brackets.
+fn escape_placeholder_key(key: &str) -> Option<SmolStr> {
+    if !key.contains('<') && !key.contains('>') {
+        return None;
+    }
+    Some(key.replace('<', "&lt;").replace('>', "&gt;").into())
+}
+
 /// Whether `active` is the version an attestation was verified against or a
 /// newer one. The two are compared component by component with the shorter
 /// treated as zero-padded on the right, so `8.3.27` and `8.3.27.0` are the same
@@ -1610,7 +1601,7 @@ pub struct PrefixedMethodLookupInput {
     pub method_name: String,
 }
 
-#[salsa::tracked(lru = 256, heap_size = heap_estimate::platform_type_heap, returns(as_ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_type_heap, returns(as_ref))]
 pub fn platform_type_query<'db>(
     db: &'db dyn salsa::Database,
     input: TypeNameInput<'db>,
@@ -1620,7 +1611,7 @@ pub fn platform_type_query<'db>(
     data.get_type(name).cloned()
 }
 
-#[salsa::tracked(lru = 256, heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
 pub fn platform_method_query<'db>(
     db: &'db dyn salsa::Database,
     input: MethodLookupInput<'db>,
@@ -1631,7 +1622,7 @@ pub fn platform_method_query<'db>(
     data.get_method(type_name, method_name).cloned()
 }
 
-#[salsa::tracked(lru = 128, heap_size = heap_estimate::method_vec_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::method_vec_heap, returns(ref))]
 pub fn type_methods_query<'db>(
     db: &'db dyn salsa::Database,
     input: TypeNameInput<'db>,
@@ -1641,7 +1632,7 @@ pub fn type_methods_query<'db>(
     Arc::new(data.get_type_methods(type_name).into_iter().cloned().collect())
 }
 
-#[salsa::tracked(lru = 128, heap_size = heap_estimate::method_vec_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::method_vec_heap, returns(ref))]
 pub fn manager_methods_query<'db>(
     db: &'db dyn salsa::Database,
     input: TypeNameInput<'db>,
@@ -1651,7 +1642,7 @@ pub fn manager_methods_query<'db>(
     Arc::new(data.get_manager_methods(prefix).into_iter().cloned().collect())
 }
 
-#[salsa::tracked(lru = 256, heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
 pub fn prefixed_method_query<'db>(
     db: &'db dyn salsa::Database,
     input: PrefixedMethodLookupInput<'db>,
@@ -1665,12 +1656,13 @@ pub fn find_prefixed_method(prefix: &str, method_name: &str) -> Option<PlatformM
     find_prefixed_methods(prefix, method_name).into_iter().next()
 }
 
-/// Fills the truncated `name` of placeholder-typed records (`&lt;Имя`) with the
-/// real Russian name from the docs syntax, so the by-name index and every member
-/// listing see it. Runs inside `PlatformDataInner::new`, hence the local docs
-/// vector instead of the singleton. A record without a docs page keeps its name:
-/// docs-gap overlays synthesize those with a real one, and a guess would replace it.
-/// Returns the indices of the records it rewrote.
+/// Normalizes template-method names from legacy HBK extracts and snapshots:
+/// strips the owner placeholder prefix from `english_name` (`&lt;Catalog name&gt;.FindByCode`
+/// -> `FindByCode`) and fills truncated Russian `name` (`&lt;Имя`) from the docs syntax.
+/// Runs inside `PlatformDataInner::new`, hence the local docs vector instead of the singleton.
+/// A record without a docs page keeps its Russian name: docs-gap overlays synthesize those with
+/// a real one, and a guess would replace it.
+/// Returns the indices of the records whose Russian name was recovered from docs.
 fn recover_template_method_names(
     methods: &mut [PlatformMethod],
     docs: &[MethodDocs],
@@ -1678,6 +1670,11 @@ fn recover_template_method_names(
     let docs_by_id: FxHashMap<u32, &MethodDocs> = docs.iter().map(|d| (d.method_id, d)).collect();
     let mut recovered = rustc_hash::FxHashSet::default();
     for (idx, method) in methods.iter_mut().enumerate() {
+        if let Some((_, tail)) = method.english_name.rsplit_once('.') {
+            if !tail.is_empty() && !tail.starts_with("&lt;") && !tail.starts_with('<') {
+                method.english_name = tail.into();
+            }
+        }
         if !method.name.starts_with("&lt;") && !method.name.starts_with('<') {
             continue;
         }
@@ -1739,12 +1736,7 @@ pub fn find_prefixed_methods(prefix: &str, method_name: &str) -> Vec<PlatformMet
             if method.name.fold_lower() == method_lower {
                 return true;
             }
-            let en_name = method
-                .english_name
-                .rsplit_once('.')
-                .map(|(_, n)| n)
-                .unwrap_or(&method.english_name);
-            en_name.fold_lower() == method_lower
+            method.english_name.fold_lower() == method_lower
         })
         .cloned()
         .collect();
@@ -1957,12 +1949,32 @@ mod display_name_tests {
             see_also: Vec::new(),
         });
 
+        for (en, min_version) in [("TwinA", "8.3.20"), ("TwinB", "8.3.24")] {
+            let mut twin = snapshot.types[0].clone();
+            twin.name = "Тёзка.&lt;Имя&gt;".into();
+            twin.english_name = en.into();
+            twin.min_version = Some(min_version.into());
+            snapshot.types.push(twin);
+        }
         let data = PlatformDataInner::from_help(PlatformHelp {
             request: PlatformHelpRequest::None,
             origin: None,
             missing_reason: None,
             snapshot,
         });
+        assert!(data.is_ambiguous_type_name("Тёзка.&lt;Имя&gt;"));
+        assert!(data.is_ambiguous_type_name("Тёзка.<Имя>"));
+        for type_name in [
+            "CatalogManager.&lt;Catalog name&gt;",
+            "CatalogManager.<Catalog name>",
+            "СправочникМенеджер.&lt;Имя справочника&gt;",
+            "СправочникМенеджер.<Имя справочника>",
+        ] {
+            let found = data
+                .get_type(type_name)
+                .unwrap_or_else(|| panic!("{type_name} must resolve via get_type"));
+            assert_eq!(found.english_name, "CatalogManager.&lt;Catalog name&gt;");
+        }
         for (type_name, member) in [
             ("CatalogManager.&lt;Catalog name&gt;", "СоздатьЭлемент"),
             ("CatalogManager.<Catalog name>", "СоздатьЭлемент"),
@@ -1976,7 +1988,12 @@ mod display_name_tests {
                 .get_method(type_name, member)
                 .unwrap_or_else(|| panic!("{type_name}.{member} must resolve"));
             assert_eq!(found.id, 2, "{type_name}.{member} must resolve to the real-named record");
+            assert_eq!(found.english_name, "CreateItem");
         }
+        assert!(
+            data.all_methods().iter().all(|m| m.english_name == "CreateItem"),
+            "legacy owner prefix must be stripped from english_name on load"
+        );
     }
 
     #[test]
@@ -2010,7 +2027,7 @@ fn sort_and_deduplicate_methods(mut methods: Vec<PlatformMethod>) -> Vec<Platfor
     methods
 }
 
-#[salsa::tracked(lru = 256, heap_size = heap_estimate::global_function_heap, returns(as_ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::global_function_heap, returns(as_ref))]
 pub fn global_function_query<'db>(
     db: &'db dyn salsa::Database,
     input: TypeNameInput<'db>,
@@ -2020,7 +2037,7 @@ pub fn global_function_query<'db>(
     data.get_global_function(name).cloned()
 }
 
-#[salsa::tracked(lru = 128, heap_size = heap_estimate::constructor_vec_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::constructor_vec_heap, returns(ref))]
 pub fn platform_constructors_query<'db>(
     db: &'db dyn salsa::Database,
     input: TypeNameInput<'db>,
@@ -2030,7 +2047,7 @@ pub fn platform_constructors_query<'db>(
     Arc::new(data.get_constructors(type_name).into_iter().cloned().collect())
 }
 
-#[salsa::tracked(lru = 256, heap_size = heap_estimate::platform_property_heap, returns(as_ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_property_heap, returns(as_ref))]
 pub fn platform_property_query<'db>(
     db: &'db dyn salsa::Database,
     input: MethodLookupInput<'db>,
@@ -2041,7 +2058,7 @@ pub fn platform_property_query<'db>(
     data.get_property(type_name, prop_name).cloned()
 }
 
-#[salsa::tracked(lru = 128, heap_size = heap_estimate::property_vec_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 128), heap_size = heap_estimate::property_vec_heap, returns(ref))]
 pub fn type_properties_query<'db>(
     db: &'db dyn salsa::Database,
     input: TypeNameInput<'db>,
@@ -2051,7 +2068,7 @@ pub fn type_properties_query<'db>(
     Arc::new(data.get_type_properties(type_name).into_iter().cloned().collect())
 }
 
-#[salsa::tracked(lru = 256, heap_size = heap_estimate::platform_property_heap, returns(as_ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_property_heap, returns(as_ref))]
 pub fn global_property_query<'db>(
     db: &'db dyn salsa::Database,
     input: TypeNameInput<'db>,
@@ -2061,7 +2078,7 @@ pub fn global_property_query<'db>(
     data.get_global_property(name).cloned()
 }
 
-#[salsa::tracked(lru = 256, heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 256), heap_size = heap_estimate::platform_method_heap, returns(as_ref))]
 pub fn global_member_method_query<'db>(
     db: &'db dyn salsa::Database,
     input: MethodLookupInput<'db>,
@@ -3038,8 +3055,8 @@ mod tests {
         let m = find_prefixed_method("InformationRegisterRecordSet", "Прочитать")
             .expect("Прочитать must resolve under InformationRegisterRecordSet");
         assert!(
-            m.english_name.fold_lower().ends_with(".read"),
-            "english_name must end with `.Read`, got `{}`",
+            m.english_name.eq_ignore_ascii_case("Read"),
+            "english_name must be `Read`, got `{}`",
             m.english_name
         );
         assert_ne!(m.id, 0);

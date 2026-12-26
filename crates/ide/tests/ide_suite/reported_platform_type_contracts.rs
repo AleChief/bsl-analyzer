@@ -73,6 +73,30 @@ fn configuration_and_reference_metadata_are_accepted_by_access_right() {
 }
 
 #[test]
+fn write_log_event_takes_a_reference_as_its_data_and_no_object_or_collection() {
+    let source = r#"&НаСервере
+Процедура Записать()
+    Ссылка = Справочники.Справочник1.ПустаяСсылка();
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, Ссылка.Метаданные(), Ссылка);
+    WriteLogEvent("Event", EventLogLevel.Error, , Документы.Документ1.ПустаяСсылка());
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, 42, Ссылка);
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Новый Массив);
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Справочники.Справочник1.СоздатьЭлемент());
+    ЗаписьЖурналаРегистрации("Событие", УровеньЖурналаРегистрации.Ошибка, , Новый(Тип("РегистрСведенийКлючЗаписи.РегистрСведений1")));
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let lines: Vec<usize> = reports(&db, file, DiagnosticCode::TypeMismatch)
+        .iter()
+        .map(|found| source[..usize::from(found.range.start())].lines().count())
+        .collect();
+    assert_eq!(
+        lines,
+        [6, 7, 8, 9],
+        "the number given as metadata, the array, the object and the register record key"
+    );
+}
+
+#[test]
 fn access_right_keeps_non_metadata_arguments_incompatible() {
     let source = "Процедура Проверить()\nПравоДоступа(\"Вывод\", 42);\nAccessRight(\"Output\", \"Metadata\");\nКонецПроцедуры";
     let (db, file) = setup(source);
@@ -193,4 +217,36 @@ fn dom_node_type_missing_value_has_a_precise_range_and_other_owners_stay_separat
         );
         assert!(usize::from(diagnostics[0].range.start()) < source.find("КонецПроцедуры").unwrap());
     }
+}
+
+#[test]
+fn a_tree_column_is_deleted_by_name_and_a_reader_copies_into_a_stream() {
+    let source = r#"&НаСервере
+Процедура Проверить()
+    Дерево = Новый ДеревоЗначений;
+    Дерево.Колонки.Удалить("Имя");
+    Дерево.Колонки.Удалить(0);
+    Tree = New ValueTree;
+    Tree.Columns.Delete("Name");
+    Чтение = Новый ЧтениеДанных(Новый ПотокВПамяти);
+    Чтение.КопироватьВ(Новый ПотокВПамяти);
+    Чтение.КопироватьВ(Новый ФайловыйПоток("a", РежимОткрытияФайла.Создать));
+    Чтение.КопироватьВ(Новый ЗаписьДанных(Новый ПотокВПамяти));
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    let found = reports(&db, file, DiagnosticCode::TypeMismatch);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_tree_column_and_a_copy_target_of_another_type_are_still_reported() {
+    let source = r#"&НаСервере
+Процедура Проверить()
+    Дерево = Новый ДеревоЗначений;
+    Дерево.Колонки.Удалить(Новый Массив);
+    Чтение = Новый ЧтениеДанных(Новый ПотокВПамяти);
+    Чтение.КопироватьВ(Новый Массив);
+КонецПроцедуры"#;
+    let (db, file) = setup(source);
+    assert_eq!(reports(&db, file, DiagnosticCode::TypeMismatch).len(), 2);
 }

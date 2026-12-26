@@ -513,6 +513,23 @@ impl ExternalBaselineAdapter {
         }
     }
 
+    pub fn find_code_definitions_baseline(
+        &self,
+        snapshot_id: &str,
+        symbol_name: &str,
+        path_segment: &str,
+        limit: usize,
+    ) -> Result<Vec<LexicalHit>, SearchError> {
+        match self {
+            Self::Postgres(adapter) => adapter.find_code_definitions_baseline(
+                snapshot_id,
+                symbol_name,
+                path_segment,
+                limit,
+            ),
+        }
+    }
+
     pub fn populate_serving_semantic(
         &self,
         snapshot_id: &str,
@@ -589,6 +606,10 @@ impl EmbeddingStore for ExternalBaselineAdapter {
         ExternalBaselineAdapter::store_embeddings(self, model_id, dimension, embeddings)
     }
 
+    fn read_embedding_identity(&self) -> Result<Option<(String, usize)>, SearchError> {
+        ExternalBaselineAdapter::read_embedding_identity(self)
+    }
+
     fn ensure_embedding_identity(
         &self,
         model_id: &str,
@@ -651,6 +672,22 @@ impl BaselineLexicalSearch for ExternalBaselineAdapter {
             snapshot_id,
             query,
             collection,
+            limit,
+        )
+    }
+
+    fn find_code_definitions_baseline(
+        &self,
+        snapshot_id: &str,
+        symbol_name: &str,
+        path_segment: &str,
+        limit: usize,
+    ) -> Result<Vec<LexicalHit>, SearchError> {
+        ExternalBaselineAdapter::find_code_definitions_baseline(
+            self,
+            snapshot_id,
+            symbol_name,
+            path_segment,
             limit,
         )
     }

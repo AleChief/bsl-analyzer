@@ -43,7 +43,7 @@ pub fn direction_from(s: Option<&str>) -> Result<Direction, String> {
 }
 
 /// The agent-facing edge-kind labels accepted by the `edge_kinds` neighbour filter.
-const EDGE_KINDS: [&str; 14] = [
+const EDGE_KINDS: [&str; 15] = [
     "call",
     "manager_creates",
     "manager_access",
@@ -53,6 +53,7 @@ const EDGE_KINDS: [&str; 14] = [
     "notify_ref",
     "idle_handler",
     "event_subscription",
+    "scheduled_job",
     "register_movement",
     "subsystem_membership",
     "role_reference",
@@ -68,6 +69,24 @@ pub fn validate_edge_kinds(kinds: &[String]) -> Result<(), String> {
             return Err(format!(
                 "unknown edge_kind '{k}'; expected one of {}",
                 EDGE_KINDS.join("|")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The agent-facing provenance labels accepted by the `provenance` neighbour filter.
+const PROVENANCES: [&str; 5] =
+    ["resolved", "inferred", "visibility_blocked", "unresolved", "string_resolved"];
+
+/// Validate a `provenance` filter: every entry must be a known provenance label, so a
+/// typo fails fast rather than silently returning zero edges.
+pub fn validate_provenance(provenances: &[String]) -> Result<(), String> {
+    for p in provenances {
+        if !PROVENANCES.contains(&p.as_str()) {
+            return Err(format!(
+                "unknown provenance '{p}'; expected one of {}",
+                PROVENANCES.join("|")
             ));
         }
     }
@@ -251,8 +270,8 @@ pub fn neighbors(
     max_output_tokens: usize,
     roots: Option<&bsl_search::WorkspaceRoots>,
 ) -> (Value, loc::Completeness) {
-    match graph.neighbors(params, roots) {
-        Ok(Ok(mut result)) => {
+    match graph.neighbors_with_completeness(params, roots) {
+        Ok(Ok((mut result, hints))) => {
             redact_opt(&mut result.root.source);
             for node in &mut result.nodes {
                 redact_opt(&mut node.source);
@@ -281,6 +300,28 @@ pub fn neighbors(
             // `max_output_tokens` alone does not bring the dropped neighbours back. The same
             // split applies to the places of an edge, and for the same reason the two are
             // named apart.
+            let in_call_detail = match (hints.unresolved_in_methods, &hints.unresolved_in_method) {
+                (1, Some(name)) => format!(
+                    "{} unresolved call(s) to '{name}' through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+                (n, _) if n > 1 => format!(
+                    "{} unresolved call(s) to {n} traversed methods through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+                _ => format!(
+                    "{} unresolved call(s) through variable or dynamic receivers are omitted from the static call graph; use `references` to inspect them",
+                    hints.unresolved_in_calls
+                ),
+            };
+            let out_call_detail = format!(
+                "{} call(s) from traversed node(s) through variable or dynamic receivers could not be resolved statically",
+                hints.unresolved_out_calls
+            );
+            let in_query_detail = format!(
+                "{} method(s) assemble query text dynamically and may reference this object without a static query_ref edge",
+                hints.dynamic_in_queries
+            );
             let completeness = budget_completeness(truncated)
                 .when(
                     result.dropped_count > 0,
@@ -296,6 +337,26 @@ pub fn neighbors(
                     budget_cut_sites,
                     loc::ReasonCode::OutputBudget,
                     "call sites trimmed to fit max_output_tokens",
+                )
+                .when(
+                    hints.unresolved_in_calls > 0,
+                    loc::ReasonCode::UnresolvedDynamicCalls,
+                    in_call_detail,
+                )
+                .when(
+                    hints.unresolved_out_calls > 0,
+                    loc::ReasonCode::UnresolvedDynamicCalls,
+                    out_call_detail,
+                )
+                .when(
+                    hints.dynamic_out_queries > 0,
+                    loc::ReasonCode::DynamicQueryText,
+                    "query text is assembled dynamically (placeholders, StrReplace, or separate-statement concatenation), so query_ref edges may be incomplete",
+                )
+                .when(
+                    hints.dynamic_in_queries > 0,
+                    loc::ReasonCode::DynamicQueryText,
+                    in_query_detail,
                 );
             (value, completeness)
         }
@@ -417,14 +478,14 @@ fn schema_json() -> Value {
         "node_shape": "`qualified` (russified display path) is emitted only for metadata nodes — for code nodes it would restate `module` + `name`; `addressable` is emitted only when false (absent = the id round-trips); `truncated: true` is emitted on a node whose `detail=bodies` source was cut short — or, when `source` is absent, dropped — to fit the output budget (so a short body is not mistaken for a complete one, nor a budget-dropped body for a method with no body)",
         "notes": "`node(module/<scope>)` resolves for any code module and returns a `methods` array ({id, name, is_export}) of the module's members; module membership is served on demand and is not a graph edge, so `neighbors(module/…)` stays empty",
         "resolve": "`resolve(query)` is the name dictionary, not a graph traversal: it answers from five sources (module_index, metadata_listing, platform, module_members, graph) and therefore WORKS BEFORE THE GRAPH IS BUILT — a platform member needs no index at all, a metadata object and a common module only the resident. Use it for an imprecise query (wrong casing, a bare method/object name, a partial id) and to recover from a `not_found` in `node`/`neighbors`. Each candidate is {display, category, match, provider, address} plus `id` (kept for compatibility, present only when it equals `address.graph_id`). Every key in `address` is accepted by the tool it names — `symbol` by `symbol_info`, `graph_id` by `node`, `syntax_help` by the `syntax_help` tool, `location` as a (root_id, path) pair by `outline`/`diagnostics file`; a key that would be refused is not published at all, and there is always at least one. `category` is common_module|module|module_method|module_variable|metadata_object|metadata_member|form|platform_member; `match` is exact|case_insensitive|name|prefix|substring (strongest first; `name` is equality with a durable id's trailing segment, so it outranks a mere prefix). One entity arrives as ONE candidate even when several sources know it: a graph node and the resident's record of the same thing carry `graph_id` and `location` in the same `address`. `providers[]` names every source and its state (answered|not_ready|not_asked|unavailable|failed), so an empty list is a proven zero ONLY when every source answered — otherwise the envelope carries `index_building`. `total` counts matches before the cap; `total_exact: false` means a source hit its own cap and the count is an estimate. `truncated: true` means the cap dropped candidates — refine the query, raise `top`, or use `search_code`. It is symbol/name-oriented, NOT a natural-language search: a free-text phrase returns no candidates — use `search_code` for semantic lookup, then pass the emitted `graph_id` here.",
-        "edge_kinds": ["call", "manager_creates", "manager_access", "query_ref", "register_movement", "register_records", "register_record_set", "contains", "data_binding", "notify_ref", "idle_handler", "event_subscription", "subsystem_membership", "role_reference"],
-        "edge_kinds_note": "All edge kinds below are kept separate from `call`, so `edge_kinds=[call]` is a pure 'who really calls whom'. String-dispatched callbacks (provenance `string_resolved`, resolved conservatively — only ЭтотОбъект/ЭтаФорма and explicit common-module handlers resolve, an unresolved receiver/handler produces no edge): `notify_ref` (Новый ОписаниеОповещения) links the registering method/module body to BOTH the success handler (ИмяПроцедуры, Модуль) and the error handler (ИмяПроцедурыОбработкиОшибки, МодульОбработкиОшибки) named by string literals; `idle_handler` (ПодключитьОбработчикОжидания) links to the named handler, resolved in the current module or, failing that, in a UNIQUE global common module exporting it (an ambiguous name exported by several global modules is left unresolved, not guessed); `event_subscription` links a `ПодпискаНаСобытие` `mdo` node to its exported handler method. The reference is modelled regardless of the target's client/server dispatch (validity is a diagnostics concern; the reference matters for rename impact either way); a handler hosted in the application module (`МодульПриложения`) is a known unmodelled case. Metadata-reference edges: `register_movement` links a document method/module that writes or reads register records via its `Движения` collection — `Движения.<Регистр>.<метод>()` (bare or through a receiver) or a locally-literal dynamic index `Движения[<строка>]` / `Движения[Метаданные.<РегистрыКоллекция>.<X>.Имя]` — to the register's `mdo` node, type resolved from configuration (provenance `inferred`); a variable index (`Движения[ИмяРегистра]`) needs value flow and is not yet modelled; `subsystem_membership` links a subsystem `mdo` node (type `Subsystem`) to each metadata object it contains and each child subsystem, from its `Content`/`ChildObjects` (provenance `resolved`); `role_reference` links a role `mdo` node (type `Role`) to each object it grants rights on (`resolved`) plus each object named only inside an RLS `restrictionByCondition` query (`inferred`, parsed from the restriction text), while top-level reusable `restrictionTemplate` conditions are not parsed (no host object to resolve against) — a known recall gap. `register_records` links a document `mdo` node (type `Document`) to each register it declares it posts, from the document's `RegisterRecords` metadata (provenance `resolved`) — the declared post contract, sound even when the posting code addresses the register dynamically (a string name into `РегистрыНакопления[…]` or a `Движения[…]` index) which the code-level `register_movement` cannot see; it is the declared capability, not a guarantee every post writes every register. `register_record_set` links a method/module that reaches a register's record-set engine through a literal manager creator (`РегистрыНакопления.<X>.СоздатьНаборЗаписей()` / `СоздатьМенеджерЗаписи()`) to the register's `mdo` node (provenance `inferred`) — register write-capable access (a record set can also be read), the code-level complement that catches non-document writers (typically common modules) which `register_records` (documents only) and `register_movement` (a registrator's `Движения`) miss. `neighbors(mdo/<Type>/<Object>, dir=in, edge_kinds=[subsystem_membership])` / `[role_reference]` / `[register_records]` / `[register_record_set]` answer 'which subsystems contain' / 'which roles grant rights on or restrict' / 'which documents post' / 'which code touches (read or write) via its record-set engine' this object; combine `[register_records, register_movement, register_record_set]` for the full register touch/impact set (a write-capable superset, not a proven-write set) before a register rename/delete.",
+        "edge_kinds": ["call", "manager_creates", "manager_access", "query_ref", "register_movement", "register_records", "register_record_set", "contains", "data_binding", "notify_ref", "idle_handler", "event_subscription", "scheduled_job", "subsystem_membership", "role_reference"],
+        "edge_kinds_note": "All edge kinds below are kept separate from `call`, so `edge_kinds=[call]` is a pure 'who really calls whom'. String-dispatched callbacks (provenance `string_resolved`, resolved conservatively — only ЭтотОбъект/ЭтаФорма and explicit common-module handlers resolve, an unresolved receiver/handler produces no edge): `notify_ref` (Новый ОписаниеОповещения) links the registering method/module body to BOTH the success handler (ИмяПроцедуры, Модуль) and the error handler (ИмяПроцедурыОбработкиОшибки, МодульОбработкиОшибки) named by string literals; `idle_handler` (ПодключитьОбработчикОжидания) links to the named handler, resolved in the current module or, failing that, in a UNIQUE global common module exporting it (an ambiguous name exported by several global modules is left unresolved, not guessed); `event_subscription` links a `ПодпискаНаСобытие` `mdo` node to its exported handler method, and `scheduled_job` links a `РегламентноеЗадание` `mdo` node to its exported common-module handler method. The reference is modelled regardless of the target's client/server dispatch (validity is a diagnostics concern; the reference matters for rename impact either way); a handler hosted in the application module (`МодульПриложения`) is a known unmodelled case. Metadata-reference edges: `register_movement` links a document method/module that writes or reads register records via its `Движения` collection — `Движения.<Регистр>.<метод>()` (bare or through a receiver) or a locally-literal dynamic index `Движения[<строка>]` / `Движения[Метаданные.<РегистрыКоллекция>.<X>.Имя]` — to the register's `mdo` node, type resolved from configuration (provenance `inferred`); a variable index (`Движения[ИмяРегистра]`) needs value flow and is not yet modelled; `subsystem_membership` links a subsystem `mdo` node (type `Subsystem`) to each metadata object it contains and each child subsystem, from its `Content`/`ChildObjects` (provenance `resolved`); `role_reference` links a role `mdo` node (type `Role`) to each object it grants rights on (`resolved`) plus each object named only inside an RLS `restrictionByCondition` query (`inferred`, parsed from the restriction text), while top-level reusable `restrictionTemplate` conditions are not parsed (no host object to resolve against) — a known recall gap. `register_records` links a document `mdo` node (type `Document`) to each register it declares it posts, from the document's `RegisterRecords` metadata (provenance `resolved`) — the declared post contract, sound even when the posting code addresses the register dynamically (a string name into `РегистрыНакопления[…]` or a `Движения[…]` index) which the code-level `register_movement` cannot see; it is the declared capability, not a guarantee every post writes every register. `register_record_set` links a method/module that reaches a register's record-set engine through a literal manager creator (`РегистрыНакопления.<X>.СоздатьНаборЗаписей()` / `СоздатьМенеджерЗаписи()`) to the register's `mdo` node (provenance `inferred`) — register write-capable access (a record set can also be read), the code-level complement that catches non-document writers (typically common modules) which `register_records` (documents only) and `register_movement` (a registrator's `Движения`) miss. `neighbors(mdo/<Type>/<Object>, dir=in, edge_kinds=[subsystem_membership])` / `[role_reference]` / `[register_records]` / `[register_record_set]` answer 'which subsystems contain' / 'which roles grant rights on or restrict' / 'which documents post' / 'which code touches (read or write) via its record-set engine' this object; combine `[register_records, register_movement, register_record_set]` for the full register touch/impact set (a write-capable superset, not a proven-write set) before a register rename/delete.",
         "provenance": ["resolved", "inferred", "visibility_blocked", "unresolved", "string_resolved"],
         "provenance_note": "a fully-literal `Коллекция.Объект.Метод()` manager-module call whose exported method is found is `resolved` (the manager module is uniquely determined — as trustworthy as a qualified `Модуль.Метод()` call); `inferred` means the edge points at a metadata-object node (a platform manager method like СоздатьЭлемент, or a bare `Справочники.X` reference), not a code node.",
         "dispatch": ["client", "server"],
         "neighbors_params": {
             "provenance": "string[] — keep only edges with these provenances (empty = all)",
-            "edge_kinds": "string[] — keep only edges of these kinds (call|manager_creates|manager_access|query_ref|register_movement|register_records|register_record_set|contains|data_binding|notify_ref|idle_handler|event_subscription|subsystem_membership|role_reference); empty = all. Combine with provenance to isolate e.g. only query_ref+register_movement+register_records+register_record_set metadata impact on a register before delete/rename",
+            "edge_kinds": "string[] — keep only edges of these kinds (call|manager_creates|manager_access|query_ref|register_movement|register_records|register_record_set|contains|data_binding|notify_ref|idle_handler|event_subscription|scheduled_job|subsystem_membership|role_reference); empty = all. Combine with provenance to isolate e.g. only query_ref+register_movement+register_records+register_record_set metadata impact on a register before delete/rename",
             "call_sites": "bool — ask each edge where its call is written (default false). Off, an edge carries none of the call_site* keys, which is how an edge nobody asked about stays distinguishable from one that has no place",
             "max_call_sites": format!(
                 "usize — places per edge (default {DEFAULT_CALL_SITE_CAP}, max {MAX_CALL_SITE_CAP}); 0 is refused, omit `call_sites` to ask for none"
@@ -989,5 +1050,14 @@ mod tests {
         let body = loading(None, Some(9)).structured_content.unwrap();
         assert_eq!(body.get("detail"), None);
         assert_eq!(body["eta_seconds"], 9);
+    }
+
+    #[test]
+    fn validate_provenance_accepts_known_values_and_rejects_typos() {
+        let valid: Vec<String> = PROVENANCES.iter().map(|s| (*s).to_owned()).collect();
+        assert!(validate_provenance(&valid).is_ok());
+        assert!(validate_provenance(&[]).is_ok());
+        let err = validate_provenance(&["resolvd".to_owned()]).unwrap_err();
+        assert!(err.contains("resolvd") && err.contains("string_resolved"), "{err}");
     }
 }

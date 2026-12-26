@@ -26,7 +26,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use stdx::batch::BatchBudget;
+use stdx::case::CaseExt;
 use vfs::FileId;
+
+mod completeness;
 
 #[cfg(test)]
 use crate::graph::input::build_source_root;
@@ -101,7 +104,23 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // 28: a graph build refuses a semantic notify projection that stopped at its work budget.
 // Version-27 graphs can contain only a prefix of its `notify_ref` edges, and no fingerprint
 // component notices that omission, so they must be rebuilt before serving.
-pub(crate) const SCHEMA_VERSION: u32 = 28;
+// 29: common-module accessor binding now recognizes English library spellings
+// (`Common[Use][Client].CommonModule`) and enforces owner shadowing, single-argument arity,
+// and preprocessor branch scoping, so version-28 graphs can carry stale call edges when
+// sources match.
+// 30: a reference to a metadata object through its manager without a method call
+// (`Справочники.X` kept in a variable, `Перечисления.X.Значение`) is a `manager_access` edge.
+// Version-29 graphs lack those edges for unchanged sources, so they must be rebuilt before serving.
+// 31: an incremental patch left a common module's row on the file that defined it before its
+// `Module.bsl` appeared or went. A version-30 graph can hold such a row while every source
+// fingerprint matches, so it must be rebuilt before serving.
+// 32: a join written in braces (`{ЛЕВОЕ СОЕДИНЕНИЕ …}`) now yields the same `query_ref` edges
+// as one written without them. Version-31 graphs lack those edges while the sources they were
+// built from still match, so they must be rebuilt before serving.
+// 33: nested subsystems use qualified node IDs (`Parent.Subsystem.Child`) and `.Подсистема.`
+// qualified labels, so version-32 graphs with leaf-only subsystem IDs must be rebuilt.
+// 34..36: `nodes.name_lower`, `dynamic_calls`/`dynamic_queries`, `scheduled_job` edges, per-MDO standard-attr filter, `SessionModule` server dispatch, shadowed-receiver guard.
+pub(crate) const SCHEMA_VERSION: u32 = 36;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -297,11 +316,13 @@ impl GraphDbWriter {
             PRAGMA synchronous = OFF;
             PRAGMA temp_store = MEMORY;
             PRAGMA cache_size = -65536;
+            PRAGMA threads = 4;
 
             CREATE TABLE nodes (
                 id          TEXT PRIMARY KEY,
                 kind        TEXT NOT NULL,
                 name        TEXT NOT NULL,
+                name_lower  TEXT NOT NULL DEFAULT '',
                 qualified   TEXT NOT NULL,
                 module      TEXT,
                 file_root_id TEXT,
@@ -361,6 +382,8 @@ impl GraphDbWriter {
             ",
         )
         .context("initialising graph schema")?;
+        conn.execute_batch(completeness::DYNAMIC_TABLES_DDL)
+            .context("initialising dynamic completeness tables")?;
 
         Ok(Self { conn, roots: None, file_key_aliases: FxHashMap::default() })
     }
@@ -387,9 +410,9 @@ impl GraphDbWriter {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO nodes \
-                 (id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
+                 (id, kind, name, name_lower, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
                   src_end, dispatch, is_export, addressable) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             )?;
             for row in rows {
                 let dispatch =
@@ -405,10 +428,12 @@ impl GraphDbWriter {
                         row.file.as_deref().unwrap_or_default()
                     );
                 }
+                let name_lower = row.name.fold_lower();
                 stmt.execute(params![
                     row.id,
                     row.kind,
                     row.name,
+                    name_lower,
                     row.qualified,
                     row.module,
                     file_root_id,
@@ -505,34 +530,42 @@ impl GraphDbWriter {
         &mut self,
         rows: &[(String, String, String)],
     ) -> anyhow::Result<()> {
-        let roots = self.roots.clone();
-        let aliases = &self.file_key_aliases;
-        let tx = self.conn.transaction().context("begin unresolved_calls batch")?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO unresolved_calls \
-                 (target_scope, method_lower, caller_root_id, caller_path) \
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (target_scope, method_lower, caller_file) in rows {
-                let (root_id, path) =
-                    durable_file_key_with_aliases(roots.as_ref(), Some(caller_file), aliases);
-                let (Some(root_id), Some(path)) = (root_id, path) else {
-                    anyhow::bail!(
-                        "unresolved call caller is outside registered workspace roots: {caller_file}"
-                    );
-                };
-                stmt.execute(params![target_scope, method_lower, root_id, path])?;
-            }
-        }
-        tx.commit().context("commit unresolved_calls batch")?;
-        Ok(())
+        completeness::write_unresolved_calls(
+            &mut self.conn,
+            self.roots.as_ref(),
+            &self.file_key_aliases,
+            rows,
+        )
     }
 
-    /// Build secondary indexes, materialise the in-degree table from the bulk
-    /// edges, and record build metadata (including derived node/edge counts).
-    /// Consumes the writer — no further rows may be appended.
-    pub(crate) fn finalize(mut self, meta: &GraphMeta) -> anyhow::Result<()> {
+    pub(crate) fn write_dynamic_calls(
+        &mut self,
+        rows: &[(String, String, String, u32)],
+    ) -> anyhow::Result<()> {
+        completeness::write_dynamic_calls(
+            &mut self.conn,
+            self.roots.as_ref(),
+            &self.file_key_aliases,
+            rows,
+        )
+    }
+
+    pub(crate) fn write_dynamic_queries(
+        &mut self,
+        rows: &[(String, String)],
+    ) -> anyhow::Result<()> {
+        completeness::write_dynamic_queries(
+            &mut self.conn,
+            self.roots.as_ref(),
+            &self.file_key_aliases,
+            rows,
+        )
+    }
+
+    /// Build secondary indexes and materialise the in-degree table from the bulk
+    /// edges. Independent of the `files`, `unresolved_calls`, and `meta` tables so
+    /// the caller can overlap it with parallel XML hashing.
+    pub(crate) fn build_indexes_and_in_degree(&mut self) -> anyhow::Result<()> {
         self.conn
             .execute_batch(
                 "
@@ -545,7 +578,15 @@ impl GraphDbWriter {
                 ",
             )
             .context("finalising graph indexes")?;
+        self.conn
+            .execute_batch(completeness::DYNAMIC_INDEXES_DDL)
+            .context("finalising dynamic completeness indexes")?;
+        Ok(())
+    }
 
+    /// Record build metadata (including derived node/edge counts) and run `ANALYZE`
+    /// after secondary indexes and tail tables have been written.
+    pub(crate) fn finalize_meta_and_analyze(mut self, meta: &GraphMeta) -> anyhow::Result<()> {
         let nodes: i64 = self.conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))?;
         let edges: i64 = self.conn.query_row("SELECT COUNT(*) FROM edges", [], |r| r.get(0))?;
 
@@ -571,6 +612,15 @@ impl GraphDbWriter {
         tx.commit().context("commit meta write")?;
         self.conn.execute_batch("ANALYZE;").context("analyse graph database")?;
         Ok(())
+    }
+
+    /// Build secondary indexes, materialise the in-degree table from the bulk
+    /// edges, and record build metadata (including derived node/edge counts).
+    /// Consumes the writer — no further rows may be appended.
+    #[cfg(test)]
+    pub(crate) fn finalize(mut self, meta: &GraphMeta) -> anyhow::Result<()> {
+        self.build_indexes_and_in_degree()?;
+        self.finalize_meta_and_analyze(meta)
     }
 }
 
@@ -1314,7 +1364,17 @@ pub(crate) fn build_graph_database_inner(
             file_paths.get(&m.file_id).map(|p| (p.to_string_lossy().into_owned(), h))
         })
         .collect();
-    let xml_sig_hashes = crate::graph::scan::xml_sig_hashes(&universe.stats);
+    // SQLite index creation + in_degree materialisation only read `nodes`/`edges`,
+    // so run them concurrently with parallel XML semantic hashing.
+    let (index_result, xml_sig_hashes) = std::thread::scope(|scope| {
+        let writer_handle = scope.spawn(|| writer.build_indexes_and_in_degree());
+        let hashes = crate::graph::scan::xml_sig_hashes(&universe.stats);
+        let idx = writer_handle
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("graph index builder thread panicked")));
+        (idx, hashes)
+    });
+    index_result?;
     let file_rows: anyhow::Result<Vec<FileFingerprint>> = universe
         .stats
         .iter()
@@ -1347,8 +1407,10 @@ pub(crate) fn build_graph_database_inner(
     writer.write_files(&file_rows)?;
     writer.write_casing_variants(&summary.casing_variant_objects)?;
     writer.write_unresolved_calls(&summary.unresolved_calls)?;
+    writer.write_dynamic_calls(&summary.dynamic_calls)?;
+    writer.write_dynamic_queries(&summary.dynamic_queries)?;
 
-    writer.finalize(meta)?;
+    writer.finalize_meta_and_analyze(meta)?;
     // Written by the BUILDER, not by whoever calls it. `finalize` stamps
     // `schema_version`, and the contract that an absent key means "nothing was
     // unread" rests on that version gating out older artefacts — so any caller who
@@ -1540,25 +1602,29 @@ fn insert_node_row(
     row: &NodeRow,
     id: &str,
     roots: Option<&bsl_search::WorkspaceRoots>,
+    aliases: &FxHashMap<String, bsl_search::FileKey>,
 ) -> anyhow::Result<()> {
     let dispatch = if row.dispatch.is_empty() { None } else { Some(row.dispatch.join(",")) };
-    let (file_root_id, file_path) = durable_file_key(roots, row.file.as_deref());
+    let (file_root_id, file_path) =
+        durable_file_key_with_aliases(roots, row.file.as_deref(), aliases);
     if row.file.is_some() && roots.is_some() && (file_root_id.is_none() || file_path.is_none()) {
         anyhow::bail!(
             "incremental graph node source is outside registered workspace roots: {}",
             row.file.as_deref().unwrap_or_default()
         );
     }
+    let name_lower = row.name.fold_lower();
     tx.prepare_cached(
         "INSERT OR IGNORE INTO nodes \
-         (id, kind, name, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
+         (id, kind, name, name_lower, qualified, module, file_root_id, file_path, name_offset, sig_end, src_start, \
           src_end, dispatch, is_export, addressable) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?
     .execute(params![
         id,
         row.kind,
         row.name,
+        name_lower,
         row.qualified,
         row.module,
         file_root_id,
@@ -1583,30 +1649,19 @@ pub(crate) struct BodyPatch {
     changed_paths: Vec<PathBuf>,
     metadata_node_prefixes: Vec<String>,
     clear_graph: bool,
+    /// The common modules whose body is in `changed_paths`, with the file that defines each now.
+    common_module_files: Vec<(String, String)>,
     xml_sig_hashes: FxHashMap<String, Option<u64>>,
     file_paths: FxHashMap<FileId, PathBuf>,
     unread: BTreeSet<PathBuf>,
     modules: usize,
 }
 
-/// The `Form.xml` descriptor beside a managed form's `Ext/Form/Module.bsl`, spelled with
-/// `/` separators like the descriptor paths it is compared with.
+/// The `Form.xml` (Designer) or `Form.form` (EDT) descriptor beside a managed form's
+/// module, spelled with `/` separators like the descriptor paths it is compared with.
 fn form_xml_for_module(module: &Path) -> Option<String> {
-    use bsl_conventions::{conventional_of, ConventionalName};
-    let form_dir = module.parent()?;
-    let is_module = module
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| conventional_of(name) == Some(ConventionalName::Module));
-    let is_form_dir = form_dir
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| conventional_of(name) == Some(ConventionalName::Form));
-    if !is_module || !is_form_dir {
-        return None;
-    }
-    let xml = form_dir.parent()?.join(ConventionalName::FormXml.canonical());
-    Some(xml.to_string_lossy().replace('\\', "/"))
+    let dialog = bsl_metadata::source_layout::managed_form_dialog_path_for_module(module)?;
+    Some(dialog.to_string_lossy().replace('\\', "/"))
 }
 
 #[cfg(test)]
@@ -1667,35 +1722,26 @@ pub(crate) fn local_metadata_delta(
                 found_owner = true;
             }
         }
-        if current_owner.is_some() || !previous_mdo_owners.is_empty() {
-            // The local MDO path proves a stable owner identity. Adding, deleting,
-            // or renaming the object can introduce consumers that have no persisted
-            // incoming edge yet, so keep those topology edits on the full-build path.
-            if previous_mdo_owners.len() != 1
-                || current_owner
-                    .is_none_or(|current| !previous_mdo_owners[0].eq_ignore_ascii_case(current))
-            {
-                return Ok(None);
-            }
+        if (current_owner.is_some() || !previous_mdo_owners.is_empty())
+            && (current_owner.is_some_and(|o| completeness::is_full_rebuild_only_mdo_owner(o))
+                || previous_mdo_owners
+                    .iter()
+                    .any(|o| completeness::is_full_rebuild_only_mdo_owner(o))
+                || previous_mdo_owners.len() != 1
+                || current_owner.is_none_or(|c| !previous_mdo_owners[0].eq_ignore_ascii_case(c)))
+        {
+            return Ok(None);
         }
-        // An MDO's forms can bind directly to its attributes. Reproject every form
-        // module owned by that object together with the catalog rows so data_binding
-        // edges are rebuilt from the same metadata generation.
-        let mdo_owners: Vec<_> =
-            owners.iter().filter(|owner| owner.starts_with("mdo/")).cloned().collect();
-        for (_file_id, module_path) in &universe.files {
-            let text = module_path.to_string_lossy().replace('\\', "/");
-            let Some((Some((kind, object)), form_name)) = ide::form_key_for_path(&text) else {
-                continue;
-            };
-            let owner_id = format!("mdo/{}/{}", kind.english_name(), object);
-            if !mdo_owners.iter().any(|owner| owner.eq_ignore_ascii_case(&owner_id)) {
-                continue;
-            }
-            owners.push(format!("form/{}/{form_name}", owner_id.trim_start_matches("mdo/")));
-            forms.push(module_path.clone());
-            found_owner = true;
-        }
+        // An MDO's forms can bind directly to its attributes; reproject forms owned
+        // by this XML's object together with its metadata rows.
+        completeness::collect_mdo_owned_forms(
+            &universe.files,
+            current_owner,
+            &previous_mdo_owners,
+            &mut owners,
+            &mut forms,
+        );
+        let mut matched_form_keys = Vec::new();
         for (_file_id, module_path) in &universe.files {
             let Some(xml_candidate) = form_xml_for_module(module_path) else { continue };
             if !xml.eq_ignore_ascii_case(&xml_candidate) {
@@ -1708,8 +1754,32 @@ pub(crate) fn local_metadata_delta(
                 |(kind, object)| format!("{}/{}", kind.english_name(), object),
             );
             owners.push(format!("form/{scope}/{form_name}"));
-            forms.push(module_path.clone());
+            matched_form_keys.push((owner, form_name));
             found_owner = true;
+        }
+        if !matched_form_keys.is_empty() {
+            for (_file_id, module_path) in &universe.files {
+                let text = module_path.to_string_lossy().replace('\\', "/");
+                let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
+                let same_key = matched_form_keys.iter().any(|(target_owner, target_form)| {
+                    stdx::case::eq_ignore_case(&form_name, target_form)
+                        && match (&owner, target_owner) {
+                            (None, None) => true,
+                            (Some((k1, o1)), Some((k2, o2))) => {
+                                k1 == k2 && stdx::case::eq_ignore_case(o1, o2)
+                            }
+                            _ => false,
+                        }
+                });
+                if same_key {
+                    let scope = owner.as_ref().map_or_else(
+                        || "common".to_owned(),
+                        |(kind, object)| format!("{}/{}", kind.english_name(), object),
+                    );
+                    owners.push(format!("form/{scope}/{form_name}"));
+                    forms.push(module_path.clone());
+                }
+            }
         }
         if !found_owner {
             return Ok(None);
@@ -1782,8 +1852,12 @@ pub(crate) fn compute_body_patch_with_metadata(
     }
     let files = &universe.files;
     let all_modules: Vec<ModuleId> = files.iter().map(|(f, _)| ModuleId::new(*f)).collect();
-    let paths: FxHashMap<FileId, String> =
-        files.iter().map(|(f, p)| (*f, p.to_string_lossy().replace('\\', "/"))).collect();
+    let paths: FxHashMap<FileId, String> = files
+        .iter()
+        .map(|(f, p)| {
+            (*f, universe.walked_path_for(p).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
     let file_paths: FxHashMap<FileId, PathBuf> =
         files.iter().map(|(f, p)| (*f, p.clone())).collect();
     let batches = plan_batches(universe, &all_modules, &file_paths, budget);
@@ -1797,11 +1871,11 @@ pub(crate) fn compute_body_patch_with_metadata(
         ),
     );
 
-    // Map changed canonical paths → ModuleIds, preserving file-id order so a new aux
-    // object's first-seen spelling matches a full build's.
+    // Map changed canonical paths → ModuleIds, preserving file-id order.
     let mut effective_changed_paths = changed_paths.to_vec();
-    let changed_mdo_owners: Vec<_> =
-        owner_ids.iter().filter(|owner| owner.starts_with("mdo/")).collect();
+    let changed_mdo_owners: Vec<_> = owner_ids.iter().filter(|o| o.starts_with("mdo/")).collect();
+    let owned = (&files, &changed_mdo_owners, form_paths);
+    completeness::append_owned_bsl_modules(owned.0, owned.1, owned.2, &mut effective_changed_paths);
     if !changed_mdo_owners.is_empty() {
         let conn =
             Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -1852,11 +1926,14 @@ pub(crate) fn compute_body_patch_with_metadata(
                 sig_hashes: FxHashMap::default(),
                 casing_variant_objects: Vec::new(),
                 unresolved_calls: Vec::new(),
+                dynamic_calls: Vec::new(),
+                dynamic_queries: Vec::new(),
             },
             changed_modules: Vec::new(),
             changed_paths: Vec::new(),
             metadata_node_prefixes: Vec::new(),
             clear_graph: false,
+            common_module_files: Vec::new(),
             xml_sig_hashes: FxHashMap::default(),
             file_paths,
             unread: BTreeSet::new(),
@@ -1932,6 +2009,8 @@ pub(crate) fn compute_body_patch_with_metadata(
             sig_hashes: summary.module_sig_hashes,
             casing_variant_objects: summary.casing_variant_objects,
             unresolved_calls: summary.unresolved_calls,
+            dynamic_calls: summary.dynamic_calls,
+            dynamic_queries: summary.dynamic_queries,
         }
     } else if changed_modules.is_empty() {
         ide::ReprojectedRows {
@@ -1940,6 +2019,8 @@ pub(crate) fn compute_body_patch_with_metadata(
             sig_hashes: FxHashMap::default(),
             casing_variant_objects: Vec::new(),
             unresolved_calls: Vec::new(),
+            dynamic_calls: Vec::new(),
+            dynamic_queries: Vec::new(),
         }
     } else {
         ide::reproject_changed_modules(
@@ -2100,12 +2181,24 @@ pub(crate) fn compute_body_patch_with_metadata(
     all_changed_paths.extend(effective_changed_paths.iter().cloned());
     all_changed_paths.sort();
     all_changed_paths.dedup();
+    // A common module is defined by its body when there is one and by its XML otherwise, so
+    // adding or removing the body moves an object that no reprojected row names.
+    let common_module_files = all_changed_paths
+        .iter()
+        .filter_map(|path| {
+            let scope = ide::scope_for_path(&path.to_string_lossy())?;
+            let name = scope.strip_prefix("common/")?;
+            let key = ide::graph_index::mdo_files_key(bsl_metadata::MdoType::CommonModule, name);
+            Some((format!("mdo/CommonModule/{name}"), mdo_files.get(&key)?.clone()))
+        })
+        .collect();
     Ok(BodyPatch {
         rows,
         changed_modules,
         changed_paths: all_changed_paths,
         metadata_node_prefixes,
         clear_graph: all_modules.is_empty(),
+        common_module_files,
         xml_sig_hashes: xml_observations
             .iter()
             .map(|(path, hash)| (path.to_string_lossy().into_owned(), *hash))
@@ -2276,6 +2369,7 @@ fn write_body_patch(
         changed_paths,
         metadata_node_prefixes,
         clear_graph,
+        common_module_files,
         xml_sig_hashes,
         file_paths,
         unread,
@@ -2283,6 +2377,11 @@ fn write_body_patch(
     } = patch;
     let stat_by_path: FxHashMap<String, &crate::graph::scan::FileStat> =
         universe.stats.iter().map(|s| (s.path.clone(), s)).collect();
+    let file_key_aliases = project
+        .search_roots
+        .as_ref()
+        .and_then(|roots| universe.file_key_aliases(roots))
+        .unwrap_or_default();
 
     let changed_path_strings: Vec<String> =
         changed_paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
@@ -2342,7 +2441,9 @@ fn write_body_patch(
         // lets a later first-module patch repopulate the complete projection.
         if *clear_graph {
             tx.execute("INSERT OR IGNORE INTO affected_degree SELECT to_id FROM edges", [])?;
-            tx.execute_batch("DELETE FROM edges; DELETE FROM nodes;")?;
+            tx.execute_batch(
+                "DELETE FROM edges; DELETE FROM nodes; DELETE FROM dynamic_calls; DELETE FROM dynamic_queries;",
+            )?;
         }
 
         if !metadata_node_prefixes.is_empty() {
@@ -2388,7 +2489,7 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],
@@ -2402,7 +2503,7 @@ fn write_body_patch(
                     WHERE (edges.to_id = p.prefix OR substr(edges.to_id, 1, length(p.prefix) + 1) = p.prefix || '/')
                       AND (
                         NOT EXISTS (SELECT 1 FROM metadata_current_nodes n WHERE n.id = edges.to_id)
-                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding')
+                        OR edges.kind IN ('contains','query_ref','manager_access','manager_creates','data_binding','subsystem_membership','role_reference','register_records')
                       )
                  )",
                 [],
@@ -2421,9 +2522,21 @@ fn write_body_patch(
             match row.kind {
                 "mdo" | "attribute" => {
                     let id = canonicalize_aux_id(&existing_mdo, &row.id);
-                    insert_node_row(tx, row, &id, project.search_roots.as_ref())?;
+                    insert_node_row(
+                        tx,
+                        row,
+                        &id,
+                        project.search_roots.as_ref(),
+                        &file_key_aliases,
+                    )?;
                 }
-                _ => insert_node_row(tx, row, &row.id, project.search_roots.as_ref())?,
+                _ => insert_node_row(
+                    tx,
+                    row,
+                    &row.id,
+                    project.search_roots.as_ref(),
+                    &file_key_aliases,
+                )?,
             }
         }
         // Re-insert the edges, canonicalising aux `to_id`s the same way.
@@ -2460,6 +2573,18 @@ fn write_body_patch(
              AND id NOT IN (SELECT from_id FROM edges)",
             [],
         )?;
+
+        for (id, file) in common_module_files {
+            let (file_root_id, file_path) = durable_file_key_with_aliases(
+                project.search_roots.as_ref(),
+                Some(file),
+                &file_key_aliases,
+            );
+            tx.execute(
+                "UPDATE nodes SET file_root_id = ?2, file_path = ?3 WHERE id = ?1",
+                params![canonicalize_aux_id(&existing_mdo, id), file_root_id, file_path],
+            )?;
+        }
 
         // Old and new edge targets include removed endpoints, metadata/form edges, and
         // targets that survive through another caller.
@@ -2546,7 +2671,10 @@ fn write_body_patch(
                 bsl_conventions::str_has_extension(
                     &path.to_string_lossy(),
                     bsl_conventions::XML_EXTENSION,
-                )
+                ) || path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(bsl_metadata::source_layout::is_edt_metadata_extension)
             }) {
                 let canonical = changed_path.to_string_lossy().into_owned();
                 let Some(stat) = stat_by_path.get(&canonical).copied() else { continue };
@@ -2613,33 +2741,14 @@ fn write_body_patch(
             write_unread_keys(tx, &carried)?;
         }
 
-        // Refresh the reverse index of unresolved calls for the reprojected modules:
-        // drop their old rows, insert their fresh ones. Unchanged modules' rows stay.
-        tx.execute(
-            "DELETE FROM unresolved_calls WHERE EXISTS (
-                 SELECT 1 FROM changed_file_keys changed
-                 WHERE changed.root_id = unresolved_calls.caller_root_id
-                   AND changed.path = unresolved_calls.caller_path
-             )",
-            [],
+        // Refresh the reverse index of unresolved calls and dynamic completeness tables.
+        completeness::refresh_auxiliary_tables_in_patch(
+            tx,
+            project.search_roots.as_ref(),
+            &rows.unresolved_calls,
+            &rows.dynamic_calls,
+            &rows.dynamic_queries,
         )?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO unresolved_calls \
-                 (target_scope, method_lower, caller_root_id, caller_path) \
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-            for (target_scope, method_lower, caller_file) in &rows.unresolved_calls {
-                let (Some(root_id), Some(path)) =
-                    durable_file_key(project.search_roots.as_ref(), Some(caller_file))
-                else {
-                    anyhow::bail!(
-                        "incremental unresolved call caller is outside registered workspace roots: {caller_file}"
-                    );
-                };
-                stmt.execute(params![target_scope, method_lower, root_id, path])?;
-            }
-        }
 
         // Refresh build metadata + derived counts; a clean incremental snapshot is
         // never force-stale.
@@ -2677,6 +2786,8 @@ fn write_body_patch(
         casing_variant_objects: rows.casing_variant_objects.clone(),
         // The reprojected modules' unresolved refs were refreshed in the patch above.
         unresolved_calls: rows.unresolved_calls.clone(),
+        dynamic_calls: rows.dynamic_calls.clone(),
+        dynamic_queries: rows.dynamic_queries.clone(),
     })
 }
 
@@ -2939,8 +3050,12 @@ fn plan_caller_delta(
                 let rows = stmt.query_map(params![scope, folded_scope, name], |r| {
                     Ok(bsl_search::FileKey::new(r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                 })?;
+                let bsl = bsl_conventions::BSL_EXTENSION;
                 for row in rows {
                     let key = row?;
+                    if !bsl_conventions::has_extension(Path::new(&key.path), bsl) {
+                        return Ok(None);
+                    }
                     let Some(path) = roots.and_then(|roots| roots.resolve_walked(&key)) else {
                         return Ok(None);
                     };
@@ -2954,18 +3069,13 @@ fn plan_caller_delta(
     let changed_files: std::collections::BTreeSet<&str> =
         sig_changed.iter().map(|(f, _)| *f).collect();
 
-    // A signature change in an event-subscription handler module can invalidate its
-    // config-level `mdo -> method` subscription edge — but that edge's source is an
-    // `mdo` node, which the resolved-caller fan-out below never selects (it asks for
-    // BSL source by kind), and the body-only reproject never re-derives Phase F.
-    // Bail to a full rebuild so a removed/unexported/renamed handler cannot leave a
-    // dangling subscription edge.
+    // `mdo` rows can change if a subscription or scheduled job handler signature changes.
     {
         let mut stmt = conn.prepare(
             "SELECT 1 FROM edges e JOIN nodes n1 ON e.to_id = n1.id \
              JOIN changed_file_keys changed ON changed.root_id = n1.file_root_id \
                  AND changed.path = n1.file_path \
-             WHERE n1.kind = 'method' AND e.kind = 'event_subscription' LIMIT 1",
+             WHERE n1.kind = 'method' AND e.kind IN ('event_subscription', 'scheduled_job') LIMIT 1",
         )?;
         if stmt.exists([])? {
             return Ok(None);
@@ -4103,8 +4213,16 @@ mod tests {
         .join("\n")
     }
 
-    const GRAPH_TABLES: [&str; 6] =
-        ["nodes", "edges", "in_degree", "meta", "files", "unresolved_calls"];
+    const GRAPH_TABLES: [&str; 8] = [
+        "nodes",
+        "edges",
+        "in_degree",
+        "meta",
+        "files",
+        "unresolved_calls",
+        "dynamic_calls",
+        "dynamic_queries",
+    ];
 
     #[test]
     fn a_table_dump_tells_apart_what_a_projection_would_merge() {

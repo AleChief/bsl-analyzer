@@ -697,6 +697,179 @@ fn a_literal_containing_a_keyword_is_not_an_operator() {
     assert_eq!(*op, BinaryOp::Eq);
 }
 
+/// `{…}` makes a join optional for the data composition; the query reads the same table
+/// under the same alias and condition.
+#[test]
+fn joins_in_braces_lower_like_the_same_joins_without_them() {
+    let joins_of = |sdbl: &str| {
+        let hir = lower_query(sdbl);
+        hir.joins
+            .iter()
+            .map(|join| {
+                (
+                    join.join_type,
+                    join.table.full_name.clone(),
+                    join.table.alias.as_ref().map(|alias| alias.to_string()),
+                    join.condition.is_some(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let braced = "ВЫБРАТЬ Т.Код ИЗ Справочник.Валюты КАК Т \
+                  {ЛЕВОЕ СОЕДИНЕНИЕ РегистрСведений.Курсы КАК К \
+                       {ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Банки КАК Б ПО К.Банк = Б.Ссылка} \
+                   ПО К.Валюта = Т.Ссылка \
+                   ПОЛНОЕ СОЕДИНЕНИЕ Справочник.Страны КАК С ПО С.Валюта = Т.Ссылка \
+                       {ЛЕВОЕ СОЕДИНЕНИЕ Справочник.Города КАК Г ПО Г.Страна = С.Ссылка}} \
+                  ПРАВОЕ СОЕДИНЕНИЕ Справочник.Счета КАК Сч ПО Сч.Валюта = Т.Ссылка";
+
+    let joins = joins_of(braced);
+
+    assert_eq!(joins, joins_of(&braced.replace(['{', '}'], "")));
+    let read: Vec<_> = joins.iter().map(|(kind, table, ..)| (*kind, table.as_str())).collect();
+    assert_eq!(
+        read,
+        [
+            (JoinType::Inner, "Справочник.Банки"),
+            (JoinType::Left, "РегистрСведений.Курсы"),
+            (JoinType::Full, "Справочник.Страны"),
+            (JoinType::Left, "Справочник.Города"),
+            (JoinType::Right, "Справочник.Счета"),
+        ]
+    );
+}
+
+#[test]
+fn comments_in_braced_join_extension_do_not_change_join_type() {
+    for query in [
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Товары КАК Т \
+         {ВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Группы КАК Г ПО Г.Ссылка = Т.Группа // Полное наименование\n}",
+        "ВЫБРАТЬ Т.Код ИЗ Справочник.Товары КАК Т \
+         {// Левое примечание\nВНУТРЕННЕЕ СОЕДИНЕНИЕ Справочник.Группы КАК Г ПО Г.Ссылка = Т.Группа}",
+    ] {
+        let plain = query.replace(['{', '}'], "");
+        assert_eq!(lower_query(&plain).joins[0].join_type, JoinType::Inner, "{plain}");
+        assert_eq!(lower_query(query).joins[0].join_type, JoinType::Inner, "{query}");
+    }
+}
+
+#[test]
+fn an_error_after_a_lone_not_is_not_an_operand() {
+    // Узел ошибки стоит в пропуске после `НЕ`, между операндами сравнения: принятый
+    // за операнд, он становился бы правой частью вместо литерала.
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ Т.А ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код НЕ = 1");
+
+    let Some(ExprHir::BinaryOp { lhs, rhs, .. }) = hir.where_clause.as_ref() else {
+        panic!("ожидалось сравнение в ГДЕ");
+    };
+    assert!(matches!(lhs.as_ref(), ExprHir::ColumnRef { .. }), "{lhs:?}");
+    assert!(matches!(rhs.as_ref(), ExprHir::Literal { .. }), "{rhs:?}");
+}
+
+#[test]
+fn a_branch_without_then_keeps_its_value_and_the_rest_of_the_query() {
+    // Узел ошибки стоит между условием и значением: принятый за результат ветки, он
+    // вытеснял бы само значение.
+    use crate::hir::ExprHir;
+
+    let hir = lower_query(
+        "ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 Т.Сумма ИНАЧЕ 0 КОНЕЦ КАК П \
+         ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1",
+    );
+
+    assert_eq!(hir.from.len(), 1);
+    assert_eq!(hir.from[0].full_name, "Справочник.Валюты");
+    assert!(hir.where_clause.is_some());
+    let field = &hir.select.fields[0];
+    assert_eq!(field.alias.as_ref().map(|alias| alias.as_str()), Some("П"));
+    let ExprHir::Case { when_clauses, else_expr, .. } = &field.expr else {
+        panic!("ожидался ВЫБОР: {:?}", field.expr);
+    };
+    assert_eq!(when_clauses.len(), 1);
+    assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+    assert!(else_expr.is_some());
+}
+
+#[test]
+fn a_branch_without_a_value_is_not_a_branch() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 ИНАЧЕ 0 КОНЕЦ ИЗ Т КАК Т");
+
+    let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+    };
+    assert!(when_clauses.is_empty(), "{when_clauses:?}");
+    assert!(else_expr.is_some());
+}
+
+#[test]
+fn text_beside_the_result_of_a_branch_is_not_the_result() {
+    use crate::hir::ExprHir;
+
+    for branch in
+        ["Т.Код ЕСТЬ 5 ТОГДА Т.Сумма", "Т.Код = 1 5 ТОГДА Т.Сумма", "Т.Код = 1 ТОГДА Т.Сумма 5"]
+    {
+        let hir = lower_query(&format!("ВЫБРАТЬ ВЫБОР КОГДА {branch} ИНАЧЕ 0 КОНЕЦ ИЗ Т КАК Т"));
+
+        let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+            panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+        };
+        assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+        assert!(matches!(else_expr.as_deref(), Some(ExprHir::Literal { .. })), "{else_expr:?}");
+    }
+}
+
+#[test]
+fn an_unclosed_case_without_else_has_no_phantom_else_in_hir() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 ТОГДА 2 ИЗ Т КАК Т");
+
+    let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+    };
+    assert_eq!(when_clauses.len(), 1);
+    assert!(else_expr.is_none(), "expected no else_expr, got {else_expr:?}");
+}
+
+#[test]
+fn a_typo_instead_of_inner_end_keeps_outer_else_in_hir() {
+    use crate::hir::ExprHir;
+
+    let hir =
+        lower_query("SELECT CASE WHEN A THEN CASE WHEN B THEN 1 ELSE 2 EDN ELSE 3 END AS R FROM T");
+
+    let ExprHir::Case { else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("expected outer CASE: {:?}", hir.select.fields[0].expr);
+    };
+    assert!(
+        matches!(else_expr.as_deref(), Some(ExprHir::Literal { .. })),
+        "expected outer ELSE literal, got {else_expr:?}"
+    );
+}
+
+#[test]
+fn an_unclosed_case_in_when_condition_keeps_outer_then_and_else_in_hir() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query(
+        "SELECT CASE WHEN CASE WHEN B THEN TRUE ELSE FALSE THEN 3 ELSE 4 END AS R FROM T",
+    );
+
+    let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("expected outer CASE: {:?}", hir.select.fields[0].expr);
+    };
+    assert_eq!(when_clauses.len(), 1, "{when_clauses:?}");
+    assert!(matches!(when_clauses[0].result, ExprHir::Literal { .. }), "{when_clauses:?}");
+    assert!(
+        matches!(else_expr.as_deref(), Some(ExprHir::Literal { .. })),
+        "expected outer ELSE literal, got {else_expr:?}"
+    );
+}
+
 #[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
@@ -1074,6 +1247,42 @@ fn hierarchical_catalog_parent_field_is_resolved() {
         !unresolved.contains(&"Родитель"),
         "Родитель must not be highlighted as unresolved: {unresolved:?}"
     );
+}
+
+#[test]
+fn a_task_description_is_a_field_of_its_query_table() {
+    let unknown_fields = |description_length: u32| -> Vec<String> {
+        let task_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.20">
+    <Task uuid="00000000-0000-0000-0000-000000000000">
+        <Properties>
+            <Name>ЗадачаИсполнителя</Name>
+            <DescriptionLength>{description_length}</DescriptionLength>
+        </Properties>
+    </Task>
+</MetaDataObject>"#
+        );
+        let mut config = bsl_metadata::Configuration::new("TestConfig");
+        config.add_metadata_object(bsl_metadata::xml_parser::parse_task_xml(&task_xml).unwrap());
+
+        let query = "ВЫБРАТЬ Задачи.Наименование, Задачи.НетТакогоПоля \
+                     ИЗ Задача.ЗадачаИсполнителя КАК Задачи";
+        let package =
+            lower_sdbl_to_hir(&parser::parse_sdbl(query), Some(std::sync::Arc::new(config)));
+        package
+            .all_diagnostics()
+            .filter_map(|diag| match diag {
+                crate::diagnostics::SdblDiagnostic::UnknownField { field_name, .. } => {
+                    Some(field_name.to_string())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+
+    assert_eq!(unknown_fields(150), ["НетТакогоПоля"]);
+    assert_eq!(unknown_fields(0), ["Наименование", "НетТакогоПоля"]);
 }
 
 const CHART_OF_CALCULATION_TYPES_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1755,12 +1964,11 @@ fn test_join_paren_field_resolution() {
     let ast = parser::parse_sdbl(query);
 
     let mut config = bsl_metadata::Configuration::new("Test");
-    let catalog = bsl_metadata::MetadataObject {
-        mdo_type: bsl_metadata::MdoType::Catalog,
-        name: "Валюты".to_string(),
-        name_en: None,
-        read_properties: Default::default(),
-        attributes: vec![
+    let catalog = bsl_metadata::MetadataObject::with_details(
+        bsl_metadata::MdoType::Catalog,
+        "Валюты",
+        None,
+        vec![
             bsl_metadata::Attribute {
                 name: "Ссылка".to_string(),
                 name_en: Some("Ref".to_string()),
@@ -1775,26 +1983,7 @@ fn test_join_paren_field_resolution() {
                 attr_type: bsl_metadata::AttributeType::String { length: Some(10) },
             },
         ],
-        tabular_sections: vec![],
-        children: vec![],
-        enum_values: vec![],
-        predefined_items: vec![],
-        predefined_unread: false,
-        predefined_read: false,
-        check_unique: false,
-        code_series: bsl_metadata::CodeSeries::default(),
-        constant_type: None,
-        register_records: vec![],
-        max_ext_dimension_count: None,
-        uuid: None,
-        object_belonging: bsl_metadata::ObjectBelonging::Own,
-        extended_configuration_object: None,
-        common_attributes: Vec::new(),
-        independent_separators: Vec::new(),
-        common_attributes_open: false,
-        known_absent_standard_attributes: Vec::new(),
-        unknown_conditional_standard_attributes: Vec::new(),
-    };
+    );
     config.add_metadata_object(catalog);
 
     let package = lower_sdbl_to_hir(&ast, Some(std::sync::Arc::new(config)));

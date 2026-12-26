@@ -31,10 +31,13 @@ remains an unchanged extract of the 1C platform help archives.
 ```
 
 `min_version` and `max_version` are optional inclusive bounds for the target
-method's documented minimum platform version. Loading rejects malformed
-entries, missing or ambiguous RU/EN targets, duplicate parameter overrides,
-out-of-range parameter indices, invalid bounds, and duplicate type-list
-members. Applying an override changes only the selected parameter type list;
+method's documented minimum platform version. An override whose type the corpus
+does not have is skipped: the help of an older platform lacks what was added
+later. Loading rejects malformed
+entries, missing methods of a present type, ambiguous RU/EN targets, duplicate
+parameter overrides, out-of-range parameter indices, invalid bounds, and
+duplicate type-list members. Applying an override changes only the selected
+parameter type list;
 method IDs and method ordering remain those of the extracted data.
 
 ## Global function parameter override schema
@@ -60,7 +63,10 @@ method IDs and method ordering remain those of the extracted data.
 
 An entry of the form `"Семейство: *"` in `replacement_type_list` (in either
 section) stands for every extracted type whose name starts with `Семейство: `,
-in extract order — `"ОбъектМетаданных: *"` is each `ОбъектМетаданных: <Вид>`.
+in extract order — `"ОбъектМетаданных: *"` is each `ОбъектМетаданных: <Вид>` —
+and, where the extract has such a type, for the bare `Семейство` after them: a
+value of the family whose kind is not known, as `Метаданные.НайтиПоПолномуИмени()`
+returns it in the built-in facts.
 It is meant for a parameter documented as a whole family: listing some seventy
 kinds by hand in each override would repeat them and drift from the extract when
 it is regenerated. A wildcard that matches no extracted type is rejected.
@@ -255,12 +261,12 @@ so documentation lookups do not alias an existing property.
   "method_parameter_overrides": [],
   "type_property_corrections": [
     {
-      "type": "SpreadsheetDocumentRange",
-      "name": "Значение",
-      "is_readonly": true,
-      "property_types": ["Произвольный"],
-      "evidence_source": "runtime probe showing the platform refuses the write",
-      "rationale": "the help page omits the mark the runtime enforces"
+      "type": "FormButton",
+      "name": "СочетаниеКлавиш",
+      "is_readonly": false,
+      "property_types": ["СочетаниеКлавиш"],
+      "evidence_source": "runtime probe showing the platform accepts the write and reads it back",
+      "rationale": "the help page marks a writable property «Только чтение»"
     }
   ]
 }
@@ -296,6 +302,12 @@ correction then does not apply to it and the corpus still loads. A misspelt
 target therefore has no runtime symptom, so the curated entries are guarded by
 the tests over the built-in facts (`crates/bsl-platform/tests/bundled_facts.rs`),
 which fail if a target stops resolving.
+
+An entry is redundant only when every corpus the overlay meets already carries
+the fact. The built-in facts come from the 1C:EDT model and the help of an
+installed platform from its own files, so a fact that is right in the first can
+still be wrong in the second. Such an entry stays, and `bundled_facts.rs` lists
+it by name among those the built-in facts do not need.
 
 ## Method return type correction schema
 

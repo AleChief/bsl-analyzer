@@ -93,7 +93,8 @@ mod heap_estimate {
             CallTarget::ManagerAccess { object_name, method_name, .. } => {
                 name_bytes(object_name) + method_name.as_ref().map_or(0, name_bytes)
             }
-            CallTarget::ThisObjectMethod { method_name } => name_bytes(method_name),
+            CallTarget::ThisObjectMethod { method_name }
+            | CallTarget::DynamicMethod { method_name, .. } => name_bytes(method_name),
             CallTarget::RegisterMovement { register_name } => name_bytes(register_name),
             CallTarget::Local { .. } | CallTarget::Unresolved => 0,
         }
@@ -213,7 +214,7 @@ pub fn module_call_summary_heap(summary: &Arc<crate::call_graph::ModuleCallSumma
 // so a trim never costs a later request a re-derivation. (`module_bodies` below
 // stays low — it is the heavy lowered HIR, needed only while a module's own file is
 // analyzed.)
-#[salsa::tracked(lru = 65536, heap_size = heap_estimate::module_data_heap, returns(ref))]
+#[salsa::tracked(eviction(policy = sieve, capacity = 65536), heap_size = heap_estimate::module_data_heap, returns(ref))]
 pub fn module_data_query<'db>(
     db: &'db dyn DefDatabase,
     file_id_input: FileIdInput<'db>,
@@ -751,8 +752,63 @@ pub fn module_call_summary_query<'db>(
         item_tree,
         module_bodies,
         form_handlers,
+        Some(&module_metadata),
         &mut || db.unwind_if_revision_cancelled(),
     ))
+}
+
+/// Manager-collection names (exact normalized spellings) shadowed by the typed main
+/// attribute's owner object or register on an ordinary form (`FormType::Ordinary`),
+/// resolved lazily via `ConfigsDatabase`.
+///
+/// Ordinary forms expose their main object/register visible fields as bare names (without
+/// `independent_separators`, which belong only to the object's own module), while
+/// `ModuleMetadata.mdo` is intentionally empty for `FormModule`.
+pub(crate) fn ordinary_form_main_manager_shadows(
+    db: &dyn crate::configs::ConfigsDatabase,
+    module_id: ModuleId,
+) -> FxHashSet<intern::NormName> {
+    let mut shadows = FxHashSet::default();
+    let meta = db.module_metadata(module_id);
+    if meta.module_type != bsl_metadata::ModuleType::FormModule {
+        return shadows;
+    }
+    let Some(form) = meta.form.as_deref().filter(|form| form.is_ordinary()) else {
+        return shadows;
+    };
+    let Some(main_attr) = form.main_attribute() else {
+        return shadows;
+    };
+    let record = |name: &str| {
+        if crate::body::ManagerType::from_name(name).is_some() {
+            shadows.insert(intern::NormName::intern(name));
+        }
+    };
+    match &main_attr.attr_type {
+        bsl_metadata::AttributeType::Ref { mdo_type, name }
+            if crate::ty::MetadataKind::object_kind_for(*mdo_type).is_some() =>
+        {
+            if let Some(mdo) = db.resolve_metadata_object(module_id.file_id, *mdo_type, name) {
+                crate::call_graph::for_each_mdo_member_name(&mdo, false, record);
+            }
+        }
+        bsl_metadata::AttributeType::Ref { mdo_type, name }
+            if crate::ty::MetadataKind::record_set_kind_for(*mdo_type).is_some() =>
+        {
+            if let Some(reg) = db.resolve_register(module_id.file_id, *mdo_type, name) {
+                crate::call_graph::for_each_register_member_name(&reg, record);
+            }
+        }
+        bsl_metadata::AttributeType::InformationRegisterRecordManager { name } => {
+            if let Some(reg) =
+                db.resolve_register(module_id.file_id, MdoType::InformationRegister, name)
+            {
+                crate::call_graph::for_each_register_member_name(&reg, record);
+            }
+        }
+        _ => {}
+    }
+    shadows
 }
 
 #[salsa::tracked(
@@ -774,6 +830,7 @@ pub fn resolved_module_summary_query<'db>(
 
     let summary = db.module_call_summary(module_id);
     let resolver = crate::resolver::Resolver::with_workspace_scope(module_id);
+    let mut ordinary_shadows: Option<FxHashSet<intern::NormName>> = None;
 
     let mut edges = Vec::with_capacity(summary.call_edges.len());
     for edge in &summary.call_edges {
@@ -811,6 +868,7 @@ pub fn resolved_module_summary_query<'db>(
                 manager_type,
                 object_name,
                 method_name: Some(method_name),
+                ..
             } => match resolver.resolve_manager_method(db, *manager_type, object_name, method_name)
             {
                 // A user manager-module method on a fully-literal `Коллекция.Объект.Метод()`
@@ -836,15 +894,28 @@ pub fn resolved_module_summary_query<'db>(
                     manager_edge_kind(*manager_type, method_name.as_str()),
                 ),
             },
-            // A bare `Справочники.X` reference (no method) touches the object.
-            CallTarget::ManagerAccess { manager_type, object_name, method_name: None } => (
-                ResolvedTarget::Mdo {
-                    mdo_type: manager_type.to_mdo_type(),
-                    object_name: object_name.clone(),
-                },
-                EdgeProvenance::Inferred,
-                EdgeKind::ManagerAccess,
-            ),
+            // A bare `Справочники.X` reference (no method) touches the object, unless
+            // shadowed by the typed main attribute's owner on an ordinary form.
+            CallTarget::ManagerAccess {
+                manager_type,
+                object_name,
+                method_name: None,
+                collection_name,
+            } => {
+                let shadows = ordinary_shadows
+                    .get_or_insert_with(|| ordinary_form_main_manager_shadows(db, module_id));
+                if collection_name.is_some_and(|name| shadows.contains(&name)) {
+                    continue;
+                }
+                (
+                    ResolvedTarget::Mdo {
+                        mdo_type: manager_type.to_mdo_type(),
+                        object_name: object_name.clone(),
+                    },
+                    EdgeProvenance::Inferred,
+                    EdgeKind::ManagerAccess,
+                )
+            }
             // A `Движения.<Регистр>` movement touch: resolve the register name to its
             // metadata type from config. The edge is about the register object it touches.
             CallTarget::RegisterMovement { register_name } => {
@@ -863,7 +934,9 @@ pub fn resolved_module_summary_query<'db>(
             }
             // A `ЭтотОбъект` call that reached here is a platform object method
             // (local user methods were already resolved at extraction time).
-            CallTarget::ThisObjectMethod { .. } | CallTarget::Unresolved => (
+            CallTarget::ThisObjectMethod { .. }
+            | CallTarget::DynamicMethod { .. }
+            | CallTarget::Unresolved => (
                 ResolvedTarget::Unresolved(edge.target.clone()),
                 EdgeProvenance::Unresolved,
                 edge.kind,
@@ -1179,6 +1252,7 @@ pub(crate) fn project_module_query_edges(
 /// `Mdo`/`Attribute` spellings in a deterministic order.
 pub(crate) struct ModuleQueryRefs {
     sites: Vec<QueryRefSite>,
+    pub(crate) dynamic_query_nodes: Vec<GraphNode>,
 }
 
 struct QueryRefSite {
@@ -1189,14 +1263,20 @@ struct QueryRefSite {
     attrs: Vec<(MdoType, String, String)>,
 }
 
-/// Whether a BSL source slice can possibly contain an SDBL query literal.
+/// Whether a BSL source slice can possibly contain an SDBL query literal or a dynamic
+/// `Query` / `Запрос` construction.
 ///
 /// [`crate::body::lower::utils::looks_like_sdbl`] only accepts string literals whose
-/// first word is `ВЫБРАТЬ`, `SELECT`, `УНИЧТОЖИТЬ`, or `DROP`. A slice without `"` holds
-/// no string literal at all; a slice with neither `+` (string concatenation that could
-/// split a keyword) nor `#` (preprocessor tearing a literal) cannot match unless one of
-/// those four keywords appears in its text.
+/// first word is `ВЫБРАТЬ`, `SELECT`, `УНИЧТОЖИТЬ`, or `DROP`, while
+/// [`crate::dynamic_query::body_has_dynamic_query`] also inspects `Запрос`/`Query`
+/// constructors and `.Текст`/`.Text` assignments. Any slice naming `запрос`/`query`, or
+/// holding `"` alongside `+`/`#`/one of the four SDBL verbs, passes through.
 fn slice_may_contain_sdbl(slice: &str) -> bool {
+    if stdx::case::contains_ignore_case(slice, "запрос")
+        || stdx::case::contains_ignore_case(slice, "query")
+    {
+        return true;
+    }
     if !slice.contains('"') {
         return false;
     }
@@ -1227,11 +1307,16 @@ fn push_package_query_refs(
         query.hir.collect_referenced_objects(&mut referenced);
     }
     let dereferenced = resolve_dereference_chains(db, module.file_id, chains, &mut attrs);
-    // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ` is a read only when the configuration
-    // declares it; the declared spelling joins the FROM tables below.
+    let has_config = db.file_has_visible_config(module.file_id);
+    // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ`/`ССЫЛКА` is a read when the configuration
+    // declares it, or directly when analysing an external object with no visible configuration.
     let named = referenced.into_iter().filter_map(|(mdo_type, name)| {
-        db.resolve_metadata_object(module.file_id, mdo_type, &name)
-            .map(|object| (mdo_type, object.name.clone()))
+        if has_config {
+            db.resolve_metadata_object(module.file_id, mdo_type, &name)
+                .map(|object| (mdo_type, object.name.clone()))
+        } else {
+            Some((mdo_type, name))
+        }
     });
     let tables = resolved
         .into_iter()
@@ -1262,12 +1347,13 @@ pub(crate) fn collect_module_query_refs(
     let file_id = module.file_id;
     let text = base_db::file_text_unmemoized(db, file_id);
     if !slice_may_contain_sdbl(&text) {
-        return ModuleQueryRefs { sites: Vec::new() };
+        return ModuleQueryRefs { sites: Vec::new(), dynamic_query_nodes: Vec::new() };
     }
 
     let item_tree = db.item_tree_ref(file_id);
     let mut method_spans: Vec<(usize, usize)> = Vec::new();
     let mut sites = Vec::new();
+    let mut dynamic_query_nodes = Vec::new();
 
     for item in item_tree.methods() {
         let range = item.source_range();
@@ -1281,11 +1367,17 @@ pub(crate) fn collect_module_query_refs(
         let method_input =
             crate::MethodIdInput::new(db, crate::MethodId { module, local_id: item.key() });
         let body = db.method_body_ref(method_input);
+        let from = GraphNode::Method(crate::MethodId { module, local_id: item.key() });
+        if crate::dynamic_query::body_has_dynamic_query(
+            body,
+            crate::common_module_ref::EnvScope::all(),
+        ) {
+            dynamic_query_nodes.push(from.clone());
+        }
         let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body);
         if packages.is_empty() {
             continue;
         }
-        let from = GraphNode::Method(crate::MethodId { module, local_id: item.key() });
         for package in &packages {
             push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }
@@ -1311,13 +1403,19 @@ pub(crate) fn collect_module_query_refs(
     if module_code_may_have_sdbl {
         let file_id_input = base_db::FileIdInput::new(db, file_id);
         let lower = module_code_lower_query(db, file_id_input);
+        if crate::dynamic_query::body_has_dynamic_query(
+            &lower.body,
+            crate::common_module_ref::EnvScope::all(),
+        ) {
+            dynamic_query_nodes.push(GraphNode::ModuleCode(module));
+        }
         let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, &lower.body);
         for package in &packages {
             push_package_query_refs(db, module, GraphNode::ModuleCode(module), package, &mut sites);
         }
     }
 
-    ModuleQueryRefs { sites }
+    ModuleQueryRefs { sites, dynamic_query_nodes }
 }
 
 /// Collect a module's query reads directly from its already-lowered `module_bodies_ref`
@@ -1330,7 +1428,15 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
     let file_id = module.file_id;
     let module_bodies = db.module_bodies_ref(module);
     let mut sites = Vec::new();
+    let mut dynamic_query_nodes = Vec::new();
     for (local_id, body) in module_bodies.iter_bodies() {
+        let from = GraphNode::Method(crate::MethodId { module, local_id });
+        if crate::dynamic_query::body_has_dynamic_query(
+            body,
+            module_bodies.method_env_scope(local_id),
+        ) {
+            dynamic_query_nodes.push(from.clone());
+        }
         if body.sdbl_exprs().next().is_none() {
             continue;
         }
@@ -1338,12 +1444,17 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
         if packages.is_empty() {
             continue;
         }
-        let from = GraphNode::Method(crate::MethodId { module, local_id });
         for package in &packages {
             push_package_query_refs(db, module, from.clone(), package, &mut sites);
         }
     }
     if let Some(module_code) = module_bodies.module_code() {
+        if crate::dynamic_query::body_has_dynamic_query(
+            module_code,
+            crate::common_module_ref::EnvScope::all(),
+        ) {
+            dynamic_query_nodes.push(GraphNode::ModuleCode(module));
+        }
         if module_code.sdbl_exprs().next().is_some() {
             let packages =
                 crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, module_code);
@@ -1358,7 +1469,7 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
             }
         }
     }
-    ModuleQueryRefs { sites }
+    ModuleQueryRefs { sites, dynamic_query_nodes }
 }
 
 /// Follow each dereference chain through the configuration: every object it passes is
@@ -1374,7 +1485,7 @@ fn resolve_dereference_chains(
     chains: Vec<(MdoType, String, Vec<String>)>,
     attrs: &mut Vec<(MdoType, String, String)>,
 ) -> Vec<(MdoType, String)> {
-    use bsl_metadata::{is_standard_attribute_name, AttributeType};
+    use bsl_metadata::{is_standard_attribute_for, AttributeType};
 
     let resolver = crate::sdbl_cache::DbSdblResolver::new(db, file_id);
     let mut tables = Vec::new();
@@ -1393,8 +1504,11 @@ fn resolve_dereference_chains(
             }) else {
                 break;
             };
-            let is_standard = is_standard_attribute_name(&attribute.name)
-                || attribute.name_en.as_deref().is_some_and(is_standard_attribute_name);
+            let is_standard = is_standard_attribute_for(mdo_type, &attribute.name)
+                || attribute
+                    .name_en
+                    .as_deref()
+                    .is_some_and(|name_en| is_standard_attribute_for(mdo_type, name_en));
             if !is_standard {
                 attrs.push((mdo_type, object.name.clone(), attribute.name.clone()));
             }
@@ -1601,7 +1715,9 @@ pub fn method_outbound_facts(
             b.creates,
         ))
     });
-    manager_refs.dedup();
+    let mut seen_managers = FxHashSet::default();
+    manager_refs
+        .retain(|m| seen_managers.insert((m.mdo_type, m.object_name.fold_lower(), m.creates)));
     query_reads.sort_by(|a, b| (a.0.english_name(), &a.1).cmp(&(b.0.english_name(), &b.1)));
     query_attr_reads
         .sort_by(|a, b| (a.0.english_name(), &a.1, &a.2).cmp(&(b.0.english_name(), &b.1, &b.2)));

@@ -48,6 +48,35 @@ pub(crate) fn child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option
     find_child(node, tag).and_then(|n| n.text())
 }
 
+pub(crate) fn edt_find_child<'a>(
+    node: roxmltree::Node<'a, 'a>,
+    tag: &str,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    node.children().find(|n| {
+        n.is_element() && n.tag_name().namespace().is_none() && n.tag_name().name() == tag
+    })
+}
+
+pub(crate) fn edt_child_text<'a>(node: roxmltree::Node<'a, 'a>, tag: &str) -> Option<&'a str> {
+    edt_find_child(node, tag).and_then(|n| n.text())
+}
+
+/// Read an EDT child element's trimmed non-empty text, or return `default` ONLY when the
+/// element is absent (`None`) and `use_default` is true. An explicitly present empty tag
+/// (e.g. `<codeType/>`) yields `None` so it never substitutes an EMF default.
+pub(crate) fn edt_child_text_or_default(
+    node: roxmltree::Node<'_, '_>,
+    tag: &str,
+    use_default: bool,
+    default: &str,
+) -> Option<String> {
+    match edt_find_child(node, tag) {
+        Some(child) => child.text().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+        None if use_default => Some(default.to_owned()),
+        None => None,
+    }
+}
+
 pub(crate) fn parse_object_belonging(props: roxmltree::Node<'_, '_>) -> ObjectBelonging {
     match find_child(props, "ObjectBelonging") {
         None => ObjectBelonging::Own,
@@ -94,15 +123,35 @@ pub(crate) fn find_mdo_element<'a>(
 
 pub(crate) const EDT_MDCLASS_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass";
 pub(crate) const EDT_MDCLASS_EXT_NS: &str = "http://g5.1c.ru/v8/dt/metadata/mdclass/extension";
+pub(crate) const EDT_FORM_NS: &str = "http://g5.1c.ru/v8/dt/form";
 
 pub(crate) fn is_edt_mdclass_root(root: roxmltree::Node<'_, '_>) -> bool {
     matches!(root.tag_name().namespace(), Some(EDT_MDCLASS_NS | EDT_MDCLASS_EXT_NS))
 }
 
+pub(crate) fn is_edt_form_root(root: roxmltree::Node<'_, '_>) -> bool {
+    root.tag_name().namespace() == Some(EDT_FORM_NS) && root.tag_name().name() == "Form"
+}
+
+pub(crate) fn edt_extension_node<'a>(
+    root: roxmltree::Node<'a, 'a>,
+) -> Option<roxmltree::Node<'a, 'a>> {
+    edt_find_child(root, "extension")
+}
+
+/// Whether an EDT `<extension xsi:type="mdclassExtension:...">` element marks `tag`
+/// with an active `MdPropertyState` (`Checked`, `Extended`, or `Notify`).
+/// Used to apply EMF default values on omitted properties of `Adopted` EDT objects
+/// while leaving `None` / absent properties unstated for base inheritance.
+pub(crate) fn edt_extension_prop_active(ext: Option<roxmltree::Node<'_, '_>>, tag: &str) -> bool {
+    ext.and_then(|node| edt_child_text(node, tag))
+        .is_some_and(|state| matches!(state.trim(), "Checked" | "Extended" | "Notify"))
+}
+
 pub(crate) fn parse_edt_extension_ownership(
     root: roxmltree::Node<'_, '_>,
 ) -> (ObjectBelonging, Option<Uuid>) {
-    let belonging = match find_child(root, "objectBelonging") {
+    let belonging = match edt_find_child(root, "objectBelonging") {
         None => ObjectBelonging::Own,
         Some(node) => match node.text().map(str::trim) {
             Some("Native" | "Own") => ObjectBelonging::Own,
@@ -110,19 +159,277 @@ pub(crate) fn parse_edt_extension_ownership(
             _ => ObjectBelonging::Unknown,
         },
     };
-    let extends = child_text(root, "extendedConfigurationObject").and_then(|raw| {
-        Uuid::parse_str(raw.trim())
-            .inspect_err(|err| {
-                tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");
-            })
-            .ok()
-    });
+    let extends = root
+        .attribute("extendedConfigurationObject")
+        .or_else(|| edt_child_text(root, "extendedConfigurationObject"))
+        .and_then(|raw| {
+            Uuid::parse_str(raw.trim())
+                .inspect_err(|err| {
+                    tracing::warn!(uuid_raw = %raw, %err, "ignored malformed extendedConfigurationObject");
+                })
+                .ok()
+        });
     (belonging, extends)
 }
 
 pub(crate) fn parse_xml(xml: &str) -> Result<roxmltree::Document<'_>> {
+    let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     roxmltree::Document::parse(xml)
         .map_err(|e| MetadataError::InvalidFormat(format!("XML parse error: {}", e)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EdtInlineFormEntry {
+    pub name: String,
+    pub form_type: crate::enums::FormType,
+    pub uuid: Uuid,
+}
+
+/// Pre-parsed inline `<forms>` and `<commands>` declarations of an EDT owner `.mdo`.
+///
+/// Keyed by folded lowercase name for O(1) lookup and meant to be memoised per
+/// Salsa revision of the owner file (never cached in global mutable state).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdtOwnerChildren {
+    pub(crate) forms: rustc_hash::FxHashMap<String, EdtInlineFormEntry>,
+    pub(crate) commands: rustc_hash::FxHashMap<String, (String, Uuid)>,
+}
+
+impl EdtOwnerChildren {
+    pub(crate) fn find_form(&self, name: &str) -> Option<&EdtInlineFormEntry> {
+        let key = stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+        self.forms.get(&key)
+    }
+
+    pub(crate) fn find_command(&self, name: &str) -> Option<(&str, Uuid)> {
+        let key = stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+        self.commands.get(&key).map(|(resolved, uuid)| (resolved.as_str(), *uuid))
+    }
+
+    pub fn estimated_heap_size(&self) -> usize {
+        stdx::heap::map_table_bytes::<String, EdtInlineFormEntry>(self.forms.len())
+            + self.forms.iter().map(|(k, v)| k.capacity() + v.name.capacity()).sum::<usize>()
+            + stdx::heap::map_table_bytes::<String, (String, Uuid)>(self.commands.len())
+            + self.commands.iter().map(|(k, (v, _))| k.capacity() + v.capacity()).sum::<usize>()
+    }
+}
+
+/// Extract inline `<forms>` and `<commands>` declarations from an EDT owner `.mdo`
+/// XML text without touching the filesystem.
+pub fn parse_edt_owner_children_xml(
+    xml: &str,
+) -> std::result::Result<EdtOwnerChildren, MetadataError> {
+    let doc = parse_xml(xml)?;
+    let root = doc.root_element();
+    if !is_edt_mdclass_root(root) {
+        return Err(MetadataError::InvalidFormat("Expected EDT mdclass root".to_string()));
+    }
+
+    let mut forms = rustc_hash::FxHashMap::default();
+    let mut commands = rustc_hash::FxHashMap::default();
+    for child in root.children().filter(|n| n.is_element()) {
+        match child.tag_name().name() {
+            "forms" => {
+                let Some(name) = child_text(child, "name").map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let form_type = child_text(child, "formType")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(crate::enums::FormType::from_name)
+                    .unwrap_or(crate::enums::FormType::Managed);
+                let key =
+                    stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+                forms.entry(key).or_insert(EdtInlineFormEntry {
+                    name: name.to_string(),
+                    form_type,
+                    uuid: mdo_uuid(child),
+                });
+            }
+            "commands" => {
+                let Some(name) = child_text(child, "name").map(str::trim).filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let key =
+                    stdx::case::CaseExt::fold_lower(stdx::unicode::normalize_nfc(name).as_ref());
+                commands.entry(key).or_insert((name.to_string(), mdo_uuid(child)));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(EdtOwnerChildren { forms, commands })
+}
+
+pub(crate) fn trimmed_child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
+    child_text(node, tag).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+pub(crate) fn trimmed_edt_child_text(node: roxmltree::Node<'_, '_>, tag: &str) -> Option<String> {
+    edt_child_text(node, tag).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// Extra configuration child-object kinds declared in `Configuration.xml` / `Configuration.mdo`
+/// that are not held as typed collections on `Configuration` (plus `DocumentJournal` fallback
+/// when the journal directory scan did not run).
+/// Tuple: `(designer_tag, edt_tag, canonical_russian_singular, aliases)`.
+const EXTRA_CHILD_KINDS: &[(&str, &str, &str, &[&str])] = &[
+    (
+        "CommonForm",
+        "commonForms",
+        "ОбщаяФорма",
+        &["commonform", "commonforms", "общаяформа", "общиеформы"],
+    ),
+    (
+        "CommonTemplate",
+        "commonTemplates",
+        "ОбщийМакет",
+        &["commontemplate", "commontemplates", "общиймакет", "общиемакеты"],
+    ),
+    (
+        "DocumentJournal",
+        "documentJournals",
+        "ЖурналДокументов",
+        &["documentjournal", "documentjournals", "журналдокументов", "журналыдокументов"],
+    ),
+    (
+        "SessionParameter",
+        "sessionParameters",
+        "ПараметрСеанса",
+        &["sessionparameter", "sessionparameters", "параметрсеанса", "параметрысеанса"],
+    ),
+    (
+        "CommandGroup",
+        "commandGroups",
+        "ГруппаКоманд",
+        &["commandgroup", "commandgroups", "группакоманд", "группыкоманд"],
+    ),
+    (
+        "CommonAttribute",
+        "commonAttributes",
+        "ОбщийРеквизит",
+        &["commonattribute", "commonattributes", "общийреквизит", "общиереквизиты"],
+    ),
+    (
+        "FilterCriterion",
+        "filterCriteria",
+        "КритерийОтбора",
+        &["filtercriterion", "filtercriteria", "критерийотбора", "критерииотбора"],
+    ),
+    (
+        "SettingsStorage",
+        "settingsStorages",
+        "ХранилищеНастроек",
+        &["settingsstorage", "settingsstorages", "хранилищенастроек", "хранилищанастроек"],
+    ),
+    (
+        "StyleItem",
+        "styleItems",
+        "ЭлементСтиля",
+        &["styleitem", "styleitems", "элементстиля", "элементыстиля"],
+    ),
+    ("Style", "styles", "Стиль", &["style", "styles", "стиль", "стили"]),
+    ("Language", "languages", "Язык", &["language", "languages", "язык", "языки"]),
+    (
+        "XDTOPackage",
+        "xdtoPackages",
+        "ПакетXDTO",
+        &["xdtopackage", "xdtopackages", "пакетxdto", "пакетыxdto"],
+    ),
+    (
+        "WSReference",
+        "wsReferences",
+        "WSСсылка",
+        &["wsreference", "wsreferences", "wsссылка", "wsссылки"],
+    ),
+    (
+        "FunctionalOptionsParameter",
+        "functionalOptionsParameters",
+        "ПараметрФункциональныхОпций",
+        &[
+            "functionaloptionsparameter",
+            "functionaloptionsparameters",
+            "параметрфункциональныхопций",
+            "параметрыфункциональныхопций",
+        ],
+    ),
+    (
+        "DocumentNumerator",
+        "documentNumerators",
+        "НумераторДокументов",
+        &["documentnumerator", "documentnumerators", "нумератордокументов", "нумераторыдокументов"],
+    ),
+    (
+        "Sequence",
+        "sequences",
+        "Последовательность",
+        &["sequence", "sequences", "последовательность", "последовательности"],
+    ),
+    ("Bot", "bots", "Бот", &["bot", "bots", "бот", "боты"]),
+];
+
+/// Map a Russian/English singular or plural name of an extra child-object kind to its
+/// canonical Russian singular category name used in `Configuration::declared_child_objects`.
+pub fn extra_child_kind_alias(raw: &str) -> Option<&'static str> {
+    let lower = stdx::case::CaseExt::fold_lower(raw.trim());
+    EXTRA_CHILD_KINDS
+        .iter()
+        .find(|(_, _, _, aliases)| aliases.contains(&lower.as_str()))
+        .map(|(_, _, ru, _)| *ru)
+}
+
+pub(crate) fn parse_declared_extra_child_objects_designer(
+    config_node: roxmltree::Node<'_, '_>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut result: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let Some(children) = find_child(config_node, "ChildObjects") else {
+        return result;
+    };
+    let mut seen: std::collections::HashMap<&'static str, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for node in children.children().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        let Some((_, _, ru, _)) = EXTRA_CHILD_KINDS.iter().find(|(d, _, _, _)| *d == tag) else {
+            continue;
+        };
+        let Some(name) = node.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if seen.entry(ru).or_default().insert(stdx::case::fold_lower_per_char(name)) {
+            result.entry((*ru).to_string()).or_default().push(name.to_string());
+        }
+    }
+    result
+}
+
+pub(crate) fn parse_declared_extra_child_objects_edt(
+    config_node: roxmltree::Node<'_, '_>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut result: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut seen: std::collections::HashMap<&'static str, std::collections::HashSet<String>> =
+        std::collections::HashMap::new();
+    for node in config_node.children().filter(|n| n.is_element()) {
+        let tag = node.tag_name().name();
+        let Some((_, _, ru, _)) = EXTRA_CHILD_KINDS.iter().find(|(_, e, _, _)| *e == tag) else {
+            continue;
+        };
+        let Some(raw) = node.text().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        // EDT entries look like `CommonForm.Вопрос` or plain `Вопрос`.
+        let name = raw.rsplit_once('.').map_or(raw, |(_, tail)| tail).trim();
+        if name.is_empty() {
+            continue;
+        }
+        if seen.entry(ru).or_default().insert(stdx::case::fold_lower_per_char(name)) {
+            result.entry((*ru).to_string()).or_default().push(name.to_string());
+        }
+    }
+    result
 }
 
 #[cfg(test)]

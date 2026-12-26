@@ -372,7 +372,7 @@ pub fn extract_variable_comments_at_offset(
         }
     }
 
-    if let Some(trailing) = scan_variable_trailing_comment(file_text, var_end_offset) {
+    if let Some(trailing) = trailing_comment(file_text, var_end_offset) {
         comments.push(trailing);
     }
 
@@ -394,22 +394,25 @@ fn collect_variable_leading_comments(
     leading_comments(file_text, anchor, runs, LeadingScope::Variable, Layout::Trimmed)
 }
 
-fn scan_variable_trailing_comment(file_text: &str, var_end_offset: usize) -> Option<String> {
-    if var_end_offset >= file_text.len() {
+/// The text of the comment that follows `end_offset` on the same line, with nothing but blanks
+/// between them.
+pub fn trailing_comment(file_text: &str, end_offset: usize) -> Option<String> {
+    if end_offset >= file_text.len() {
         return None;
     }
-    let text_after = &file_text[var_end_offset..];
+    let text_after = &file_text[end_offset..];
     for (i, ch) in text_after.char_indices() {
         match ch {
             '\n' | '\r' => return None,
-            ' ' | '\t' => continue,
+            ' ' | '\t' | '\u{00A0}' => continue,
             '/' => {
                 let after_first = &text_after[i + ch.len_utf8()..];
                 if !after_first.starts_with('/') {
                     return None;
                 }
                 let after_slashes = &after_first['/'.len_utf8()..];
-                let line = after_slashes.lines().next().unwrap_or("").trim();
+                // BSL lexer ends a line comment on lone `\r` as well as `\n`.
+                let line = after_slashes.split(['\n', '\r']).next().unwrap_or("").trim();
                 if line.is_empty() {
                     return None;
                 }
@@ -468,6 +471,17 @@ pub fn significant_tokens(node: &SyntaxNode) -> impl Iterator<Item = SyntaxToken
     node.descendants_with_tokens()
         .filter_map(|el| el.into_token())
         .filter(|token| !token.kind().is_trivia())
+}
+
+/// Диапазон узла от первого до последнего значимого (не тривиального) токена.
+pub fn tight_text_range(node: &SyntaxNode) -> crate::TextRange {
+    let mut tokens = significant_tokens(node);
+    let Some(first) = tokens.next() else {
+        return node.text_range();
+    };
+    let start = first.text_range().start();
+    let end = tokens.last().map_or_else(|| first.text_range().end(), |t| t.text_range().end());
+    crate::TextRange::new(start, end)
 }
 
 /// Два узла состоят из одних и тех же значимых токенов, то есть различаются

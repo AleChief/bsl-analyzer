@@ -369,8 +369,17 @@ mod tests {
             files.set_file_unreadable(self, file_id);
         }
 
+        fn set_file_protected(&mut self, file_id: FileId) {
+            let files = self.files.clone();
+            files.set_file_protected(self, file_id);
+        }
+
         fn file_is_unread(&self, file_id: FileId) -> bool {
             self.files.file_is_unread(self, file_id)
+        }
+
+        fn file_is_protected(&self, file_id: FileId) -> bool {
+            self.files.file_is_protected(self, file_id)
         }
 
         fn parse_snapshot(&self, file_id: FileId) -> Option<base_db::ParseSnapshot> {
@@ -395,6 +404,14 @@ mod tests {
 
         fn disk_drift_count(&self) -> u64 {
             self.files.disk_drift_count()
+        }
+
+        fn note_disk_missing(&self) {
+            self.files.note_disk_missing();
+        }
+
+        fn disk_missing_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+            self.files.disk_missing_counter()
         }
 
         fn source_root_input(

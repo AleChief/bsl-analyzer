@@ -10,6 +10,7 @@ pub use bsl_types::intern::TypeKernelDb;
 pub use bsl_types::kind::{MetadataReferenceKind, TypeId, TypeKind};
 pub use definition::{Definition, ReferenceScope};
 pub use hir_ty::builtin::builtin_functions;
+pub use hir_ty::comment_declares_a_type;
 pub use hir_ty::compat_mode;
 pub use hir_ty::infer::platform_call_effects;
 pub use hir_ty::infer::{
@@ -177,7 +178,6 @@ pub mod dataflow {
     }
 }
 
-pub use hir_def::compute_execution_context;
 pub use hir_def::method_slab::{
     method_slab_query, module_slab_layout_query, slab_of, LeadingContext, MethodSlab,
     RemainderBlock, Rules, SlabLayout, SlabSpan,
@@ -190,6 +190,7 @@ pub use hir_def::name_usage_index::{
 pub use hir_def::region_tree::lower_regions;
 pub use hir_def::resolver::Resolution;
 pub use hir_def::workspace_index::WorkspaceIndex;
+pub use hir_def::{compute_execution_context, default_execution_context};
 pub use hir_def::{
     interface_method_named, interface_variable_named, module_declares_method_query,
     module_method_names_query, module_misses_read_name_set_query, module_variable_names_query,
@@ -242,7 +243,7 @@ pub use hir_ty::call_resolution::{
     UserMethodId,
 };
 pub use hir_ty::db::HirDatabase;
-pub use hir_ty::doc_see::{doc_see_signature_query, DocSeeSignature};
+pub use hir_ty::doc_see::{doc_see_signature_query, reference_names_a_value, DocSeeSignature};
 pub use hir_ty::form_self::{
     is_form_self_property_name, managed_form_platform_type_names, FORM_TYPE_NAME,
 };
@@ -276,7 +277,10 @@ pub use hir_ty::query_in_loop::{
     query_in_loop_candidates, BodyQueryFacts, LocalQueryCall, QueryCallKey, QueryExecutionKind,
     QueryExecutionSite, QueryInLoopCandidate,
 };
-pub use hir_ty::query_text_dataflow::{executed_query_texts, ExecutedQueryText};
+pub use hir_ty::query_text_dataflow::{
+    executed_query_texts, query_literal_flow_facts, ExecutedQueryText, QueryLiteralFlowFacts,
+    SdblLikeSpan,
+};
 pub use hir_ty::value_origin::{
     text_comparison_facts, value_origin_of, TextFact, Unproven, ValueOrigin,
 };
