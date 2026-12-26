@@ -250,7 +250,7 @@ enum Commands {
         command: PlatformHelpCommand,
     },
 
-    /// Report how many files each module depends on, level by level.
+    /// Report how many files sampled modules depend on, level by level.
     Deps {
         #[arg(short = 's', long = "source-dir", default_value = ".")]
         source_dir: PathBuf,
@@ -601,19 +601,29 @@ mod contract_surface {
         );
     }
 
-    /// `mcp` is included because its commands flatten the same source-set flags as `analyze`:
-    /// a doc comment on a flattened struct shows up as one text under several commands.
+    /// `mcp` is included in the presence check because its commands flatten the same
+    /// source-set flags as `analyze`; uniqueness is checked across the whole command tree
+    /// so a doc comment on any flattened args struct cannot silently leak onto siblings.
     #[test]
     fn help_describes_every_command_in_its_own_words() {
         let cli = Cli::command();
         let mcp = cli.find_subcommand("mcp").expect("mcp command");
-        let mut described = std::collections::BTreeMap::new();
         for command in cli.get_subcommands().chain(mcp.get_subcommands()) {
             let name = command.get_name();
-            let about =
-                command.get_about().unwrap_or_else(|| panic!("'{name}' has no description"));
-            if let Some(other) = described.insert(about.to_string(), name) {
-                panic!("'{other}' and '{name}' share the description: {about}");
+            command.get_about().unwrap_or_else(|| panic!("'{name}' has no description"));
+        }
+
+        let mut described = std::collections::BTreeMap::new();
+        let mut stack: Vec<(String, &clap::Command)> =
+            cli.get_subcommands().map(|sub| (sub.get_name().to_owned(), sub)).collect();
+        while let Some((path, command)) = stack.pop() {
+            if let Some(about) = command.get_about() {
+                if let Some(other) = described.insert(about.to_string(), path.clone()) {
+                    panic!("'{other}' and '{path}' share the description: {about}");
+                }
+            }
+            for sub in command.get_subcommands() {
+                stack.push((format!("{path} {}", sub.get_name()), sub));
             }
         }
     }

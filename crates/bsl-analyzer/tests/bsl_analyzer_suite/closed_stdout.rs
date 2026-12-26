@@ -10,7 +10,14 @@ use std::{
 fn run_with_closed_stdout(command: &mut Command) -> Output {
     let (reader, writer) = std::io::pipe().expect("pipe");
     drop(reader);
-    command.stdout(writer).output().expect("run bsl-analyzer")
+    command
+        .env_remove("BSL_LOG")
+        .env_remove("BSL_LOG_FILE")
+        .env_remove("BSL_PROFILE")
+        .env_remove("BSL_PROFILE_JSON")
+        .stdout(writer)
+        .output()
+        .expect("run bsl-analyzer")
 }
 
 #[test]
