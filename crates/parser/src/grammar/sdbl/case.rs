@@ -78,7 +78,9 @@ pub(super) fn case_expr(p: &mut Parser) {
                     }
                 }
             }
-            let at_brace_extension = p.at(T![LBrace]) && has_closing_brace_ahead(p);
+            let at_brace_extension = p.at(T![LBrace])
+                && (has_closing_brace_ahead(p)
+                    || p.ahead(1, |p| select::at_sdbl_keyword(p, "SELECT", "ВЫБРАТЬ")));
             let field_goes_on = p.at(T![Comma])
                 || at_alias(p, 0)
                 || at_implicit_alias(p)
@@ -317,7 +319,8 @@ fn build_case_scan(p: &mut Parser) -> Vec<CaseScan> {
         };
 
         after_a_dot = kind == T![Dot] && after_a_receiver;
-        after_a_receiver = p.ahead(pos, |p| super::ends_a_name(p, reaches_here, closed_a_paren));
+        after_a_receiver = (qualifier_before_dot && kind == T![Ident])
+            || p.ahead(pos, |p| super::ends_a_name(p, reaches_here, closed_a_paren));
     }
 
     let mut scan = vec![CaseScan::NONE; total + 1];

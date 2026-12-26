@@ -699,6 +699,9 @@ fn an_implicit_alias_after_an_unclosed_case_survives() {
     let bare_ext = parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 {ВЫБРАТЬ Т.А} ИЗ Т КАК Т");
     assert_eq!(count_kind(&bare_ext.syntax_node(), SyntaxKind::SDBL_QUERY_EXTENSION), 1);
 
+    let unclosed_ext = parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 {ВЫБРАТЬ Т.А");
+    assert_eq!(count_kind(&unclosed_ext.syntax_node(), SyntaxKind::SDBL_QUERY_EXTENSION), 1);
+
     // An unclosed stray `{` right before `ИЗ` is skipped so `FROM` and `WHERE` survive.
     let stray_brace =
         parse_sdbl("ВЫБРАТЬ ВЫБОР КОГДА Т.А = 1 ТОГДА 1 { ИЗ Таблица КАК Т ГДЕ Т.Б = 1");
@@ -735,6 +738,11 @@ fn a_fault_inside_a_nested_case_keeps_the_outer_else() {
         "SELECT CASE WHEN A THEN CASE WHEN CASE WHEN B THEN TRUE ELSE FALSE THEN 3 ELSE &Fallback END ELSE 5 END AS R FROM T",
     );
     assert_eq!(count_kind(&doubly_nested.syntax_node(), SyntaxKind::SDBL_PARAMETER), 1);
+
+    let keyword_alias_field = parse_sdbl(
+        "SELECT CASE WHEN A THEN CASE WHEN CASE WHEN B THEN TRUE THEN FALSE END THEN 3 ELSE &Fallback END ELSE Итоги.Выбор END AS R FROM T AS Итоги",
+    );
+    assert_eq!(count_kind(&keyword_alias_field.syntax_node(), SyntaxKind::SDBL_PARAMETER), 1);
 
     let stray_inner_then = parse_sdbl(
         "SELECT CASE WHEN CASE WHEN B THEN TRUE THEN FALSE END THEN 3 ELSE 4 END AS R FROM T",
