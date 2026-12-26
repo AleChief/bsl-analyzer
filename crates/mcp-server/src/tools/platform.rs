@@ -2878,6 +2878,77 @@ mod tests {
         assert!(!text.contains("&lt;"), "the card shows the placeholder as written: {text}");
     }
 
+    /// Without a type, both names of a method have to reach the same types. The catalog writes
+    /// the owner into the English name of a pattern type's method, so such types are the ones
+    /// that go missing; `Add` checks that they are not lost behind the ordinary ones.
+    #[test]
+    fn a_method_without_a_type_is_found_by_either_name() {
+        let ask = |name: &str| {
+            let (text, item) = syntax_help_card(name, None)
+                .unwrap_or_else(|error| panic!("{name}: {}", error.message));
+            let SyntaxHelpItem::Method { matches } = item else {
+                panic!("{name} is not a method card")
+            };
+            (text, matches)
+        };
+        // One Russian name can stand for several English ones: `СоздатьЭлемент` is `CreateItem`
+        // of a catalog and `CreateElement` of a DOM document.
+        let owners = |matches: &[SyntaxCallable], english: &str| {
+            let named = matches.iter().filter(|m| m.english_name.as_deref() == Some(english));
+            named.filter_map(|method| method.owner_type.clone()).collect::<Vec<_>>()
+        };
+        for (russian, english, owner) in [
+            ("НайтиПоКоду", "FindByCode", "CatalogManager.<Catalog name>"),
+            ("НайтиПоНаименованию", "FindByDescription", "CatalogManager.<Catalog name>"),
+            ("СоздатьЭлемент", "CreateItem", "CatalogManager.<Catalog name>"),
+            (
+                "ДобавитьПриход",
+                "AddReceipt",
+                "AccumulationRegisterRecordSet.<Accumulation register name>",
+            ),
+            ("Добавить", "Add", "AccumulationRegisterRecordSet.<Accumulation register name>"),
+        ] {
+            let (text, matches) = ask(english);
+            let found = owners(&matches, english);
+
+            assert_eq!(found.len(), matches.len(), "{english}: a method of another name");
+            assert_eq!(found, owners(&ask(russian).1, english), "{english}");
+            assert!(found.iter().any(|found| found == owner), "{english}: {found:?}");
+            assert_eq!(owners(&ask(&english.to_uppercase()).1, english), found, "{english}");
+            let title = format!("## {owner}.{russian} / {owner}.{english}\n");
+            assert!(text.contains(&title), "{english}: no `{title}`");
+        }
+    }
+
+    /// `list_platform` publishes bare English method names even for pattern types; partial names
+    /// and legacy placeholder-prefixed spellings are refused while a full `Owner.Member` opens.
+    #[test]
+    fn list_platform_publishes_bare_english_method_names_and_parts_are_refused() {
+        let listed = list_platform(Some(PlatformReferenceKind::Method), Some("FindByCode"), 6000)
+            .expect("list_platform for FindByCode");
+        let items = structured(&listed)["items"].as_array().expect("items array");
+        assert!(!items.is_empty(), "FindByCode must appear in list_platform");
+        assert!(
+            items.iter().all(|item| item["english_name"] == "FindByCode"),
+            "list_platform must publish bare english_name without owner placeholder: {items:?}"
+        );
+
+        let (_, item) = syntax_help_card("CatalogManager.<Catalog name>.FindByCode", None)
+            .expect("full Owner.Member spelling opens");
+        let SyntaxHelpItem::Method { matches } = item else { panic!("not a method card") };
+        assert_eq!(matches[0].owner_type.as_deref(), Some("CatalogManager.<Catalog name>"));
+
+        for part in [
+            "ByCode",
+            ".FindByCode",
+            "FindByCod",
+            "&lt;Catalog name&gt;",
+            "&lt;Catalog name&gt;.FindByCode",
+        ] {
+            assert!(syntax_help_card(part, None).is_err(), "{part}");
+        }
+    }
+
     /// The pattern is no licence to answer anything: a member the record set does not
     /// have, and a head that is not a pattern's, are still refused.
     #[test]
