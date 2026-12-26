@@ -550,10 +550,10 @@ XML вместе с разрешением исходной цели. Один �
 - `search` удаляет целые находки с хвоста, обновляет `shown`, `budget_exhausted`
   и причину `output_budget` в `freshness`. Если исходный текст не помещается,
   он заменяется компактным JSON-зеркалом без потери обязательных полей.
-  Не поместилось и зеркало — у `search_code` сначала укорачиваются строки в `snippet`, и
-  только потом удаляются находки: строка длиннее 200 символов показывается окном вокруг
-  совпадения с запросом, а если его в ней нет — с головы. У такой находки стоит
-  `snippet_truncated: true`.
+  Если у `search_code` находок поместится больше, когда длинные строки в `snippet`
+  укорочены, ответ приходит с укороченными: строка длиннее 200 символов показывается окном
+  вокруг совпадения с запросом, а если его в ней нет — с головы. У такой находки стоит
+  `snippet_truncated: true`. Иначе строки остаются целыми.
   `hits: []` при `total > 0` означает усечение, а не отсутствие совпадений.
   Для `search_code`, `find_docs`, `search_docs` размер B — UTF-8 байты всех текстовых
   блоков плюс байты компактного `structuredContent`, без протокольного framing;
@@ -1578,9 +1578,9 @@ connection URL и учётные данные не записывают.
 
 ### Структурированный прогресс индексации
 
-Machine contract `3.8` публикуется через `bsl-analyzer contract` и ресурс
+Machine contract `3.12` публикуется через `bsl-analyzer contract` и ресурс
 `bsl-analyzer://contract`; схемы доступны в `tools/list`. Версии: search hits/not-ready
-`9` для `search_code` и `6` для docs-действий, search status `4`, graph schema
+`10` для `search_code` и `6` для docs-действий, search status `4`, graph schema
 descriptor `37`, indexing `1`;
 `list_platform` остаётся `1`. У legacy graph status/loading нет нового корневого
 `schema_version`.

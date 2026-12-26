@@ -526,8 +526,9 @@ struct LegacySearchQueryParams {
     /// Cap on returned hits (default 10, max 50).
     limit: Option<usize>,
     /// Output budget in tokens (~4 chars each) for the text listing and the structured hits
-    /// together; over-budget results are truncated at a hit boundary with a note telling you to
-    /// raise `limit` or narrow the query, and `budget_exhausted: true` (default 6000).
+    /// together; over-budget results lose hits from the tail, and `search_code` first cuts long
+    /// snippet lines where that keeps more hits; `budget_exhausted: true` marks both (default
+    /// 6000).
     max_output_tokens: Option<usize>,
 }
 

@@ -33,12 +33,16 @@ fn trim(body: &mut Value, count: usize) {
     body["hits"].as_array_mut().expect("hit envelope").truncate(count);
     body["shown"] = json!(count);
     body["budget_exhausted"] = json!(true);
+    let detail = if body["total"] == count {
+        "snippet lines cut to fit max_output_tokens"
+    } else {
+        "hits trimmed to fit max_output_tokens"
+    };
     if let Some(completeness) = body.pointer_mut("/freshness/completeness") {
         completeness["status"] = json!("partial");
         if let Some(reasons) = completeness["reasons"].as_array_mut() {
-            if !reasons.iter().any(|reason| reason["code"] == "output_budget") {
-                reasons.push(json!({"code":"output_budget", "detail":"hits trimmed to fit max_output_tokens"}));
-            }
+            reasons.retain(|reason| reason["code"] != "output_budget");
+            reasons.push(json!({"code":"output_budget", "detail":detail}));
         }
     }
 }
@@ -88,7 +92,7 @@ fn match_in_line(line: &str, query: &str) -> (u32, u32) {
     let fold = |text: &str| text.chars().map(stdx::case::fold_case).collect::<String>();
     let folded = fold(line);
     let mut words: Vec<&str> = query.split(|c: char| !c.is_alphanumeric() && c != '_').collect();
-    words.sort_by_key(|word| std::cmp::Reverse(word.len()));
+    words.sort_by_key(|word| std::cmp::Reverse(word.chars().count()));
     std::iter::once(query.trim())
         .chain(words)
         .filter(|wanted| !wanted.is_empty())
@@ -143,18 +147,24 @@ pub(crate) fn finalize_indexed_response(
     if count == 0 {
         return Ok(floor);
     }
-    // One line of embedded data can outweigh the whole budget, so lines give way before hits do.
-    if let Some(query) = code_query {
-        shorten_lines(response.structured_content.as_mut().expect("hit envelope"), query);
-    }
-    for remaining in (0..=count).rev() {
-        trim(response.structured_content.as_mut().expect("hit envelope"), remaining);
-        mirror(&mut response);
-        if bytes(&response) <= ceiling {
-            return Ok(response);
+    // The most hits that fit. With none left the answer is the floor, which does.
+    let fitting = |mut answer: CallToolResult| {
+        for remaining in (1..=count).rev() {
+            trim(answer.structured_content.as_mut().expect("hit envelope"), remaining);
+            mirror(&mut answer);
+            if bytes(&answer) <= ceiling {
+                return (remaining, answer);
+            }
         }
-    }
-    Ok(floor)
+        (0, floor.clone())
+    };
+    let (shown, whole) = fitting(response.clone());
+    let Some(query) = code_query else { return Ok(whole) };
+    // One line of embedded data can outweigh the whole budget and take its hit along. Lines are
+    // cut to bring hits back, never where the same hits fit with their lines whole.
+    shorten_lines(response.structured_content.as_mut().expect("hit envelope"), query);
+    let (shown_cut, cut) = fitting(response);
+    Ok(if shown_cut > shown { cut } else { whole })
 }
 
 #[cfg(test)]
@@ -187,6 +197,8 @@ mod tests {
         assert_eq!((&body["shown"], &body["total"]), (&json!(3), &json!(3)));
         assert_eq!(body["hits"][1]["snippet"], format!("head\n{}…", &long[..200]));
         assert_eq!(body["budget_exhausted"], true);
+        let detail = "/freshness/completeness/reasons/1/detail";
+        assert_eq!(body.pointer(detail).unwrap(), "snippet lines cut to fit max_output_tokens");
         assert_eq!(body["hits"][1]["snippet_truncated"], true);
         assert!(body["hits"][0].get("snippet_truncated").is_none(), "nothing was cut there");
 
@@ -195,6 +207,29 @@ mod tests {
         let body = limited.structured_content.unwrap();
         assert_eq!(body["shown"], 2);
         assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+        assert_eq!(body.pointer(detail).unwrap(), "hits trimmed to fit max_output_tokens");
+    }
+
+    #[test]
+    fn a_line_stays_whole_when_cutting_it_brings_no_hit_back() {
+        let hit = |len: usize| json!({"snippet":"x".repeat(len)});
+        let mut full = fixture([390].into_iter().chain([190; 9]).map(hit).collect());
+        full.content = vec![ContentBlock::text("x".repeat(9_000))];
+        let mut eight = full.clone();
+        trim(eight.structured_content.as_mut().unwrap(), 8);
+        mirror(&mut eight);
+
+        let budget = bytes(&eight).div_ceil(4);
+        let kept = finalize_indexed_response(full.clone(), budget, Some("")).unwrap();
+        assert_eq!(kept.structured_content, eight.structured_content, "eight hits, all whole");
+
+        // A ninth hit still misses the budget by a little, which cutting the line makes up for.
+        let body = finalize_indexed_response(full, budget + 100, Some("")).unwrap();
+        let body = body.structured_content.unwrap();
+        assert_eq!(
+            (&body["shown"], &body["hits"][0]["snippet_truncated"]),
+            (&json!(9), &json!(true))
+        );
     }
 
     #[test]
@@ -236,6 +271,9 @@ mod tests {
         assert!(shown("Раз Общая").contains(" Общая.Картинка "), "the longest word it holds");
         assert!(shown("Раз Нет").starts_with("Раз ж"), "a word it lacks is passed over");
         assert!(shown("Нет").starts_with("Раз ж"), "without a match the head is shown");
+        // Length is counted in characters, whatever each takes in bytes.
+        let mixed = format!("Код {pad} Token");
+        assert!(shorten(&mixed, "Token Код").ends_with(" Token"));
         // An astral character takes two columns, and the match behind many must still be found.
         let astral = format!("{}Картинка{pad}", "𝕏".repeat(1_000));
         assert!(shorten(&astral, "картинка").contains("𝕏Картинкаж"));
