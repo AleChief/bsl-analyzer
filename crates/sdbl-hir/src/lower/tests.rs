@@ -754,6 +754,75 @@ fn comments_in_braced_join_extension_do_not_change_join_type() {
 }
 
 #[test]
+fn an_error_after_a_lone_not_is_not_an_operand() {
+    // Узел ошибки стоит в пропуске после `НЕ`, между операндами сравнения: принятый
+    // за операнд, он становился бы правой частью вместо литерала.
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ Т.А ИЗ Справочник.Валюты КАК Т ГДЕ Т.Код НЕ = 1");
+
+    let Some(ExprHir::BinaryOp { lhs, rhs, .. }) = hir.where_clause.as_ref() else {
+        panic!("ожидалось сравнение в ГДЕ");
+    };
+    assert!(matches!(lhs.as_ref(), ExprHir::ColumnRef { .. }), "{lhs:?}");
+    assert!(matches!(rhs.as_ref(), ExprHir::Literal { .. }), "{rhs:?}");
+}
+
+#[test]
+fn a_branch_without_then_keeps_its_value_and_the_rest_of_the_query() {
+    // Узел ошибки стоит между условием и значением: принятый за результат ветки, он
+    // вытеснял бы само значение.
+    use crate::hir::ExprHir;
+
+    let hir = lower_query(
+        "ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 Т.Сумма ИНАЧЕ 0 КОНЕЦ КАК П \
+         ИЗ Справочник.Валюты КАК Т ГДЕ Т.Б = 1",
+    );
+
+    assert_eq!(hir.from.len(), 1);
+    assert_eq!(hir.from[0].full_name, "Справочник.Валюты");
+    assert!(hir.where_clause.is_some());
+    let field = &hir.select.fields[0];
+    assert_eq!(field.alias.as_ref().map(|alias| alias.as_str()), Some("П"));
+    let ExprHir::Case { when_clauses, else_expr, .. } = &field.expr else {
+        panic!("ожидался ВЫБОР: {:?}", field.expr);
+    };
+    assert_eq!(when_clauses.len(), 1);
+    assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+    assert!(else_expr.is_some());
+}
+
+#[test]
+fn a_branch_without_a_value_is_not_a_branch() {
+    use crate::hir::ExprHir;
+
+    let hir = lower_query("ВЫБРАТЬ ВЫБОР КОГДА Т.Код = 1 ИНАЧЕ 0 КОНЕЦ ИЗ Т КАК Т");
+
+    let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+        panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+    };
+    assert!(when_clauses.is_empty(), "{when_clauses:?}");
+    assert!(else_expr.is_some());
+}
+
+#[test]
+fn text_beside_the_result_of_a_branch_is_not_the_result() {
+    use crate::hir::ExprHir;
+
+    for branch in
+        ["Т.Код ЕСТЬ 5 ТОГДА Т.Сумма", "Т.Код = 1 5 ТОГДА Т.Сумма", "Т.Код = 1 ТОГДА Т.Сумма 5"]
+    {
+        let hir = lower_query(&format!("ВЫБРАТЬ ВЫБОР КОГДА {branch} ИНАЧЕ 0 КОНЕЦ ИЗ Т КАК Т"));
+
+        let ExprHir::Case { when_clauses, else_expr, .. } = &hir.select.fields[0].expr else {
+            panic!("ожидался ВЫБОР: {:?}", hir.select.fields[0].expr);
+        };
+        assert!(matches!(when_clauses[0].result, ExprHir::ColumnRef { .. }), "{when_clauses:?}");
+        assert!(matches!(else_expr.as_deref(), Some(ExprHir::Literal { .. })), "{else_expr:?}");
+    }
+}
+
+#[test]
 fn test_into_clause_russian() {
     let hir = lower_query("ВЫБРАТЬ Поле1 ПОМЕСТИТЬ ВременнаяТаблица ИЗ Справочник.Валюты");
 

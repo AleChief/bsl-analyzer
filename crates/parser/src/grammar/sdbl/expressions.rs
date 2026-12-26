@@ -381,7 +381,7 @@ fn primary_expr(p: &mut Parser) {
     }
 
     if p.at_keyword("CASE") || p.at_keyword("ВЫБОР") {
-        case_expr(p);
+        super::case::case_expr(p);
         return;
     }
 
@@ -646,7 +646,7 @@ fn predicate_expr(p: &mut Parser) {
     // `(А = Н) ЕСТЬ NULL` (8.3.27), so tails group to the left: each further tail takes
     // what was completed so far as its left operand. Which tail may follow depends on the
     // node just completed, see `at_predicate_tail`.
-    let mut done = predicate_tail(p, m, false);
+    let mut done = predicate_tail(p, m);
     while let Some((left, kind)) = done {
         if !at_predicate_tail(p, kind) {
             break;
@@ -656,7 +656,7 @@ fn predicate_expr(p: &mut Parser) {
             break;
         }
         let wrapper = left.precede(p);
-        done = predicate_tail(p, wrapper, true);
+        done = predicate_tail(p, wrapper);
     }
 }
 
@@ -669,8 +669,7 @@ fn predicate_expr(p: &mut Parser) {
 /// only `МЕЖДУ` is accepted, and after `МЕЖДУ` nothing. `ПОДОБНО` and `ССЫЛКА` never take
 /// a predicate as their left operand (it is a boolean), so they are not tails here and the
 /// query stays an error.
-/// `ЕСТЬ` without `NULL` gives its node up, and a node already wrapped around the left
-/// operand cannot be given up, so it is not a tail either.
+/// `ЕСТЬ` without `NULL` is not a tail either.
 fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
     let chain_level = matches!(
         last,
@@ -702,7 +701,7 @@ fn at_predicate_tail(p: &Parser, last: NodeKind) -> bool {
 }
 
 /// One predicate tail after its left operand; `None` when the marker was abandoned.
-fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(CompletedMarker, NodeKind)> {
+fn predicate_tail(p: &mut Parser, m: Marker) -> Option<(CompletedMarker, NodeKind)> {
     let has_not = p.eat(T![KwNot]);
 
     if p.at(T![KwIn]) {
@@ -773,12 +772,9 @@ fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(Completed
             p.bump();
         }
 
-        if !p.at_keyword("NULL") {
-            p.fail_attempt();
-            m.abandon(p);
-            return None;
+        if !p.eat_keyword("NULL") {
+            p.error_missing_word("ожидалось 'NULL' после 'ЕСТЬ' / 'IS'");
         }
-        p.bump();
 
         Some((m.complete(p, NodeKind::SdblIsNullExpr), NodeKind::SdblIsNullExpr))
     } else if p.at_keyword("BETWEEN") || p.at_keyword("МЕЖДУ") {
@@ -788,10 +784,8 @@ fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(Completed
         additive_expr(p);
 
         if !p.at(T![KwAnd]) {
-            if chained && !p.has_error_since(checkpoint) {
-                p.error_custom_no_bump("ожидалось 'И' / 'AND' в выражении BETWEEN");
-            } else {
-                p.fail_attempt();
+            if !p.has_error_since(checkpoint) {
+                p.error_missing_word("ожидалось 'И' / 'AND' в выражении BETWEEN");
             }
             return Some((m.complete(p, NodeKind::SdblBetweenExpr), NodeKind::SdblBetweenExpr));
         }
@@ -847,20 +841,37 @@ fn predicate_tail(p: &mut Parser, m: Marker, chained: bool) -> Option<(Completed
         p.current(),
         Some(T![Eq]) | Some(T![Neq]) | Some(T![Lt]) | Some(T![Le]) | Some(T![Gt]) | Some(T![Ge])
     ) {
+        // In a brace block the comparison is taken as it stands: an error would leave the
+        // whole join out of the tree.
+        if has_not && !p.attempting() {
+            report_missing_predicate(p);
+        }
         p.bump();
         additive_expr(p);
         Some((m.complete(p, NodeKind::SdblComparisonExpr), NodeKind::SdblComparisonExpr))
     } else {
         if has_not {
-            p.fail_attempt();
+            report_missing_predicate(p);
         }
         m.abandon(p);
         None
     }
 }
 
+/// `НЕ` stands here only before `В`, `МЕЖДУ` and `ПОДОБНО`. `НЕ ЕСТЬ` and `НЕ ССЫЛКА` are not
+/// among the documented forms, but no operator is missing there.
+fn report_missing_predicate(p: &mut Parser) {
+    p.error_missing_word(
+        "ожидалось 'В' / 'IN', 'МЕЖДУ' / 'BETWEEN' или 'ПОДОБНО' / 'LIKE' после 'НЕ' / 'NOT'",
+    );
+}
+
 fn is_cast_function(p: &Parser) -> bool {
     p.at_keyword("CAST") || p.at_keyword("ВЫРАЗИТЬ")
+}
+
+fn report_missing_cast_type(p: &mut Parser) {
+    p.error_missing_word("ожидалось 'КАК' / 'AS' и тип в 'ВЫРАЗИТЬ' / 'CAST'");
 }
 
 fn parse_cast_type(p: &mut Parser) {
@@ -936,6 +947,8 @@ fn column_or_function(p: &mut Parser) {
     let m = p.start();
 
     let is_cast = is_cast_function(p);
+    // In a brace block a cast without a type is taken as it stands, like the lone `НЕ`.
+    let requires_type = is_cast && !p.attempting();
 
     p.bump();
 
@@ -997,6 +1010,18 @@ fn column_or_function(p: &mut Parser) {
                         p.bump();
                         parse_cast_type(p);
                     } else {
+                        // Without a `)` ahead the call itself is unfinished, and that is
+                        // reported at this same place.
+                        if requires_type
+                            && !p.has_error_since(checkpoint)
+                            && p.closing_paren_ahead()
+                        {
+                            report_missing_cast_type(p);
+                            // A stray comma before `КАК` is the same fault, not an argument.
+                            if p.nth_at_keyword(1, "AS") || p.nth_at_keyword(1, "КАК") {
+                                recover_to_delimiter(p, false, at_closing_paren);
+                            }
+                        }
                         if !p.at(T![Comma]) && !p.at(T![RParen]) {
                             recover_expression_tail(p, checkpoint);
                         }
@@ -1033,6 +1058,8 @@ fn column_or_function(p: &mut Parser) {
                         recover_expression_tail(p, checkpoint);
                     }
                 }
+            } else if requires_type {
+                report_missing_cast_type(p);
             }
 
             finish_parenthesized(p, checkpoint);
@@ -1058,58 +1085,4 @@ fn inline_table_fields(p: &mut Parser) {
     });
 
     m.complete(p, NodeKind::SdblInlineTableFields);
-}
-
-fn case_expr(p: &mut Parser) {
-    let m = p.start();
-
-    p.bump();
-
-    let is_searched_case = p.at_keyword("WHEN") || p.at_keyword("КОГДА");
-
-    if !is_searched_case {
-        expression(p);
-    }
-
-    let mut has_when = false;
-    while p.at_keyword("WHEN") || p.at_keyword("КОГДА") {
-        has_when = true;
-        when_clause(p);
-    }
-
-    if !has_when {
-        p.error_custom("в выражении CASE отсутствует 'КОГДА' / 'WHEN'");
-    }
-
-    if p.at_keyword("ELSE") || p.at_keyword("ИНАЧЕ") {
-        p.bump();
-        expression(p);
-    }
-
-    if !p.at_keyword("END") && !p.at_keyword("КОНЕЦ") {
-        p.error_custom("ожидалось 'КОНЕЦ' / 'END' в выражении CASE");
-    } else {
-        p.bump();
-    }
-
-    m.complete(p, NodeKind::SdblCaseExpr);
-}
-
-fn when_clause(p: &mut Parser) {
-    let m = p.start();
-
-    p.bump();
-
-    expression(p);
-
-    if !p.at_keyword("THEN") && !p.at_keyword("ТОГДА") {
-        p.fail_attempt();
-        m.complete(p, NodeKind::SdblWhenClause);
-        return;
-    }
-    p.bump();
-
-    expression(p);
-
-    m.complete(p, NodeKind::SdblWhenClause);
 }

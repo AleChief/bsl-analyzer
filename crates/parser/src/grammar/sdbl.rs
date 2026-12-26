@@ -24,6 +24,7 @@
 //! lowering, tracked as Slice 13; `crates/sdbl-hir` is read-only for
 //! every slice before it.
 
+mod case;
 pub mod expressions;
 pub mod select;
 
@@ -311,6 +312,7 @@ fn drain_to_boundary(p: &mut Parser, member_is_due: bool) -> bool {
         return false;
     }
 
+    let report = !p.missing_word_reported_here();
     let leftover = p.start();
     let mut took_anything = false;
     let mut after_a_dot = false;
@@ -348,8 +350,10 @@ fn drain_to_boundary(p: &mut Parser, member_is_due: bool) -> bool {
         took_anything = true;
     }
 
-    if took_anything {
+    if took_anything && report {
         p.error_custom_at_marker(leftover, LEFTOVER_MESSAGE);
+    } else if took_anything {
+        leftover.complete(p, NodeKind::SdblError);
     } else {
         leftover.abandon(p);
     }
