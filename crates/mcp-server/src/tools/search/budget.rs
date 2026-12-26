@@ -43,14 +43,25 @@ fn trim(body: &mut Value, count: usize) {
     }
 }
 
-/// Cut every overlong line of the hits' snippets to a window around the match, with `…` where
-/// the line was cut. The snippets were masked whole, before they reached a hit, so a window
-/// cannot part a secret from the marker that hides it.
+/// Cut every overlong line of the hits' snippets to a window around the match. A hit so cut
+/// says `snippet_truncated`, since the `…` at a cut can as well be the code's own. The snippets
+/// were masked whole, before they reached a hit, so a window cannot part a secret from the
+/// marker that hides it.
 fn shorten_lines(body: &mut Value, query: &str) {
+    let size = |hit: &Value| serde_json::to_vec(hit).expect("JSON serializes").len();
     for hit in body["hits"].as_array_mut().expect("hit envelope") {
-        let Some(Value::String(snippet)) = hit.get_mut("snippet") else { continue };
+        let Some(snippet) = hit["snippet"].as_str() else { continue };
         let lines: Vec<_> = snippet.split('\n').map(|line| shorten(line, query)).collect();
-        *snippet = lines.join("\n");
+        if !lines.iter().any(|line| matches!(line, Cow::Owned(_))) {
+            continue;
+        }
+        let mut cut = hit.clone();
+        cut["snippet"] = json!(lines.join("\n"));
+        cut["snippet_truncated"] = json!(true);
+        // A hit must never grow on its way to fitting, and the flag has a length of its own.
+        if size(&cut) < size(hit) {
+            *hit = cut;
+        }
     }
 }
 
@@ -62,7 +73,7 @@ fn shorten<'a>(line: &'a str, query: &str) -> Cow<'a, str> {
     let window = window_around(line, start, width);
     let mark = |cut| if cut { "…" } else { "" };
     let cut = [mark(window.cut_before), &window.text, mark(window.cut_after)].concat();
-    // A mark may outweigh what it stands for, and a hit must never grow on its way to fitting.
+    // A mark may outweigh what it stands for.
     if cut.len() < line.len() {
         cut.into()
     } else {
@@ -94,7 +105,7 @@ fn match_in_line(line: &str, query: &str) -> (u32, u32) {
 pub(crate) fn finalize_indexed_response(
     mut response: CallToolResult,
     max_output_tokens: usize,
-    query: &str,
+    code_query: Option<&str>,
 ) -> Result<CallToolResult, McpError> {
     let ceiling = max_output_tokens.saturating_mul(4);
     if bytes(&response) <= ceiling {
@@ -133,7 +144,9 @@ pub(crate) fn finalize_indexed_response(
         return Ok(floor);
     }
     // One line of embedded data can outweigh the whole budget, so lines give way before hits do.
-    shorten_lines(response.structured_content.as_mut().expect("hit envelope"), query);
+    if let Some(query) = code_query {
+        shorten_lines(response.structured_content.as_mut().expect("hit envelope"), query);
+    }
     for remaining in (0..=count).rev() {
         trim(response.structured_content.as_mut().expect("hit envelope"), remaining);
         mirror(&mut response);
@@ -164,22 +177,44 @@ mod tests {
             json!({"rank":3,"snippet":"three"}),
         ]);
         let roomy = bytes(&full).div_ceil(4);
-        let kept = finalize_indexed_response(full.clone(), roomy, "").unwrap();
+        let kept = finalize_indexed_response(full.clone(), roomy, Some("")).unwrap();
         assert_eq!(kept.structured_content, full.structured_content, "a fitting answer is whole");
 
-        let limited = finalize_indexed_response(full.clone(), 700, "").unwrap();
+        let limited = finalize_indexed_response(full.clone(), 700, Some("")).unwrap();
         let taken = bytes(&limited);
         assert!(taken <= 2_800);
         let body = limited.structured_content.unwrap();
         assert_eq!((&body["shown"], &body["total"]), (&json!(3), &json!(3)));
         assert_eq!(body["hits"][1]["snippet"], format!("head\n{}…", &long[..200]));
         assert_eq!(body["budget_exhausted"], true);
+        assert_eq!(body["hits"][1]["snippet_truncated"], true);
+        assert!(body["hits"][0].get("snippet_truncated").is_none(), "nothing was cut there");
 
         // With no line left to cut, the tail goes, as before.
-        let limited = finalize_indexed_response(full, (taken - 1) / 4, "").unwrap();
+        let limited = finalize_indexed_response(full, (taken - 1) / 4, Some("")).unwrap();
         let body = limited.structured_content.unwrap();
         assert_eq!(body["shown"], 2);
         assert_eq!(body["hits"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_hit_says_that_its_lines_were_cut_and_pays_for_saying_so() {
+        let hits = |snippet: String| {
+            let mut body = json!({"hits":[{"snippet":snippet}]});
+            shorten_lines(&mut body, "");
+            body["hits"][0].take()
+        };
+        let own = "…".repeat(200);
+        assert_eq!(hits(own.clone()), json!({"snippet":own}), "an ellipsis of the code's own");
+
+        // The mark and the flag take 28 bytes together, so the 28 characters they stand for
+        // must stay and the 29th is the first worth cutting.
+        let flag = serde_json::to_vec(&json!({"snippet_truncated":true})).unwrap().len() - 1;
+        let even = "x".repeat(200 + "…".len() + flag);
+        assert_eq!(hits(even.clone()), json!({"snippet":even}));
+        let cut = hits(even + "x");
+        assert_eq!(cut["snippet"], format!("{}…", "x".repeat(200)));
+        assert_eq!(cut["snippet_truncated"], true);
     }
 
     #[test]
@@ -210,20 +245,20 @@ mod tests {
     fn indexing_response_budget() {
         let full = fixture(vec![json!({"text":"данные".repeat(200)}), json!({"text":"end"})]);
         let full_budget = bytes(&full).div_ceil(4);
-        let kept = finalize_indexed_response(full.clone(), full_budget, "").unwrap();
+        let kept = finalize_indexed_response(full.clone(), full_budget, None).unwrap();
         assert_eq!(kept.content, full.content);
         let mut floor = full.clone();
         trim(floor.structured_content.as_mut().unwrap(), 0);
         mirror(&mut floor);
         let minimum = bytes(&floor).div_ceil(4);
-        let limited = finalize_indexed_response(full.clone(), minimum, "").unwrap();
+        let limited = finalize_indexed_response(full.clone(), minimum, None).unwrap();
         assert!(bytes(&limited) <= 4 * minimum);
         let body = limited.structured_content.unwrap();
         assert_eq!(body["shown"], 0);
         assert!(body.get("indexing").is_some());
         assert_eq!(body["degraded"], "provider timeout");
         assert_eq!(body["freshness"]["completeness"]["reasons"].as_array().unwrap().len(), 2);
-        let error = finalize_indexed_response(full, minimum - 1, "").unwrap_err();
+        let error = finalize_indexed_response(full, minimum - 1, None).unwrap_err();
         assert_eq!(error.message, "budget_too_small");
         assert_eq!(error.data.unwrap()["minimum_output_tokens"], minimum);
         let mut loading = fixture(vec![]);
@@ -237,14 +272,14 @@ mod tests {
         let mut terse = fixture(vec![]);
         terse.content = vec![ContentBlock::text("No results found.")];
         let exact = bytes(&terse).div_ceil(4);
-        assert!(finalize_indexed_response(terse.clone(), exact, "").is_ok());
-        let error = finalize_indexed_response(terse, exact - 1, "").unwrap_err();
+        assert!(finalize_indexed_response(terse.clone(), exact, None).is_ok());
+        let error = finalize_indexed_response(terse, exact - 1, None).unwrap_err();
         assert_eq!(error.data.unwrap()["minimum_output_tokens"], exact);
         for mut empty in [fixture(vec![]), loading] {
             mirror(&mut empty);
             let exact = bytes(&empty).div_ceil(4);
-            assert!(finalize_indexed_response(empty.clone(), exact, "").is_ok());
-            assert!(finalize_indexed_response(empty, exact - 1, "").is_err());
+            assert!(finalize_indexed_response(empty.clone(), exact, None).is_ok());
+            assert!(finalize_indexed_response(empty, exact - 1, None).is_err());
         }
     }
 }

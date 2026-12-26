@@ -356,6 +356,7 @@ async fn search_code_keeps_a_hit_whose_line_outweighs_the_budget() {
     assert!(long.contains("A\" + КодКартинки + \"A"), "the window stands at the match: {long}");
     assert!(long.starts_with('…') && long.ends_with('…'), "both cuts are marked: {long}");
     assert_eq!(long.chars().count(), 202);
+    assert_eq!(hit["snippet_truncated"], true, "{hit}");
     assert_eq!(body["budget_exhausted"], true, "a wider budget would show more");
 }
 

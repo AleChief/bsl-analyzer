@@ -686,7 +686,9 @@ JSON-экранирование, модель, dimensions и provider routing. �
 
 ## Совместимость indexing
 
-Текущий machine contract — `3.11`: добавлен флаг `analyze --only-externals`;
+Текущий machine contract — `3.12`: в находку `search_code` добавлено поле
+`snippet_truncated`;
+в `3.11` добавлен флаг `analyze --only-externals`;
 в `3.10` добавлен повторяемый флаг `analyze --target <PATH>`;
 в `3.9` добавлены `--worktree-extension` и
 `--worktree-vector-budget` (подробнее в [WORKTREE_EXTENSIONS.md](WORKTREE_EXTENSIONS.md));
