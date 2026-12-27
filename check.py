@@ -171,7 +171,7 @@ def upgrade():
             errors = [x[:300] for x in s.log.read_text("utf-8", "replace").splitlines() if " ERROR " in x or "panicked" in x]; print("   exit", s.code, "errors in the log", len(errors), errors[:3], flush=True); return r
         except Exception as e: print(f"{tag}: FAILED {str(e)[:1500]}", flush=True); return None
 
-    fresh = go(new, "c-new", "candidate-fresh", edit); go(old, "c-old", "base-fresh"); up = go(new, "c-old", "candidate-on-base-cache", edit); again = go(new, "c-old", "candidate-again")
+    fresh = go(new, "c-new", "candidate-fresh", edit); go(old, "c-old", "base-fresh", edit); up = go(new, "c-old", "candidate-on-base-cache", edit); again = go(new, "c-old", "candidate-again")
     for tag, r in (("after the upgrade", up), ("second start", again)):
         for k in fresh or {}:
             if r: print(f"== {tag}, {k}:", "the same" if equal(fresh[k], r[k]) else "DIFFERENT"); equal(fresh[k], r[k]) or differ(fresh[k], r[k])
