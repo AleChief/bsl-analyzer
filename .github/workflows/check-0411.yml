@@ -10,7 +10,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        ref: [954f6501e, d15ea4488]
+        ref: [954f6501e, 7f8f8db87]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -59,4 +59,4 @@ jobs:
           python-version: "3.12"
       - name: ${{ matrix.mode }}
         shell: bash
-        run: chmod -R +x bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin 954f6501e d15ea4488
+        run: chmod -R +x bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin 954f6501e 7f8f8db87
