@@ -6,37 +6,7 @@ permissions:
   contents: read
   actions: read
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        ref: [8e9e2a7ba]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          repository: AleChief/bsl-analyzer
-          fetch-depth: 0
-      - shell: bash
-        run: git fetch -q origin '+refs/heads/*:refs/remotes/origin/*' && git checkout -q ${{ matrix.ref }} && git log -1 --oneline
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: check-0411
-      - name: build with the release profile
-        run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
-        env:
-          CXXFLAGS: ${{ runner.os == 'Windows' && '/DMAP_FAILED=((void*)-1)' || '' }}
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
-      - uses: actions/upload-artifact@v7
-        with:
-          name: bin-${{ runner.os }}-${{ matrix.ref }}
-          path: target/release/bsl-analyzer-app${{ runner.os == 'Windows' && '.exe' || '' }}
-          retention-days: 2
   check:
-    needs: build
-    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -53,8 +23,10 @@ jobs:
           path: ssl
       - uses: actions/download-artifact@v8
         with:
-          pattern: bin-${{ runner.os }}-*
-          path: bin
+          name: bin-Linux-8e9e2a7ba
+          path: bin/bin-Linux-8e9e2a7ba
+          run-id: 52183697495
+          github-token: ${{ github.token }}
       - uses: actions/download-artifact@v8
         with:
           pattern: bin-${{ runner.os }}-*
@@ -66,4 +38,4 @@ jobs:
           python-version: "3.12"
       - name: ${{ matrix.mode }}
         shell: bash
-        run: chmod -R +x bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin e30d061e0 954f6501e 8e9e2a7ba
+        run: chmod -R +x bin && ls bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin e30d061e0 954f6501e 8e9e2a7ba
