@@ -1,7 +1,7 @@
-name: check 0.4.11
+name: check 1056
 on:
   push:
-    branches: ["check/0411*"]
+    branches: ["check/1056*"]
 permissions:
   contents: read
 jobs:
@@ -9,13 +9,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        ref: [e30d061e0, 954f6501e, 5deb39573]
+        os: [ubuntu-latest]
+        ref: [954f6501e, d15ea4488]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
-          repository: itrous/bsl-analyzer
+          repository: AleChief/bsl-analyzer
           fetch-depth: 0
       - shell: bash
         run: git fetch -q origin '+refs/heads/*:refs/remotes/origin/*' && git checkout -q ${{ matrix.ref }} && git log -1 --oneline
@@ -39,8 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        mode: [findings, server, upgrade]
+        os: [ubuntu-latest]
+        mode: [findings]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -59,4 +59,4 @@ jobs:
           python-version: "3.12"
       - name: ${{ matrix.mode }}
         shell: bash
-        run: chmod -R +x bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin e30d061e0 954f6501e 5deb39573
+        run: chmod -R +x bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin 954f6501e d15ea4488
