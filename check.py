@@ -116,6 +116,11 @@ def findings():
         for code in ("UnionFieldCountMismatch", "UnknownPredefinedValueInQuery", "QueryToMissingMetadata", "UnknownFieldInQuery", "MismatchedArgCount", "UnresolvedMethodCall"):
             for k in [k for k in new if k[0] == code][:6]: print("   ", code, k[1], k[2], k[3][:200])
 
+    if len(REFS) > 2 and REFS[1] in result and REFS[2] in result:
+        a, b = result[REFS[1]], result[REFS[2]]; new, gone = sorted(k for k in b if k not in a), [k for k in a if k not in b]
+        print(f"== {REFS[1]} -> {REFS[2]}: new {len(new)}, gone {len(gone)}", dict(collections.Counter(k[0] for k in gone)))
+        for k in new[:80]: print("   ", "was in the first" if k in base else "NEW", k[0], k[1], k[2] + 1, k[3][:170])
+
 
 def server():
     ws = workspace("ws"); keep = {}

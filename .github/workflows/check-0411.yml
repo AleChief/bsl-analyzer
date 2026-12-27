@@ -4,13 +4,14 @@ on:
     branches: ["check/1056*"]
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        ref: [954f6501e, 7f8f8db87]
+        ref: [8e9e2a7ba]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
@@ -54,9 +55,15 @@ jobs:
         with:
           pattern: bin-${{ runner.os }}-*
           path: bin
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bin-${{ runner.os }}-*
+          path: bin
+          run-id: 52179886941
+          github-token: ${{ github.token }}
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: ${{ matrix.mode }}
         shell: bash
-        run: chmod -R +x bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin 954f6501e 7f8f8db87
+        run: chmod -R +x bin && python -X utf8 -u check.py ${{ matrix.mode }} ssl/src/cf bin e30d061e0 954f6501e 8e9e2a7ba
