@@ -1,0 +1,10 @@
+[package]
+name = "vecbench"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[dependencies]
+usearch = "=2.25.1"
+rayon = "1.10"
+[profile.release]
+debug = false

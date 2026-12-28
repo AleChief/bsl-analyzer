@@ -1,6 +1,14 @@
 use crate::error::SearchError;
+use rayon::prelude::*;
 use std::path::Path;
 use usearch::ffi::{IndexOptions, MetricKind, ScalarKind};
+
+/// Threads that insert vectors into a freshly built index. The build runs beside the graph
+/// and diagnostics warm-up, so it takes a bounded share of the cores.
+const BUILD_THREADS: usize = 8;
+
+/// Below this many vectors a serial build finishes before a pool would pay off.
+const PARALLEL_BUILD_MIN: usize = 1024;
 
 pub struct VectorIndex {
     index: usearch::Index,
@@ -38,14 +46,37 @@ impl VectorIndex {
             return Ok(idx);
         }
 
+        let threads =
+            std::thread::available_parallelism().map_or(1, |count| count.get()).min(BUILD_THREADS);
+        // The pool lives for this build only: its workers must not steal queries or disk tasks.
+        let pool = (threads > 1 && data.len() >= PARALLEL_BUILD_MIN)
+            .then(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .thread_name(|index| format!("bsl-search-hnsw-{index}"))
+                    .build()
+                    .map_err(|error| {
+                        tracing::warn!("vector index is built on the calling thread: {error}")
+                    })
+                    .ok()
+            })
+            .flatten();
+
+        // `reserve` also sets how many threads may add or search at once: every hardware thread,
+        // which covers this pool. Reserving for the pool alone would cap later searches too.
         idx.index
             .reserve(data.len())
             .map_err(|e| SearchError::Index(format!("failed to reserve: {e}")))?;
 
-        for (chunk_id, embedding) in data {
-            idx.index
+        let index = &idx.index;
+        let add = |(chunk_id, embedding): &(i64, Vec<f32>)| {
+            index
                 .add(*chunk_id as u64, embedding)
-                .map_err(|e| SearchError::Index(format!("failed to add vector: {e}")))?;
+                .map_err(|e| SearchError::Index(format!("failed to add vector: {e}")))
+        };
+        match pool {
+            Some(pool) => pool.install(|| data.par_iter().try_for_each(add))?,
+            None => data.iter().try_for_each(add)?,
         }
         idx.count = data.len();
 
@@ -178,6 +209,35 @@ mod tests {
         assert!(!results.is_empty());
         assert_eq!(results[0].chunk_id, 1);
         assert!(results[0].score > 0.99);
+    }
+
+    #[test]
+    fn parallel_build_keeps_every_vector_and_finds_it() {
+        let dim = 32;
+        let count = 2 * PARALLEL_BUILD_MIN as i64;
+        let data: Vec<(i64, Vec<f32>)> =
+            (1..=count).map(|i| (i, random_vec(dim, i as u64))).collect();
+
+        let index = VectorIndex::build(dim, &data).unwrap();
+        assert_eq!(index.len(), data.len());
+        assert_eq!(index.index.size(), data.len());
+
+        let found = data
+            .iter()
+            .step_by(16)
+            .filter(|(id, vector)| {
+                index.search(vector, 1).unwrap().first().is_some_and(|hit| hit.chunk_id == *id)
+            })
+            .count();
+        assert!(found * 100 >= data.len().div_ceil(16) * 99, "found {found}");
+    }
+
+    #[test]
+    fn parallel_build_reports_a_vector_of_another_dimension() {
+        let mut data: Vec<(i64, Vec<f32>)> =
+            (1..=2 * PARALLEL_BUILD_MIN as i64).map(|i| (i, random_vec(16, i as u64))).collect();
+        data[PARALLEL_BUILD_MIN].1.truncate(8);
+        assert!(VectorIndex::build(16, &data).is_err());
     }
 
     #[test]
