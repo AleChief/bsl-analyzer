@@ -95,7 +95,9 @@ fn main() {
     let mut first: std::collections::BTreeMap<usize, Vec<Vec<u64>>> = Default::default();
     let mut times: std::collections::BTreeMap<usize, Vec<f64>> = Default::default();
     for round in 0..repeats {
-        let mut order = vec![1usize, 2, 4, 8];
+        // `reserve` gives one slot per hardware thread; more threads than slots is undefined behaviour in usearch.
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let mut order: Vec<usize> = [1usize, 2, 4, 8].into_iter().filter(|t| *t <= cores).collect();
         if round % 2 == 1 { order.reverse(); }
         for threads in order {
             let (index, took) = build(dim, &data, threads);
