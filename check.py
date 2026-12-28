@@ -1,4 +1,4 @@
-"""check.py <findings|server|upgrade> <corpus> <bin dir> <base> <candidate>... - compares builds of bsl-analyzer on one machine."""
+"""check.py <findings|server|refs|upgrade> <corpus> <bin dir> <base> <candidate>... - compares builds of bsl-analyzer on one machine."""
 import collections, json, os, queue, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 
@@ -117,6 +117,29 @@ def findings():
             for k in [k for k in new if k[0] == code][:6]: print("   ", code, k[1], k[2], k[3][:200])
 
 
+        for code in ("UnresolvedBareCall", "UnresolvedName"):
+            some = [k for k in new if k[0] == code]; names = collections.Counter(re.sub(r".*?['«\"]([^'»\"]+)['»\"].*", r"\1", k[3]) for k in some)
+            print(f"   {code}: {len(some)} new, {len({k[1] for k in some})} files, names {names.most_common(40)}")
+            for k in some[:: max(1, len(some) // 25)][:25]: print("      ", k[1], k[2] + 1, k[3][:220])
+
+
+def refs():
+    """the same questions about references to two builds: the answers must be equal"""
+    asked = []
+    for m in sorted((SRC / "CommonModules").glob("*/Ext/Module.bsl")):
+        name = m.parts[-3]; found = re.findall(r"^\s*(?:Функция|Процедура)\s+([А-Яа-яЁё\w]+)\s*\([^)]*\)\s*Экспорт", m.read_text("utf-8-sig", "replace"), re.M | re.I)
+        asked += [f"{name}.{x}" for x in found[:: max(1, len(found) // 2)][:2]]
+    asked = asked[:: max(1, len(asked) // 260)][:260] + ["ОбщегоНазначения", "Пользователи", "ОбщегоНазначенияКлиент", "Справочник.Пользователи", "Справочники.Пользователи", "Перечисление.ДаНет", "РегистрСведений.СведенияОПользователях"]
+    ws, got = workspace("ws"), {}
+    for ref in REFS[1:3]:
+        with Server(ref, ws, WORK / f"c-{ref}", f"{ref}.err") as s:
+            print(ref, "ready", s.ready(), flush=True); t = time.perf_counter(); got[ref] = {q: s.tool("references", symbol=q) for q in asked}
+            print(f"{ref}: {len(asked)} questions, {time.perf_counter() - t:.0f} s", flush=True)
+    a, b = got[REFS[1]], got[REFS[2]]; bad = [q for q in asked if not equal(a[q], b[q])]
+    size = sorted(len(flat(a[q])) for q in asked); print(f"answers: {len(asked)}, different {len(bad)}; values in an answer: least {size[0]}, middle {size[len(size) // 2]}, most {size[-1]}; errors {sum('error' in a[q] for q in asked)}/{sum('error' in b[q] for q in asked)}")
+    for q in bad[:25]: print("==", q); differ(a[q], b[q], 5)
+
+
 def server():
     ws = workspace("ws"); keep = {}
     for turn in (1, 2):
@@ -182,4 +205,4 @@ def upgrade():
     go(old, "c-old", "base-on-candidate-cache")
 
 
-{"findings": findings, "server": server, "upgrade": upgrade}[MODE]()
+{"findings": findings, "server": server, "refs": refs, "upgrade": upgrade}[MODE]()
