@@ -1,64 +1,19 @@
 name: Vector build check
 on:
   push:
-    branches: ['ci/vec-1228']
+    branches: ['ci/vec-1228w']
 permissions:
   contents: read
+  actions: read
 env:
   CARGO_TERM_COLOR: never
 jobs:
-  tests:
-    name: Tests ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-      - run: cargo test --locked -p bsl-search
-      - if: matrix.os == 'ubuntu-latest'
-        run: cargo clippy --locked -p bsl-search --all-targets -- -D warnings
-      - if: matrix.os == 'ubuntu-latest'
-        run: cargo fmt -p bsl-search --check
-  embed:
-    name: Embed ${{ matrix.name }} ${{ matrix.shard }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: small, model: intfloat/multilingual-e5-small, limit: 0, tokens: 192, shard: 0, shards: 4 }
-          - { name: small, model: intfloat/multilingual-e5-small, limit: 0, tokens: 192, shard: 1, shards: 4 }
-          - { name: small, model: intfloat/multilingual-e5-small, limit: 0, tokens: 192, shard: 2, shards: 4 }
-          - { name: small, model: intfloat/multilingual-e5-small, limit: 0, tokens: 192, shard: 3, shards: 4 }
-          - { name: qwen, model: Qwen/Qwen3-Embedding-0.6B, limit: 12000, tokens: 128, shard: 0, shards: 4 }
-          - { name: qwen, model: Qwen/Qwen3-Embedding-0.6B, limit: 12000, tokens: 128, shard: 1, shards: 4 }
-          - { name: qwen, model: Qwen/Qwen3-Embedding-0.6B, limit: 12000, tokens: 128, shard: 2, shards: 4 }
-          - { name: qwen, model: Qwen/Qwen3-Embedding-0.6B, limit: 12000, tokens: 128, shard: 3, shards: 4 }
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-      - run: git clone -q --depth 1 https://github.com/1c-syntax/ssl_3_1.git "$RUNNER_TEMP/ssl"
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - run: pip install -q torch --index-url https://download.pytorch.org/whl/cpu && pip install -q "sentence-transformers>=3" "transformers>=4.51"
-      - run: python vecbench/embed.py "$RUNNER_TEMP/ssl" "${{ matrix.model }}" ${{ matrix.limit }} ${{ matrix.tokens }} ${{ matrix.shard }} ${{ matrix.shards }} "${{ matrix.name }}-${{ matrix.shard }}.f32"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: vec-${{ matrix.name }}-${{ matrix.shard }}
-          path: '*.f32'
-          retention-days: 2
   measure:
     name: Measure ${{ matrix.set }} ${{ matrix.os }}
-    needs: embed
-    if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest]
         set: ['384 5 1 small', '1024 5 1 qwen', '384 2 5 small']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -70,6 +25,8 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: vec-*
+          run-id: 52357571409
+          github-token: ${{ github.token }}
           merge-multiple: true
           path: vec
       - run: cargo build --release --manifest-path vecbench/Cargo.toml

@@ -5,6 +5,7 @@ edition = "2021"
 [workspace]
 [dependencies]
 usearch = "=2.25.1"
+numkong = "=7.5.0"
 rayon = "1.10"
 [profile.release]
 debug = false
