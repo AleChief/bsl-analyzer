@@ -13,7 +13,7 @@ def run(ref):
     return found
 a, b = run("e30d061e0"), run("eecefd2f6")
 for k in [k for k in b if k not in a and k[0] == "UnusedLocalVariable"]:
-    p = Path(k[1]); p = p if p.is_absolute() else SRC / re.split(r"[\\/]cf[\\/]", k[1])[-1]; lines = p.read_text("utf-8-sig").splitlines(); n = k[2]; name = (re.findall(r"['«\"](\w+)['»\"]", k[3]) or ["?"])[0]
+    p = Path(k[1]); p = p if p.is_absolute() else SRC / re.split(r"[\\/]cf[\\/]", k[1])[-1]; lines = p.read_text("utf-8-sig").splitlines(); n = k[2]; name = re.findall(r"\w+", k[3])[-1]
     print("=====", b[k], str(p).split("/cf/")[-1], n + 1, k[3])
     s = next((i for i in range(n, -1, -1) if re.match(r"\s*(Асинх\s+)?(Процедура|Функция)\b", lines[i], re.I)), 0); e = next((i for i in range(n, len(lines)) if re.match(r"\s*Конец(Процедуры|Функции)\b", lines[i], re.I)), len(lines) - 1)
     print("   ", lines[s].strip()[:150]); print("    places of the name in the method:")
