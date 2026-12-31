@@ -20,9 +20,9 @@ def text(answer):
     return (t if isinstance(t, str) else json.dumps(t, ensure_ascii=False)) + json.dumps(d, ensure_ascii=False)
 
 
-for n, tool, args in (("list_platform", "search", {"action": "list_platform", "name": "Имя", "limit": 100}),
+for n, tool, args in (("list_platform", "search", {"action": "list_platform", "name": "Имя", "max_output_tokens": 50000}),
                       ("graph resolve", "graph", {"action": "resolve", "query": "РегистрБухгалтерииМенеджер"}),
-                      ("symbol_info", "symbol_info", {"symbol": "РегистрБухгалтерииМенеджерр"})):
+                      ("symbol_info", "symbol_info", {"symbol": "РегистрБухгалтерииМенеджер"})):
     t = text(w.call(tool, **args)); print(f"   {n}: «&lt;» {t.count('&lt;')}, «<» {t.count('<')}, знаков {len(t)} | {t[:120]!r}")
 for args in ({"object_type": "FilterCriterion", "object_name": "Отбор"}, {"object_type": "КритерийОтбора", "object_name": "Отбор", "form_name": "Форма"},
              {"object_type": "ХранилищеНастроек", "object_name": "Хран", "form_name": "Форма"}, {"object_type": "SettingsStorage", "object_name": "НетТакого"},
