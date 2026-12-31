@@ -14447,6 +14447,48 @@ mod form_twin_tests {
         assert_eq!(server_module_defined_by(root), xml_rel);
     }
 
+    #[test]
+    fn incremental_form_reload_deduplicates_case_variant_extension_form_edges() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let root = dir.path();
+        write_extension_workspace(root, false);
+        for rel in ["CommonForms/Card/Ext", "ext/a/CommonForms/card/Ext"] {
+            write(root, &format!("{rel}/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
+            write(
+                root,
+                &format!("{rel}/Form.xml"),
+                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='X' id='1'/></ChildItems></Form>",
+            );
+        }
+        let graph = GraphState::for_workspace_with_cache(
+            root.to_path_buf(),
+            crate::cache::WorkspaceCacheLayout::for_workspace(root),
+        );
+        graph.ensure_loading();
+        wait_ready(&graph);
+        wait_for_build_to_settle(&graph);
+
+        write(
+            root,
+            "CommonForms/Card/Ext/Form.xml",
+            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='Y' id='1'/></ChildItems></Form>",
+        );
+        assert!(matches!(
+            graph.try_incremental_reload(root, 2, 0),
+            PublishAttemptOutcome::Published
+        ));
+
+        let count: i64 = Connection::open(crate::cache::graph_db_path(root))
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM edges WHERE from_id = 'form/common/card' AND to_id = 'form_item/common/card/X' AND kind = 'contains'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "case-variant extension form edge must not duplicate on reload");
+    }
+
     /// `Справочники.X.М()` touches the catalog while its manager module does not declare `М`,
     /// and belongs to the method once it does. The caller is not edited in either direction.
     #[test]
@@ -14507,48 +14549,6 @@ mod form_twin_tests {
             .unwrap()
             .query_row("SELECT COUNT(*) FROM dynamic_calls", [], |row| row.get(0))
             .unwrap()
-    }
-
-    #[test]
-    fn incremental_form_reload_deduplicates_case_variant_extension_form_edges() {
-        let dir = stdx::test_temp::tempdir().unwrap();
-        let root = dir.path();
-        write_extension_workspace(root, false);
-        for rel in ["CommonForms/Card/Ext", "ext/a/CommonForms/card/Ext"] {
-            write(root, &format!("{rel}/Form/Module.bsl"), "Процедура П()\nКонецПроцедуры");
-            write(
-                root,
-                &format!("{rel}/Form.xml"),
-                "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='X' id='1'/></ChildItems></Form>",
-            );
-        }
-        let graph = GraphState::for_workspace_with_cache(
-            root.to_path_buf(),
-            crate::cache::WorkspaceCacheLayout::for_workspace(root),
-        );
-        graph.ensure_loading();
-        wait_ready(&graph);
-        wait_for_build_to_settle(&graph);
-
-        write(
-            root,
-            "CommonForms/Card/Ext/Form.xml",
-            "<Form xmlns='http://v8.1c.ru/8.3/xcf/logform'><ChildItems><InputField name='Y' id='1'/></ChildItems></Form>",
-        );
-        assert!(matches!(
-            graph.try_incremental_reload(root, 2, 0),
-            PublishAttemptOutcome::Published
-        ));
-
-        let count: i64 = Connection::open(crate::cache::graph_db_path(root))
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(*) FROM edges WHERE from_id = 'form/common/card' AND to_id = 'form_item/common/card/X' AND kind = 'contains'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1, "case-variant extension form edge must not duplicate on reload");
     }
 
     #[test]
