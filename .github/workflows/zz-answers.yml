@@ -15,8 +15,8 @@ jobs:
         include:
           - ref: cc46ab9fec15997d701743500c67fb1edcadd51a
             side: develop
-          - ref: b448986116e7d938d562b064fdadc07f186677ba
-            side: all
+          - ref: dc9326feba888802c058d18755555cc65f8ff95e
+            side: around
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
       REPRO: scripts/.github/repro
@@ -43,7 +43,7 @@ jobs:
           path: found.json
       - name: Answers
         run: |
-          for n in 1067 1086 1116 1140 1145 rest help funcs dates; do
+          for n in 1125 1140 1145; do
             echo "##### $n"
             timeout 900 python3 $REPRO/$n.py "$APP" || echo "code $?"
           done
@@ -55,7 +55,7 @@ jobs:
       - uses: actions/download-artifact@v8
       - name: Answers
         run: |
-          for n in all; do
+          for n in around; do
             echo "##### develop -> $n"
             python3 .github/repro/bsp.py --compare found-develop/found.json found-$n/found.json
           done
