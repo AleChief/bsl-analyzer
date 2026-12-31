@@ -14,7 +14,11 @@ jobs:
       matrix:
         include:
           - ref: 57a652eb753a9b4882a3cba00ebb9454cef01628
-            cases: "issues"
+            cases: "help"
+          - ref: 921c6500bf964d4c158c91886ede5a0ff653cb9f
+            cases: "help"
+          - ref: 8f7386fede5311fd7a9174118421374a25e24f2b
+            cases: "help"
     steps:
       - uses: actions/checkout@v7
         with:
