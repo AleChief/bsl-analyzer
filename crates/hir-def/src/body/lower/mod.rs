@@ -12,7 +12,7 @@ mod platform_helpers;
 pub(crate) mod preproc;
 mod query_fragment;
 mod stmt;
-mod utils;
+pub(crate) mod utils;
 
 #[cfg(test)]
 mod tests;
