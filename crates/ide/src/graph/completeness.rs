@@ -1,10 +1,24 @@
 use rustc_hash::FxHashMap;
+use stdx::case::CaseExt;
 use vfs::FileId;
 
 use hir::graph_index::{encode_scope, BatchQueryRefs, GraphRowEncoder};
-use hir::{GraphNode, ModuleId};
+use hir::{GraphNode, ModuleId, ModuleKey};
 
 use super::module_key_for_path;
+
+/// Folded durable scope for a common or manager module path. Used for reverse references
+/// captured from semantic qualified calls when the called module has no body
+/// path yet; Unicode case folding must happen in Rust rather than SQLite `lower()`.
+pub fn folded_scope_for_path(path: &str) -> Option<String> {
+    match module_key_for_path(path)? {
+        ModuleKey::Common { name } => Some(format!("common/{}", name.fold_lower())),
+        ModuleKey::Manager { mdo_type, name } => {
+            Some(format!("manager/{}/{}", mdo_type.english_name(), name.fold_lower()))
+        }
+        _ => None,
+    }
+}
 
 pub(super) fn encode_unresolved_calls(
     unresolved: Vec<(ModuleId, ModuleId, String)>,

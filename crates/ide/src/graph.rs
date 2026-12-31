@@ -24,6 +24,7 @@ mod id;
 mod read_label;
 mod resolve;
 
+pub use completeness::folded_scope_for_path;
 pub use resolve::{
     rank_resolve_candidates, resolve_name_segment, split_resolve_prefix, ResolveCandidate,
     ResolveRanker, ResolveResult,
@@ -1529,19 +1530,6 @@ pub fn build_workspace_graph_rows(
 /// reverse-index lookup key by the same scope the build recorded.
 pub fn scope_for_path(path: &str) -> Option<String> {
     module_key_for_path(path).map(|k| encode_scope(&k))
-}
-
-/// Folded durable scope for a common or manager module path. Used for reverse references
-/// captured from semantic qualified calls when the called module has no body
-/// path yet; Unicode case folding must happen in Rust rather than SQLite `lower()`.
-pub fn folded_scope_for_path(path: &str) -> Option<String> {
-    match module_key_for_path(path)? {
-        hir::ModuleKey::Common { name } => Some(format!("common/{}", name.fold_lower())),
-        hir::ModuleKey::Manager { mdo_type, name } => {
-            Some(format!("manager/{}/{}", mdo_type.english_name(), name.fold_lower()))
-        }
-        _ => None,
-    }
 }
 
 /// Rows for a body-only incremental update: only the `changed` modules' method nodes
