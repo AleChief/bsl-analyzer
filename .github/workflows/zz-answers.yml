@@ -13,12 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - ref: cc46ab9fec15997d701743500c67fb1edcadd51a
-            side: develop
-          - ref: 347eb3d31fe71ff78087e41e7f0652c66722d78c
-            side: d39
-          - ref: b448986116e7d938d562b064fdadc07f186677ba
-            side: all
+          - ref: 9cae4c651ff1bdb51d52487b3b63d851e055fc70
+            side: rebuild
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
       REPRO: scripts/.github/repro
@@ -38,6 +34,7 @@ jobs:
         working-directory: code
       - name: Stale graph, many times
         run: |
+          python3 $REPRO/1140.py "$APP"
           for i in $(seq 1 20); do
             echo "##### $i"
             timeout 300 python3 $REPRO/1140.py "$APP" 5 || echo "code $?"
