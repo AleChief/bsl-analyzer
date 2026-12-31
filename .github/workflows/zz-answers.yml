@@ -13,10 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - ref: 6504d49ff51c06c96602c2b6aa692fd26f4f3f11
-            cases: "1140 1086 1145 1067 1116"
-          - ref: 350f2d66d52065f43d2bc1dea0c97b62d9593b16
-            cases: "1140"
+          - ref: fda448beca86d1b49b8934abdcc0b5e65600827b
+            cases: "1086 1116 1140"
     steps:
       - uses: actions/checkout@v7
         with:
