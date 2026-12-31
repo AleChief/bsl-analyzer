@@ -1,0 +1,39 @@
+name: Answers before and after
+on:
+  push:
+    branches: [ci/answers-before-after]
+permissions:
+  contents: read
+jobs:
+  answers:
+    name: ${{ matrix.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: 6504d49ff51c06c96602c2b6aa692fd26f4f3f11
+            cases: "1140 1086 1145 1067 1116"
+          - ref: 350f2d66d52065f43d2bc1dea0c97b62d9593b16
+            cases: "1140"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: scripts
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.ref }}
+          path: code
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: code
+      - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
+        working-directory: code
+      - name: Answers
+        run: |
+          for n in ${{ matrix.cases }}; do
+            echo "##### $n"
+            timeout 600 python3 scripts/.github/repro/$n.py "$PWD/code/target/release/bsl-analyzer-app" || echo "code $?"
+          done
