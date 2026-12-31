@@ -17,7 +17,7 @@ jobs:
             cases: "order dates funcs"
           - ref: 1a9f99a90d48cbeba5b398d310dd3646a5b79ab0
             cases: "dates"
-          - ref: 4fa3de00bef91c1e890d790f1357f4245606497a
+          - ref: 672de6a04043d4097c63b95c30b7645628a964cb
             cases: "funcs"
     steps:
       - uses: actions/checkout@v7
