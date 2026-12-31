@@ -6,19 +6,20 @@ permissions:
   contents: read
 jobs:
   answers:
-    name: ${{ matrix.ref }}
+    name: ${{ matrix.side }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - ref: 57a652eb753a9b4882a3cba00ebb9454cef01628
-            cases: "order dates funcs"
-          - ref: 1a9f99a90d48cbeba5b398d310dd3646a5b79ab0
-            cases: "dates"
-          - ref: 672de6a04043d4097c63b95c30b7645628a964cb
-            cases: "funcs"
+          - ref: cc46ab9fec15997d701743500c67fb1edcadd51a
+            side: develop
+          - ref: b448986116e7d938d562b064fdadc07f186677ba
+            side: all
+    env:
+      APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
+      REPRO: scripts/.github/repro
     steps:
       - uses: actions/checkout@v7
         with:
@@ -33,11 +34,28 @@ jobs:
           workspaces: code
       - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
         working-directory: code
-      - if: contains(matrix.cases, 'dates') || contains(matrix.cases, 'funcs')
-        run: git clone -q --depth 1 https://github.com/1c-syntax/ssl_3_1 bsp
+      - run: git clone -q --depth 1 https://github.com/1c-syntax/ssl_3_1 bsp
+      - name: All findings
+        run: python3 $REPRO/bsp.py "$APP" "$PWD/bsp"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: found-${{ matrix.side }}
+          path: found.json
       - name: Answers
         run: |
-          for n in ${{ matrix.cases }}; do
+          for n in 1067 1086 1116 1140 1145 rest help funcs dates; do
             echo "##### $n"
-            timeout 1500 python3 scripts/.github/repro/$n.py "$PWD/code/target/release/bsl-analyzer-app" $({ [ "$n" = dates ] || [ "$n" = funcs ]; } && echo "$PWD/bsp") || echo "code $?"
+            timeout 900 python3 $REPRO/$n.py "$APP" || echo "code $?"
+          done
+  compare:
+    needs: answers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+      - name: Answers
+        run: |
+          for n in all; do
+            echo "##### develop -> $n"
+            python3 .github/repro/bsp.py --compare found-develop/found.json found-$n/found.json
           done
