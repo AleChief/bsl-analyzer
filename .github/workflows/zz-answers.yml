@@ -14,7 +14,9 @@ jobs:
       matrix:
         include:
           - ref: 57a652eb753a9b4882a3cba00ebb9454cef01628
-            cases: "order"
+            cases: "dates"
+          - ref: 1a9f99a90d48cbeba5b398d310dd3646a5b79ab0
+            cases: "dates"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,9 +31,11 @@ jobs:
           workspaces: code
       - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
         working-directory: code
+      - if: matrix.cases == 'dates'
+        run: git clone -q --depth 1 https://github.com/1c-syntax/ssl_3_1 bsp
       - name: Answers
         run: |
           for n in ${{ matrix.cases }}; do
             echo "##### $n"
-            timeout 600 python3 scripts/.github/repro/$n.py "$PWD/code/target/release/bsl-analyzer-app" || echo "code $?"
+            timeout 1500 python3 scripts/.github/repro/$n.py "$PWD/code/target/release/bsl-analyzer-app" $([ "$n" = dates ] && echo "$PWD/bsp") || echo "code $?"
           done
