@@ -8,7 +8,7 @@ use super::module_key_for_path;
 
 pub(super) fn encode_unresolved_calls(
     unresolved: Vec<(ModuleId, ModuleId, String)>,
-    unresolved_declared_common: Vec<(ModuleId, String, String)>,
+    unresolved_without_body: Vec<(ModuleId, String, String)>,
     paths: &FxHashMap<FileId, String>,
     out: &mut Vec<(String, String, String)>,
 ) {
@@ -20,7 +20,7 @@ pub(super) fn encode_unresolved_calls(
             out.push((scope, method_lower, file.clone()));
         }
     }
-    for (caller, scope, method_lower) in unresolved_declared_common {
+    for (caller, scope, method_lower) in unresolved_without_body {
         if let Some(file) = paths.get(&caller.file_id) {
             out.push((scope, method_lower, file.clone()));
         }

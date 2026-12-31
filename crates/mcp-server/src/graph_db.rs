@@ -144,7 +144,9 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // ids) for parallel bounded-memory `graph(action="resolve")`.
 // 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
 // those rows a patch of an older graph never finds the module that attaches the handler.
-pub(crate) const SCHEMA_VERSION: u32 = 44;
+// 47: `unresolved_calls` holds the manager calls of an object without a manager module. Without
+// those rows a patch that adds the module never finds the callers it takes over.
+pub(crate) const SCHEMA_VERSION: u32 = 47;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -2925,8 +2927,7 @@ fn plan_caller_delta(
             let Some(scope) = ide::scope_for_path(file) else {
                 return Ok(None); // not name-keyed → its callers aren't indexable
             };
-            let folded_scope =
-                ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
+            let folded_scope = ide::folded_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
                  WHERE target_scope = ?1 OR target_scope = ?2",
@@ -2983,8 +2984,7 @@ fn plan_caller_delta(
             return Ok(None); // not name-keyed → its callers aren't indexable
         }
         if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
-            let folded_scope =
-                ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
+            let folded_scope = ide::folded_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
                      WHERE (target_scope = ?1 OR target_scope = ?2) AND method_lower = ?3",
