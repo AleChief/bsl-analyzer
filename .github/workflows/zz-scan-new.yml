@@ -1,0 +1,38 @@
+name: Scan new failures
+on:
+  push:
+    branches: [ci/scan-new-failures]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
+      - name: Before
+        run: |
+          git worktree add ../base 6504d49ff51c06c96602c2b6aa692fd26f4f3f11
+          (cd ../base && python3 tests/release_scan/scan.py --binary "$GITHUB_WORKSPACE/target/release/bsl-analyzer-app" --source . --out "$RUNNER_TEMP/before" --no-map) || echo "code $?"
+      - name: After
+        run: python3 tests/release_scan/scan.py --binary target/release/bsl-analyzer-app --source . --out "$RUNNER_TEMP/after" --no-map || echo "code $?"
+      - name: Failed rule checks
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import json, pathlib, sys
+          for side in ("before", "after"):
+              for p in pathlib.Path(sys.argv[1], side).glob("*-local/report.json"):
+                  rep = json.loads(p.read_text(encoding="utf-8"))
+                  rows = [c for c in rep["checks"] if c["id"].startswith("rule.") and c["status"] == "fail"]
+                  print("==", side, rep["version"], "failed rule checks:", len(rows))
+                  for c in rows:
+                      print(c["id"], "|", str(c.get("actual"))[:1500])
+                  for c in rep["checks"]:
+                      if c["id"].startswith("rule.DocCommentRefLink") or c["id"].startswith("rule.UnresolvedMetadataPath"):
+                          print("  ", c["id"], c["status"], c.get("note", ""))
+          PY
