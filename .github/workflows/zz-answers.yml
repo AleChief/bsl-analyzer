@@ -15,8 +15,10 @@ jobs:
         include:
           - ref: cc46ab9fec15997d701743500c67fb1edcadd51a
             side: develop
-          - ref: dc9326feba888802c058d18755555cc65f8ff95e
-            side: around
+          - ref: 347eb3d31fe71ff78087e41e7f0652c66722d78c
+            side: d39
+          - ref: b448986116e7d938d562b064fdadc07f186677ba
+            side: all
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
       REPRO: scripts/.github/repro
@@ -34,28 +36,9 @@ jobs:
           workspaces: code
       - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
         working-directory: code
-      - run: git clone -q --depth 1 https://github.com/1c-syntax/ssl_3_1 bsp
-      - name: All findings
-        run: python3 $REPRO/bsp.py "$APP" "$PWD/bsp"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: found-${{ matrix.side }}
-          path: found.json
-      - name: Answers
+      - name: Stale graph, many times
         run: |
-          for n in 1125 1140 1145; do
-            echo "##### $n"
-            timeout 900 python3 $REPRO/$n.py "$APP" || echo "code $?"
-          done
-  compare:
-    needs: answers
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
-      - name: Answers
-        run: |
-          for n in around; do
-            echo "##### develop -> $n"
-            python3 .github/repro/bsp.py --compare found-develop/found.json found-$n/found.json
+          for i in $(seq 1 20); do
+            echo "##### $i"
+            timeout 300 python3 $REPRO/1140.py "$APP" 5 || echo "code $?"
           done
