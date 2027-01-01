@@ -13,8 +13,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - ref: 9cae4c651ff1bdb51d52487b3b63d851e055fc70
-            side: rebuild
+          - ref: b0d972f252fb2b4d46f75e2966c3186d06f70753
+            side: develop
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
       REPRO: scripts/.github/repro
@@ -32,6 +32,8 @@ jobs:
           workspaces: code
       - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
         working-directory: code
+      - name: Open issues
+        run: timeout 900 python3 $REPRO/issues.py "$APP" || echo "code $?"
       - name: Stale graph, many times
         run: |
           python3 $REPRO/1140.py "$APP"
