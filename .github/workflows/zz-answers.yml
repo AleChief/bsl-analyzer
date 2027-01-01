@@ -15,7 +15,7 @@ jobs:
         include:
           - ref: b0d972f252fb2b4d46f75e2966c3186d06f70753
             side: develop
-          - ref: 69b7a9317215b3d2b73df63e28cc2285e6e7047f
+          - ref: cfbfa326f5eb34e7cdf7cfa4f668652cd4d6d698
             side: branch
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
@@ -34,5 +34,8 @@ jobs:
           workspaces: code
       - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
         working-directory: code
+      - run: |
+          git clone -q --depth 1 https://github.com/1c-syntax/ssl_3_1 bsp
+          printf '[source]\nroot = "src/cf"\n[platform_help]\nsource = "bundled"\n' > bsp/bsl-analyzer.toml
       - name: Answers
-        run: timeout 600 python3 $REPRO/issues.py "$APP" extension_form
+        run: timeout 1200 python3 $REPRO/1450.py "$APP" "$PWD/bsp"

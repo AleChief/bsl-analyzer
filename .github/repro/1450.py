@@ -1,9 +1,9 @@
 # python 1450.py ПУТЬ_К_bsl-analyzer-app [каталог БСП]: поиск по имени объектов всех видов, выгрузка Конфигуратора и EDT.
 from pathlib import Path
 
-source = (Path(__file__).parent / "issues.py").read_text(encoding="utf-8")
-exec(source[:source.index("\ndef extension_form(")].replace("\ndef kinds():", "\ndef kinds(edt=False):"))
-K = eval(source[source.index("K = [") + 4:source.index("    p = Project(); p.catalog(\"Товары\")\n    for i, (folder, en, _)")])
+listing = (Path(__file__).parent / "issues.py").read_text(encoding="utf-8")
+exec(listing[:listing.index("\ndef extension_form(")].replace("\ndef kinds():", "\ndef kinds(edt=False):"))
+K = eval(listing[listing.index("K = [") + 4:listing.index("    p = Project(); p.catalog(\"Товары\")\n    for i, (folder, en, _)")])
 
 
 def row(c):
