@@ -15,6 +15,8 @@ jobs:
         include:
           - ref: b0d972f252fb2b4d46f75e2966c3186d06f70753
             side: develop
+          - ref: cfbfa326f5eb34e7cdf7cfa4f668652cd4d6d698
+            side: branch
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
       REPRO: scripts/.github/repro
@@ -32,12 +34,19 @@ jobs:
           workspaces: code
       - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
         working-directory: code
-      - name: Open issues
-        run: timeout 900 python3 $REPRO/issues.py "$APP" || echo "code $?"
-      - name: Stale graph, many times
-        run: |
-          python3 $REPRO/1140.py "$APP"
-          for i in $(seq 1 20); do
-            echo "##### $i"
-            timeout 300 python3 $REPRO/1140.py "$APP" 5 || echo "code $?"
-          done
+      - run: git clone -q --depth 1 https://github.com/1c-syntax/ssl_3_1 bsp
+      - name: All findings
+        run: python3 $REPRO/bsp.py "$APP" "$PWD/bsp"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: found-${{ matrix.side }}
+          path: found.json
+      - name: Answers
+        run: timeout 1500 python3 $REPRO/1450.py "$APP" "$PWD/bsp" || echo "code $?"
+  compare:
+    needs: answers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+      - run: python3 .github/repro/bsp.py --compare found-develop/found.json found-branch/found.json
