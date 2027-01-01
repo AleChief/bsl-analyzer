@@ -117,10 +117,10 @@ def order():
                         "Длинный": "Процедура Д() Экспорт\n\tА = Остаток;\n" + "".join(f"\tСтрока{i} = Значение{i} + {i};\n" for i in range(58)) + "\tБ = Остаток;\nКонецПроцедуры\n"}
     for k, v in m.items(): p.module(k, v)
     p.configuration()
-    ask = lambda s: re.findall(r"CommonModules/([А-Яа-я]+)/", json.dumps(s.call("search", action="search_code", query="Остаток", limit=50)[1], ensure_ascii=False))
-    uniq = lambda x: list(dict.fromkeys(x)); s = Wire(p, "c"); s.ready(); print("   до правки:", uniq(ask(s)))
-    p.put("cf/CommonModules/Длинный/Ext/Module.bsl", m["Длинный"] + "// заметка\n"); time.sleep(12); print("   после правки:", uniq(ask(s))); s.close()
-    s = Wire(p, "c2"); s.ready(); print("   с нуля:", uniq(ask(s))); s.close(); p.close()
+    found = lambda s, limit: re.findall(r"CommonModules/([А-Яа-я]+)/", json.dumps(s.call("search", action="search_code", query="Остаток", limit=limit)[1], ensure_ascii=False))
+    uniq = lambda x: list(dict.fromkeys(x)); ask = lambda s: uniq(found(s, 50)) + ["limit 2:"] + uniq(found(s, 2)); s = Wire(p, "c"); s.ready(); print("   до правки:", ask(s))
+    p.put("cf/CommonModules/Длинный/Ext/Module.bsl", m["Длинный"] + "// заметка\n"); time.sleep(12); print("   после правки:", ask(s)); s.close()
+    s = Wire(p, "c2"); s.ready(); print("   с нуля:", ask(s)); s.close(); p.close()
 
 
 def parallel():
