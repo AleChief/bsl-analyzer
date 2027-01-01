@@ -677,7 +677,7 @@ impl SearchEngine {
         }))
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(clippy::type_complexity, reason = "the store's checkpointed apply signature")]
     fn permit_checkpointed_apply(
         operation: &mut dyn FnMut(
             &mut dyn FnMut() -> ControlFlow<()>,
@@ -1920,7 +1920,7 @@ impl SearchEngine {
         observed.emit(kind == "live_index_evicted" && lifecycle::Context::current().is_some());
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "independent controls and the publish fence")]
     fn run_fenced_embedding_pass(
         store: &Store,
         embedder: &Embedder,
@@ -2090,7 +2090,7 @@ impl SearchEngine {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "independent controls and the publish fence")]
     fn run_embedding_pass_owned(
         store: &Store,
         embedder: &Embedder,
@@ -2194,7 +2194,6 @@ impl SearchEngine {
             // one batch is held per worker, so peak RAM stays bounded by the batch size.
             let (task_tx, task_rx) =
                 crossbeam_channel::bounded::<Vec<(i64, String, String)>>(concurrency * 2);
-            #[allow(clippy::type_complexity)]
             let (result_tx, result_rx) = crossbeam_channel::bounded::<
                 Result<Vec<(i64, String, Vec<f32>)>, SearchError>,
             >(concurrency * 2);
@@ -6523,6 +6522,21 @@ impl SearchEngine {
         Ok((defs, overlay.hidden_paths))
     }
 
+    fn search_hit_from_chunk(info: crate::store::ChunkInfo, rank: f64) -> SearchHit {
+        SearchHit {
+            collection: info.collection,
+            root_id: info.root_id,
+            file_path: info.file_path,
+            symbol_name: info.symbol_name,
+            kind: info.kind,
+            text: info.text,
+            line_start: info.line_start,
+            line_end: info.line_end,
+            score: crate::lexical::rank_score(rank),
+            source_span: info.source_span,
+        }
+    }
+
     fn text_search_persisted(
         &self,
         query: &str,
@@ -6537,23 +6551,7 @@ impl SearchEngine {
         let mut hits = Vec::with_capacity(results.len());
         for result in results {
             if let Some(info) = infos.get(&result.chunk_id).cloned() {
-                // FTS5 bm25 `rank` is negative and *smaller is better*. Map it to a [0,1) score
-                // that *increases* with relevance so any later descending re-sort (the overlay
-                // merge in `text_search_with_workspace_overlay`) keeps the strongest match first
-                // rather than inverting it.
-                let score = 1.0 - 1.0 / (1.0 - result.rank as f32);
-                hits.push(SearchHit {
-                    collection: info.collection,
-                    root_id: info.root_id,
-                    file_path: info.file_path,
-                    symbol_name: info.symbol_name,
-                    kind: info.kind,
-                    text: info.text,
-                    line_start: info.line_start,
-                    line_end: info.line_end,
-                    score,
-                    source_span: info.source_span,
-                });
+                hits.push(Self::search_hit_from_chunk(info, result.rank));
             }
         }
 
@@ -6579,14 +6577,23 @@ impl SearchEngine {
             return Ok(None);
         }
 
-        let mut combined = self.text_search_persisted(query, limit * 3, Some("code"))?;
-        combined.retain(|hit| {
-            !overlay.hidden_paths.contains(&FileKey::new(&hit.root_id, &hit.file_path))
-        });
-        combined.extend(lexical_hits(&overlay, query, limit));
-        combined.sort_by(|lhs, rhs| rhs.score.total_cmp(&lhs.score));
+        let visible = self.store.visible_code_search(
+            query,
+            limit,
+            &overlay.hidden_paths,
+            &overlay.lexical_documents,
+        )?;
+        let mut combined: Vec<(f64, SearchHit)> = visible
+            .persisted
+            .into_iter()
+            .map(|(rank, info)| (rank, Self::search_hit_from_chunk(info, rank)))
+            .collect();
+        combined.extend(visible.bm25.hits(overlay.lexical_documents.iter(), limit));
+        // By the rank and not by the score: an `f32` cannot tell apart the ranks of a term
+        // that most of the rows contain.
+        combined.sort_by(crate::lexical::cmp_ranked_hits);
         combined.truncate(limit);
-        Ok(Some(combined))
+        Ok(Some(combined.into_iter().map(|(_, hit)| hit).collect()))
     }
 
     /// Clone the currently published workspace overlay without refreshing fingerprints,
@@ -7765,7 +7772,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the closure spells the checkpointed apply signature"
+    )]
     fn checkpointed_atomic_transaction_rolls_back_at_batch_boundary() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
         connection.execute("CREATE TABLE applied (value INTEGER NOT NULL)", []).unwrap();
@@ -7962,7 +7972,10 @@ mod tests {
                 .collect()
         }
 
-        #[allow(clippy::type_complexity)]
+        #[allow(
+            clippy::type_complexity,
+            reason = "the closure spells the checkpointed apply signature"
+        )]
         fn run_apply(
             apply: &mut dyn FnMut(
                 &mut dyn FnMut() -> ControlFlow<()>,
@@ -8084,7 +8097,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the closure spells the checkpointed apply signature"
+    )]
     fn embedding_publish_fence() {
         use crate::{
             Chunk, ChunkKind, EmbedderConfig, EmbeddingExecutionPolicy, SearchConfig, Store,
@@ -10577,7 +10593,10 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::type_complexity)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "the closure spells the checkpointed apply signature"
+    )]
     fn fenced_context_refresh_preserves_completed_batch_and_clears_mark_only_after_retry() {
         use crate::{Chunk, ChunkKind, Store};
 

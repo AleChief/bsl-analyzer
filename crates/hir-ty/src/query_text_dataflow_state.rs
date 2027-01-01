@@ -1,16 +1,17 @@
 use std::sync::Arc;
 
 use bsl_types::kind::{TypeId, TypeKind};
+use cfg::{CfgEdgeType, CfgVertex};
 use dataflow::Lattice;
 use hir_def::body::Body;
 use hir_def::hir::{BinaryOp, Expr, ExprIdx, Literal, Stmt, StmtIdx};
-use hir_def::{ExprId, IdConversion};
+use hir_def::{BindingId, ExprId, IdConversion, StmtId};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::db::HirDatabase;
 use crate::infer::InferOwnerResult;
 use crate::method_lookup::projection_of_query_receiver_id;
-use crate::query_text_dataflow::{SpanMatchKind, TrackedQuerySpan, MAX_CONST_STR_BYTES};
+use crate::query_text_dataflow::MAX_CONST_STR_BYTES;
 use crate::query_text_executed::is_any_of;
 
 /// Sparse sorted bitset of tracked item or literal indices so singletons stay O(1).
@@ -39,6 +40,45 @@ impl BitSet {
         let word = (idx / 64) as u32;
         let bit = 1u64 << (idx % 64);
         self.0.binary_search_by_key(&word, |&(w, _)| w).is_ok_and(|pos| (self.0[pos].1 & bit) != 0)
+    }
+
+    pub(crate) fn intersect_in_place(&mut self, other: &Self) {
+        let (mut i, mut j, mut write) = (0, 0, 0);
+        while i < self.0.len() && j < other.0.len() {
+            let (wa, ba) = self.0[i];
+            let (wb, bb) = other.0[j];
+            if wa < wb {
+                i += 1;
+            } else if wb < wa {
+                j += 1;
+            } else {
+                let bits = ba & bb;
+                if bits != 0 {
+                    self.0[write] = (wa, bits);
+                    write += 1;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+        self.0.truncate(write);
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(usize) -> bool) {
+        self.0.retain_mut(|&mut (word, ref mut bits)| {
+            let mut rem = *bits;
+            let mut kept = 0u64;
+            while rem != 0 {
+                let tz = rem.trailing_zeros() as usize;
+                let mask = 1u64 << tz;
+                rem &= rem - 1;
+                if keep((word as usize) * 64 + tz) {
+                    kept |= mask;
+                }
+            }
+            *bits = kept;
+            kept != 0
+        });
     }
 
     pub(crate) fn union_in_place(&mut self, other: &Self) {
@@ -93,15 +133,48 @@ impl BitSet {
     }
 }
 
+/// Flow-sensitive facts about a string literal holding an SDBL query in a single body
+/// (method, module code, or spliced extension body).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueryLiteralFlowFacts {
+    /// Whether the literal is rewritten in-place from its holder before the original text is
+    /// executed or escapes (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a helper call
+    /// reading the holder back into the same holder).
+    pub rewritten_anywhere: bool,
+    /// Whether the literal is modified (`СтрЗаменить`, `СтрШаблон`, non-empty concatenation, or a
+    /// helper call) before reaching a `Запрос` / `Query` text, return value, or call, with no
+    /// unmodified copy executing or escaping.
+    pub modified_before_use: bool,
+    /// Sorted `key_range` spans in this literal that reach a `Запрос` / `Query` constructor or
+    /// `<q>.Текст` / `<q>.Text` assignment.
+    pub attested_ranges: Box<[(u32, u32)]>,
+    /// Sorted `key_range` spans in this literal whose `match_range` flows through at least one
+    /// matching `СтрЗаменить` or `СтрШаблон` substitution within this body with no unmodified
+    /// copy escaping on any reachable path.
+    pub rewritten_ranges: Box<[(u32, u32)]>,
+}
+
+impl QueryLiteralFlowFacts {
+    pub fn is_range_attested(&self, start: u32, end: u32) -> bool {
+        self.attested_ranges.binary_search(&(start, end)).is_ok()
+    }
+
+    pub fn is_range_rewritten(&self, start: u32, end: u32) -> bool {
+        self.rewritten_ranges.binary_search(&(start, end)).is_ok()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct LitOrigin {
     pub(crate) spans: BitSet,
     pub(crate) templated: BitSet,
     pub(crate) whole_lits: BitSet,
     pub(crate) modified_lits: BitSet,
+    pub(crate) non_verbatim_lits: BitSet,
     pub(crate) rewritten_branch_lits: BitSet,
     pub(crate) const_str: Option<Arc<str>>,
     pub(crate) must_string: bool,
+    pub(crate) may_be_empty: bool,
 }
 
 impl LitOrigin {
@@ -112,18 +185,28 @@ impl LitOrigin {
             templated: BitSet::default(),
             whole_lits: BitSet::default(),
             modified_lits: BitSet::default(),
+            non_verbatim_lits: BitSet::default(),
             rewritten_branch_lits: BitSet::default(),
             const_str,
             must_string: true,
+            may_be_empty: text.is_empty(),
         }
+    }
+
+    pub(crate) fn is_verbatim_lit(&self, lit_idx: usize) -> bool {
+        self.whole_lits.contains(lit_idx)
+            && !self.modified_lits.contains(lit_idx)
+            && !self.non_verbatim_lits.contains(lit_idx)
     }
 
     pub(crate) fn strip_for_invalidation(&mut self) -> bool {
         self.spans = BitSet::default();
         self.templated = BitSet::default();
         self.modified_lits = BitSet::default();
+        self.non_verbatim_lits = BitSet::default();
         self.const_str = None;
         self.must_string = false;
+        self.may_be_empty = false;
         !self.whole_lits.is_empty()
     }
 
@@ -135,7 +218,7 @@ impl LitOrigin {
     }
 
     pub(crate) fn has_facts(&self) -> bool {
-        self.has_origin_facts() || self.const_str.is_some()
+        self.has_origin_facts() || self.const_str.is_some() || self.may_be_empty
     }
 
     pub(crate) fn work_weight(&self) -> usize {
@@ -144,8 +227,10 @@ impl LitOrigin {
             .saturating_add(self.templated.word_len())
             .saturating_add(self.whole_lits.word_len())
             .saturating_add(self.modified_lits.word_len())
+            .saturating_add(self.non_verbatim_lits.word_len())
             .saturating_add(self.rewritten_branch_lits.word_len())
             .saturating_add(usize::from(self.const_str.is_some()))
+            .saturating_add(usize::from(self.may_be_empty))
     }
 
     pub(crate) fn union_in_place(&mut self, other: &Self) {
@@ -153,11 +238,13 @@ impl LitOrigin {
         self.templated.union_in_place(&other.templated);
         self.whole_lits.union_in_place(&other.whole_lits);
         self.modified_lits.union_in_place(&other.modified_lits);
+        self.non_verbatim_lits.union_in_place(&other.non_verbatim_lits);
         self.rewritten_branch_lits.union_in_place(&other.rewritten_branch_lits);
         if self.const_str != other.const_str {
             self.const_str = None;
         }
         self.must_string &= other.must_string;
+        self.may_be_empty |= other.may_be_empty;
     }
 }
 
@@ -204,6 +291,47 @@ impl AbsVal {
         self.non_target_whole_lits.union_in_place(&other.non_target_whole_lits);
         self.is_query &= other.is_query;
         self.is_fresh_query &= other.is_fresh_query;
+    }
+}
+
+pub(crate) enum OwnedAssignTarget {
+    Var(String),
+    QueryText(String),
+}
+
+impl OwnedAssignTarget {
+    pub(crate) fn as_ref(&self) -> AssignTarget<'_> {
+        match self {
+            Self::Var(v) => AssignTarget::Var(v.as_str()),
+            Self::QueryText(v) => AssignTarget::QueryText(v.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignTarget<'a> {
+    Var(&'a str),
+    QueryText(&'a str),
+}
+
+impl<'a> AssignTarget<'a> {
+    pub(crate) fn var(self) -> &'a str {
+        match self {
+            Self::Var(v) | Self::QueryText(v) => v,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AssignRewriteCtx<'a> {
+    pub(crate) target: Option<AssignTarget<'a>>,
+    pub(crate) flow_lits: Option<&'a BitSet>,
+    pub(crate) byref_target: Option<AssignTarget<'a>>,
+}
+
+impl AssignRewriteCtx<'_> {
+    pub(crate) fn without_flow(self) -> Self {
+        Self { target: self.target, flow_lits: None, byref_target: self.byref_target }
     }
 }
 
@@ -281,18 +409,35 @@ impl OriginState {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum Reach {
-    #[default]
-    Unreached,
-    Reached(Box<OriginState>),
+pub(crate) trait FlowDomain: Clone + PartialEq + Eq {
+    fn join_in_place(&mut self, other: &Self);
+    fn work_weight(&self) -> usize;
 }
 
-impl Reach {
-    pub(crate) fn reached(state: OriginState) -> Self {
-        Self::Reached(Box::new(state))
+impl FlowDomain for OriginState {
+    fn join_in_place(&mut self, other: &Self) {
+        OriginState::join_in_place(self, other);
     }
 
+    fn work_weight(&self) -> usize {
+        OriginState::work_weight(self)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Reach<S = OriginState> {
+    #[default]
+    Unreached,
+    Reached(Box<S>),
+}
+
+impl<S> Reach<S> {
+    pub(crate) fn reached(state: S) -> Self {
+        Self::Reached(Box::new(state))
+    }
+}
+
+impl<S: FlowDomain> Reach<S> {
     pub(crate) fn join_in_place(&mut self, other: &Self) {
         match (self, other) {
             (_, Self::Unreached) => {}
@@ -309,20 +454,31 @@ impl Reach {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct FlowState {
-    pub(crate) normal: Reach,
-    pub(crate) exceptional: Reach,
-    pub(crate) skipped: Reach,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FlowState<S = OriginState> {
+    pub(crate) normal: Reach<S>,
+    pub(crate) exceptional: Reach<S>,
+    pub(crate) skipped: Reach<S>,
     pub(crate) const_branch: Option<bool>,
 }
 
-impl FlowState {
+impl<S> Default for FlowState<S> {
+    fn default() -> Self {
+        Self {
+            normal: Reach::Unreached,
+            exceptional: Reach::Unreached,
+            skipped: Reach::Unreached,
+            const_branch: None,
+        }
+    }
+}
+
+impl<S> FlowState<S> {
     pub(crate) fn unreached() -> Self {
         Self::default()
     }
 
-    pub(crate) fn entering(state: Reach) -> Self {
+    pub(crate) fn entering(state: Reach<S>) -> Self {
         Self {
             normal: state,
             exceptional: Reach::Unreached,
@@ -332,7 +488,7 @@ impl FlowState {
     }
 }
 
-impl Lattice for FlowState {
+impl<S: FlowDomain> Lattice for FlowState<S> {
     fn join(&self, other: &Self) -> Self {
         let mut result = self.clone();
         result.join_in_place(other);
@@ -356,6 +512,33 @@ impl Lattice for FlowState {
     }
 }
 
+pub(crate) fn transfer_flow_edge<S: FlowDomain>(
+    edge_kind: cfg::CfgEdgeType,
+    state: &FlowState<S>,
+) -> FlowState<S> {
+    match edge_kind {
+        cfg::CfgEdgeType::Unexecutable => FlowState::unreached(),
+        cfg::CfgEdgeType::Exception => FlowState::entering(state.exceptional.clone()),
+        cfg::CfgEdgeType::TrueBranch if state.const_branch == Some(false) => FlowState::unreached(),
+        cfg::CfgEdgeType::FalseBranch if state.const_branch == Some(true) => FlowState::unreached(),
+        cfg::CfgEdgeType::FalseBranch if state.skipped != Reach::Unreached => {
+            FlowState::entering(state.skipped.clone())
+        }
+        _ => FlowState::entering(state.normal.clone()),
+    }
+}
+
+pub(crate) fn transfer_flow_preproc_edge<S>(
+    preproc_choices: &FxHashMap<hir_def::LocalRange, bool>,
+    condition: hir_def::LocalRange,
+    taken: bool,
+    state: &mut FlowState<S>,
+) {
+    if preproc_choices.get(&condition).is_some_and(|&active| active != taken) {
+        *state = FlowState::unreached();
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FlowObservations {
     pub(crate) evaluated: BitSet,
@@ -363,6 +546,7 @@ pub(crate) struct FlowObservations {
     pub(crate) substituted: BitSet,
     pub(crate) escaped: BitSet,
     pub(crate) self_rewritten_lits: BitSet,
+    pub(crate) modified_used_lits: BitSet,
     pub(crate) unrewritten_escaped_lits: BitSet,
 }
 
@@ -385,6 +569,10 @@ impl FlowObservations {
         self.self_rewritten_lits.union_in_place(set);
     }
 
+    pub(crate) fn mark_modified_used(&mut self, set: &BitSet) {
+        self.modified_used_lits.union_in_place(set);
+    }
+
     pub(crate) fn escape(&mut self, set: &BitSet) {
         self.escaped.union_in_place(set);
     }
@@ -394,6 +582,7 @@ impl FlowObservations {
     }
 
     pub(crate) fn escape_whole_origin(&mut self, origin: &LitOrigin) {
+        self.modified_used_lits.union_in_place(&origin.modified_lits);
         for lit_idx in origin.whole_lits.iter() {
             if !origin.rewritten_branch_lits.contains(lit_idx) {
                 self.unrewritten_escaped_lits.insert(lit_idx);
@@ -412,163 +601,107 @@ impl FlowObservations {
     }
 }
 
-/// Checks whether replacing `needle` in a query containing `span` matches `span.match_range`
-/// according to `span.match_kind` (either directly in `query_text`, or in the evolved `const_str`
-/// after an earlier edit, concatenation, or `ВРег`/`НРег`).
-pub(crate) fn str_replace_touches_span(
-    query_text: &str,
-    span: TrackedQuerySpan,
-    src_const: Option<&str>,
-    needle: &str,
-) -> bool {
-    if needle.is_empty() {
-        return false;
-    }
-    let (m_s, m_e) = (span.match_range.0 as usize, span.match_range.1 as usize);
-    let Some(span_slice) = query_text.get(m_s..m_e) else {
-        return false;
-    };
-    match span.match_kind {
-        SpanMatchKind::Overlap => {
-            let overlaps = |hay: &str, range_s: usize, range_e: usize| {
-                hay.match_indices(needle)
-                    .any(|(pos, _)| pos < range_e && pos + needle.len() > range_s)
-            };
-            if let Some(before) = src_const {
-                if before == query_text {
-                    return overlaps(query_text, m_s, m_e);
-                }
-                if let Some(base) = before.find(query_text) {
-                    return overlaps(before, base + m_s, base + m_e);
-                }
-                if let Some((s, e)) = find_span_in_before(before, query_text, m_s, span_slice) {
-                    return overlaps(before, s, e);
-                }
-            }
-            overlaps(query_text, m_s, m_e)
-        }
-        SpanMatchKind::WholeSegment => {
-            if let Some(before) = src_const {
-                if before != query_text {
-                    if let Some((s, e)) = find_span_in_before(before, query_text, m_s, span_slice) {
-                        if let Some(evolved) = before.get(s..e) {
-                            return matches_whole_segment(evolved, needle);
-                        }
-                    }
-                }
-            }
-            matches_whole_segment(span_slice, needle)
-        }
-    }
+#[derive(Default)]
+pub(crate) struct ExcEdges {
+    pub(crate) stmts: FxHashSet<StmtId>,
+    pub(crate) exprs: FxHashSet<ExprId>,
+    pub(crate) loop_vars: FxHashSet<BindingId>,
 }
 
-fn matches_whole_segment(slice: &str, needle: &str) -> bool {
-    if needle.is_empty() || needle.len() > slice.len() {
-        return false;
+pub(crate) fn collect_exc_edges(cfg: &cfg::ControlFlowGraph) -> ExcEdges {
+    let mut out = ExcEdges::default();
+    for node_idx in cfg.reverse_postorder() {
+        let has_exc = cfg.outgoing_edges(node_idx).any(|(_, edge)| *edge == CfgEdgeType::Exception);
+        if has_exc {
+            match cfg.vertex(node_idx) {
+                Some(CfgVertex::BasicBlock(block)) => {
+                    out.stmts.extend(block.statements().iter().copied());
+                }
+                Some(CfgVertex::Conditional(cond)) => {
+                    out.exprs.insert(cond.condition);
+                }
+                Some(CfgVertex::WhileHeader(header)) => {
+                    out.exprs.insert(header.condition);
+                }
+                Some(CfgVertex::LoopEntry(entry)) => {
+                    out.exprs.extend(entry.roots().iter().copied());
+                }
+                Some(CfgVertex::ForHeader(header)) => {
+                    out.loop_vars.insert(header.loop_var);
+                }
+                Some(CfgVertex::ForEachHeader(header)) => {
+                    out.loop_vars.insert(header.loop_var);
+                }
+                _ => {}
+            }
+        }
     }
-    slice.match_indices(needle).any(|(pos, _)| {
-        let left = slice[..pos].trim_end();
-        let right = slice[pos + needle.len()..].trim_start();
-        (left.is_empty() || left.ends_with('.')) && (right.is_empty() || right.starts_with('.'))
-    })
+    out
 }
 
-fn find_span_in_before(
-    before: &str,
-    query_text: &str,
-    m_s: usize,
-    span_slice: &str,
-) -> Option<(usize, usize)> {
-    let occ_idx = query_text[..m_s].matches(span_slice).count();
-    let find_pat = |pat: &str| {
-        let mut matches = before.match_indices(pat);
-        let first = matches.next()?;
-        if occ_idx == 0 {
-            return Some((first.0, first.0 + pat.len()));
+/// Marks every index whose `(lit_idx, key_range)` appears more than once in `items`.
+pub(crate) fn collect_shared_key_items(
+    len: usize,
+    mut key_of: impl FnMut(usize) -> (usize, (u32, u32)),
+) -> BitSet {
+    let mut first_seen: FxHashMap<(usize, (u32, u32)), usize> = FxHashMap::default();
+    let mut shared = BitSet::default();
+    for idx in 0..len {
+        let key = key_of(idx);
+        if let Some(&first_idx) = first_seen.get(&key) {
+            shared.insert(first_idx);
+            shared.insert(idx);
+        } else {
+            first_seen.insert(key, idx);
         }
-        if let Some((pos, _)) = matches.nth(occ_idx - 1) {
-            return Some((pos, pos + pat.len()));
+    }
+    shared
+}
+
+/// Retires any surviving `passthrough` / `templated` span whose `(lit_idx, key_range)` was
+/// already rewritten through a sibling span on the same diagnostic key, marking those siblings
+/// substituted as well so different branches rewriting different spans of one key converge.
+pub(crate) fn retire_rewritten_key_siblings(
+    passthrough: &mut BitSet,
+    templated: &mut BitSet,
+    touched_keys: &FxHashSet<(usize, (u32, u32))>,
+    mut key_of: impl FnMut(usize) -> (usize, (u32, u32)),
+    mut obs: Option<&mut FlowObservations>,
+) {
+    if touched_keys.is_empty() {
+        return;
+    }
+    passthrough.retain(|item_idx| {
+        if touched_keys.contains(&key_of(item_idx)) {
+            if let Some(obs) = obs.as_deref_mut() {
+                obs.mark_substituted_one(item_idx);
+            }
+            false
+        } else {
+            true
         }
-        // Earlier `СтрЗаменить` may have removed preceding occurrences, leaving only this one.
-        if before.match_indices(pat).nth(1).is_none() {
-            return Some((first.0, first.0 + pat.len()));
-        }
-        None
-    };
-    use stdx::case::CaseExt as _;
-    find_pat(span_slice)
-        .or_else(|| find_pat(&span_slice.fold_lower()))
-        .or_else(|| find_pat(&span_slice.fold_upper()))
+    });
+    templated.intersect_in_place(passthrough);
 }
 
 pub(crate) fn const_bool_expr(body: &Body, expr: ExprIdx) -> Option<bool> {
     match body.expr_idx(expr) {
         Expr::Literal(Literal::Bool(b)) => Some(*b),
-        Expr::BinaryOp { op: BinaryOp::And, lhs, .. }
-            if matches!(body.expr_idx(*lhs), Expr::Literal(Literal::Bool(false))) =>
-        {
-            Some(false)
+        Expr::UnaryOp { op: hir_def::hir::UnaryOp::Not, expr } => {
+            const_bool_expr(body, *expr).map(|b| !b)
         }
-        Expr::BinaryOp { op: BinaryOp::Or, lhs, .. }
-            if matches!(body.expr_idx(*lhs), Expr::Literal(Literal::Bool(true))) =>
-        {
-            Some(true)
-        }
+        Expr::BinaryOp { op: BinaryOp::And, lhs, rhs } => match const_bool_expr(body, *lhs) {
+            Some(false) => Some(false),
+            Some(true) => const_bool_expr(body, *rhs),
+            None => None,
+        },
+        Expr::BinaryOp { op: BinaryOp::Or, lhs, rhs } => match const_bool_expr(body, *lhs) {
+            Some(true) => Some(true),
+            Some(false) => const_bool_expr(body, *rhs),
+            None => None,
+        },
         _ => None,
     }
-}
-
-pub(crate) fn slice_has_str_template_placeholder(slice: &str, value_args: usize) -> bool {
-    if value_args == 0 {
-        return false;
-    }
-    let bytes = slice.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if bytes.get(i + 1) == Some(&b'%') {
-                i += 2;
-                continue;
-            }
-            if let Some((num, len)) = hir_def::parse_str_template_placeholder(bytes, i) {
-                if (1..=value_args).contains(&num) {
-                    return true;
-                }
-                i += len;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-pub(crate) fn bounded_str_replace(
-    hay: &str,
-    from: &str,
-    to: &str,
-    max_bytes: usize,
-) -> Option<String> {
-    if from.is_empty() {
-        return (hay.len() <= max_bytes).then(|| hay.to_owned());
-    }
-    let mut out = String::new();
-    let mut last = 0;
-    for (start, matched) in hay.match_indices(from) {
-        let prefix_len = start - last;
-        if out.len().saturating_add(prefix_len).saturating_add(to.len()) > max_bytes {
-            return None;
-        }
-        out.push_str(&hay[last..start]);
-        out.push_str(to);
-        last = start + matched.len();
-    }
-    let tail_len = hay.len() - last;
-    if out.len().saturating_add(tail_len) > max_bytes {
-        return None;
-    }
-    out.push_str(&hay[last..]);
-    Some(out)
 }
 
 fn join_origin_map(dst: &mut FxHashMap<String, LitOrigin>, src: &FxHashMap<String, LitOrigin>) {

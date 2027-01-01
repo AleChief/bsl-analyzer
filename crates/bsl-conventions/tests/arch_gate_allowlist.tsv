@@ -1,8 +1,12 @@
 # Clean / PoEAA / SSOT architectural gate ratchet allowlist (shrinking frontier).
 # Format: <rule>	<target>	<count>
-# Rules with zero rows here (`g1_*`, `g2_*`, `g3_*`, `g4_lower_no_db`,
-# `g4_no_debug_locale_dispatch`, `g4_no_to_lowercase_in_domain`, `g5_*`, `g6_*`)
-# are locked at 0; every remaining row is an exact-count ratchet that can only move down.
-g4_lower_platform_ratchet	crates/hir-def/src/body/lower/diagnostics.rs	48
-g4_lower_platform_ratchet	crates/hir-def/src/body/lower/expr.rs	17
-g4_lower_platform_ratchet	crates/hir-def/src/body/lower/platform_helpers.rs	1
+# Pre-existing collection-directory tables outside `bsl-metadata` exposed by expanding
+# `g6_duplicate_mdo_collection_table` to all plural names in `mdo_collections::ALL`
+# (plus `matches!`, associated `const`, local arrays, and macro expression lists).
+g6_duplicate_mdo_collection_table	crates/bsl-types/src/kind.rs	3
+g6_duplicate_mdo_collection_table	crates/hir-def/src/module_index.rs	1
+g6_duplicate_mdo_collection_table	crates/ide-db/src/metadata.rs	1
+g6_duplicate_mdo_collection_table	crates/ide/src/goto_definition.rs	1
+g6_duplicate_mdo_collection_table	crates/mcp-server/src/tools/metadata.rs	2
+g6_duplicate_mdo_collection_table	crates/mcp-server/src/tools/metadata/disk_probe.rs	1
+g6_duplicate_mdo_collection_table	crates/project-model/src/file_role.rs	1

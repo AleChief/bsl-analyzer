@@ -67,15 +67,20 @@ pub(crate) const BODY_DIAGNOSTICS: &[DiagnosticCode] = &[
     DiagnosticCode::MissingReturnedValueDescription,
     DiagnosticCode::MissingParameterDescription,
     DiagnosticCode::PrivilegedModuleMethodCall,
+    DiagnosticCode::QueryParameterNotSet,
     DiagnosticCode::QueryParameterSourceWithoutInto,
     DiagnosticCode::QueryTotalsInValueTableInto,
     DiagnosticCode::UnusedLocalVariable,
+    DiagnosticCode::UnionMemberPartiallyAvailable,
+    DiagnosticCode::NonRecommendedPlatformMethod,
+    DiagnosticCode::NonIndexableTypeAccess,
     DiagnosticCode::AwaitOutsideAsync,
 ];
 
 pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
     let mut acc = Vec::new();
     hir_dispatch::collect_body_hir_diagnostics(ctx, &mut acc);
+    crate::platform_body_checks::collect_body_platform_diagnostics(ctx, &mut acc);
     hir_inference_dispatch::collect_body_inference_diagnostics(ctx, &mut acc);
     hir_inference_dispatch::collect_body_arg_diagnostics(ctx, &mut acc);
     crate::single_pass::collect_body_single_pass(ctx, &mut acc);
@@ -130,9 +135,13 @@ pub fn body_diagnostics(ctx: &BodyContext) -> Vec<Diagnostic<LocalRange>> {
         handlers::missing_returned_value_description::check_body(ctx, &mut acc);
         handlers::missing_parameter_description::check_body(ctx, &mut acc);
         handlers::privileged_module_method_call::check_body(ctx, &mut acc);
+        handlers::query_parameter_not_set::check_body(ctx, &mut acc);
         handlers::query_parameter_source_without_into::check_body(ctx, &mut acc);
         handlers::query_totals_in_value_table_into::check_body(ctx, &mut acc);
         handlers::unused_local_variable::check_body(ctx, &mut acc);
+        handlers::union_member_partially_available::check_body(ctx, &mut acc);
+        handlers::non_recommended_platform_method::check_body(ctx, &mut acc);
+        handlers::non_indexable_type_access::check_body(ctx, &mut acc);
         handlers::await_outside_async::check_body(ctx, &mut acc);
     }
     acc

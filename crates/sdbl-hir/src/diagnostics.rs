@@ -50,6 +50,13 @@ pub enum SdblDiagnostic {
         range: TextRange,
     },
 
+    /// `Имя.Поле`, where `Имя` is neither a source of the query nor a field of one. `range` is the
+    /// token of `Имя` alone.
+    UnknownSource {
+        name: String,
+        range: TextRange,
+    },
+
     /// `ЗНАЧЕНИЕ(Вид.Объект.Имя)` naming a value the object does not have: an enumeration value
     /// or a predefined item. The platform rejects the call with «Неверные параметры». `range`
     /// is the name token alone.
@@ -259,6 +266,12 @@ pub enum SdblDiagnostic {
     ChainedInPredicate {
         range: TextRange,
     },
+
+    /// `ДЛЯ ИЗМЕНЕНИЯ` in a configuration whose data lock control mode is managed: the clause
+    /// locks nothing there.
+    ForUpdateUnderManagedLocks {
+        range: TextRange,
+    },
 }
 
 /// Clause forbidden by the platform in a query that creates a temporary table from an external
@@ -436,6 +449,7 @@ impl SdblDiagnostic {
             Self::UnknownField { table_name, field_name, .. } => {
                 format!("Поле '{}' не найдено в таблице '{}'", field_name, table_name)
             }
+            Self::UnknownSource { name, .. } => unknown_source_message(name),
             Self::UnionFieldCountMismatch { expected, actual, .. } => {
                 union_field_count_mismatch_message(*expected, *actual)
             }
@@ -598,6 +612,7 @@ impl SdblDiagnostic {
             Self::ComplexSubqueryInVirtualTableParameters { table_name, reasons, .. } => {
                 complex_subquery_in_vt_params_message(table_name, reasons)
             }
+            Self::ForUpdateUnderManagedLocks { .. } => FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE.to_owned(),
             Self::ChainedInPredicate { .. } => CHAINED_IN_PREDICATE_MESSAGE.to_owned(),
         }
     }
@@ -610,6 +625,7 @@ impl SdblDiagnostic {
             Self::CalculationRegisterVirtualTableWithoutRecorder { range, .. } => *range,
             Self::InvalidVirtualTableParameters { range, .. } => *range,
             Self::UnknownField { range, .. } => *range,
+            Self::UnknownSource { range, .. } => *range,
             Self::UnionFieldCountMismatch { range, .. } => *range,
             Self::UnknownPredefinedValue { range, .. } => *range,
             Self::AmbiguousColumnRef { range, .. } => *range,
@@ -641,6 +657,7 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { range, .. } => *range,
             Self::TempTableWithoutIndex { range, .. } => *range,
             Self::ComplexSubqueryInVirtualTableParameters { range, .. } => *range,
+            Self::ForUpdateUnderManagedLocks { range } => *range,
             Self::ChainedInPredicate { range } => *range,
         }
     }
@@ -649,6 +666,7 @@ impl SdblDiagnostic {
         match self {
             Self::QueryToMissingMetadata { .. } => true,
             Self::UnknownField { .. } => true,
+            Self::UnknownSource { .. } => true,
             Self::UnionFieldCountMismatch { .. } => true,
             Self::UnknownPredefinedValue { .. } => true,
             Self::InvalidVirtualTableParameters { .. } => true,
@@ -686,10 +704,16 @@ impl SdblDiagnostic {
             Self::RegisterTotalsFromMainTable { .. } => false,
             Self::TempTableWithoutIndex { .. } => false,
             Self::ComplexSubqueryInVirtualTableParameters { .. } => false,
+            Self::ForUpdateUnderManagedLocks { .. } => false,
             Self::ChainedInPredicate { .. } => true,
         }
     }
 }
+
+pub const FOR_UPDATE_UNDER_MANAGED_LOCKS_MESSAGE: &str =
+    "«ДЛЯ ИЗМЕНЕНИЯ» действует только при автоматическом управлении блокировками, а у \
+     конфигурации режим управляемый: установите блокировку объектом `БлокировкаДанных` до \
+     выполнения запроса";
 
 pub const CHAINED_IN_PREDICATE_MESSAGE: &str =
     "Запрос завершится ошибкой выполнения «Ошибка SDBL»: слева от предиката стоит условие \
@@ -741,6 +765,12 @@ pub fn complex_subquery_in_vt_params_message(
          подзапрос во временную таблицу с индексом",
         detail.join(", "),
     )
+}
+
+/// The one wording for a qualifier that names no source, shared by the enum rendering and the
+/// `ide-diagnostics` handler.
+pub fn unknown_source_message(name: &str) -> String {
+    format!("Имя \"{name}\" не найдено ни среди источников запроса, ни среди их полей")
 }
 
 /// The one wording for a `ЗНАЧЕНИЕ` argument naming a value the object lacks, shared by the enum

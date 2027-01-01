@@ -1,3 +1,4 @@
+mod bm25;
 mod native_dim;
 mod worktree;
 
@@ -2186,10 +2187,11 @@ impl Store {
         self.reindex_file_in_collection(root_id, path, hash, "code", chunks, embeddings, None)
     }
 
-    // The embedding identity qualifies the optional vectors for this existing single-file write;
-    // keeping it explicit follows the collection writer's argument contract.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the write carries content, vectors and their identity, like the collection one"
+    )]
     pub(crate) fn reindex_file_with_identity(
         &mut self,
         root_id: &str,
@@ -2216,7 +2218,10 @@ impl Store {
     }
 
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the write carries content, vectors, identity and source spans"
+    )]
     pub(crate) fn reindex_file_with_identity_and_source_spans(
         &mut self,
         root_id: &str,
@@ -2245,7 +2250,10 @@ impl Store {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the write carries content, vectors, identity, spans and reuse"
+    )]
     pub(crate) fn reindex_file_with_identity_reuse_and_source_spans(
         &mut self,
         root_id: &str,
@@ -2528,11 +2536,10 @@ impl Store {
         )
     }
 
-    // Every argument is a distinct input of one write — which row, what it now
-    // holds, and the optional vectors and rendered contexts that go with it.
-    // Bundling them into a context struct would only rename the same fields, so
-    // the one-over-limit arity is accepted here.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "distinct inputs of one write; a struct would only rename them"
+    )]
     pub fn reindex_file_in_collection(
         &mut self,
         root_id: &str,
@@ -2560,7 +2567,7 @@ impl Store {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "the collection write plus its checkpoint")]
     fn reindex_file_in_collection_checkpointed(
         &mut self,
         root_id: &str,
@@ -2588,7 +2595,10 @@ impl Store {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the collection write plus its spans and checkpoint"
+    )]
     pub(crate) fn reindex_file_in_collection_checkpointed_with_source_spans(
         &self,
         root_id: &str,
@@ -2619,7 +2629,10 @@ impl Store {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the collection write plus its spans, reuse and checkpoint"
+    )]
     pub(crate) fn reindex_file_in_collection_checkpointed_with_reuse(
         &self,
         root_id: &str,
@@ -3305,8 +3318,10 @@ impl Store {
 
     /// Match target payload keys against one file without selecting embedding BLOBs.
     /// The returned plan is small and can remain queued while other files are prepared.
-    // These are distinct lookup inputs, not fields of a reusable request object.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "distinct lookup inputs, not fields of a reusable request object"
+    )]
     pub(crate) fn plan_reusable_embeddings_for_documents(
         &self,
         root_id: &str,
@@ -3338,8 +3353,10 @@ impl Store {
 
     /// Fetch vector BLOBs only for candidate source rows and revalidate their payload first.
     /// This runs just before an ingest task enters the bounded worker queue.
-    // These are distinct lookup and identity inputs, matching the plan operation above.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "distinct lookup and identity inputs, matching the plan operation"
+    )]
     pub(crate) fn hydrate_reusable_embedding_plan(
         &self,
         root_id: &str,
@@ -3366,8 +3383,10 @@ impl Store {
     }
 
     #[cfg(test)]
-    // Keep the test convenience API aligned with the production plan/hydrate inputs.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keeps the test helper aligned with the plan and hydrate inputs"
+    )]
     pub(crate) fn reusable_embeddings_for_documents(
         &self,
         root_id: &str,
@@ -3400,8 +3419,10 @@ impl Store {
             .candidates)
     }
 
-    // Each argument is one target identity component or the key set being matched.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument is one identity component or the key set being matched"
+    )]
     fn plan_reusable_embeddings_for_keys(
         conn: &Connection,
         root_id: &str,
@@ -3543,8 +3564,10 @@ impl Store {
         Ok(reusable)
     }
 
-    // Each argument is needed to revalidate the candidate before reading its BLOB.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each argument revalidates the candidate before its BLOB is read"
+    )]
     fn hydrate_reusable_embedding_plan_from_conn(
         conn: &Connection,
         root_id: &str,
@@ -4510,34 +4533,20 @@ impl Store {
         let Some(match_query) = crate::lexical::fts5_match_query(query) else {
             return Ok(Vec::new());
         };
-        let results = if let Some(coll) = collection {
-            let mut stmt = self.conn.prepare(
-                "SELECT chunks_fts.rowid, chunks_fts.rank
-                 FROM chunks_fts
-                 JOIN chunks c ON c.id = chunks_fts.rowid
-                 JOIN files f ON f.id = c.file_id
-                 WHERE chunks_fts MATCH ?1 AND f.collection = ?2
-                 ORDER BY chunks_fts.rank
-                 LIMIT ?3",
-            )?;
-            let rows = stmt.query_map(params![match_query, coll, limit as i64], |row| {
-                Ok(TextSearchResult { chunk_id: row.get(0)?, rank: row.get(1)? })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = self.conn.prepare(
-                "SELECT rowid, rank
-                 FROM chunks_fts
-                 WHERE chunks_fts MATCH ?1
-                 ORDER BY rank
-                 LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![match_query, limit as i64], |row| {
-                Ok(TextSearchResult { chunk_id: row.get(0)?, rank: row.get(1)? })
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
+        let ranked = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TextSearchResult> {
+            Ok(TextSearchResult { chunk_id: row.get(0)?, rank: row.get(1)? })
         };
-        Ok(results)
+        let mut stmt = self.conn.prepare(
+            "SELECT chunks_fts.rowid, chunks_fts.rank
+             FROM chunks_fts
+             JOIN chunks c ON c.id = chunks_fts.rowid
+             JOIN files f ON f.id = c.file_id
+             WHERE chunks_fts MATCH ?1 AND (?2 IS NULL OR f.collection = ?2)
+             ORDER BY chunks_fts.rank, f.root_id, f.path, c.line_start, c.symbol_name
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![match_query, collection, limit as i64], ranked)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     /// Indexed lookup of persisted `code` `(chunk_id, file_path)` rows whose `symbol_name`
@@ -5018,7 +5027,10 @@ impl Store {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the overlay write mirrors the collection write's inputs"
+    )]
     pub(crate) fn upsert_overlay_file_with_chunks_and_source_spans(
         &mut self,
         root_id: &str,

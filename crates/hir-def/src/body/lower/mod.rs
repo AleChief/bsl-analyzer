@@ -8,11 +8,10 @@ pub use expr::{
     parse_placeholder as parse_str_template_placeholder,
 };
 
-mod platform_helpers;
 pub(crate) mod preproc;
 mod query_fragment;
 mod stmt;
-mod utils;
+pub(crate) mod utils;
 
 #[cfg(test)]
 mod tests;
@@ -30,6 +29,12 @@ use text_size::{TextRange, TextSize};
 use crate::body::{Body, BodyDiagnostic, BodySourceMap, LowerResult};
 use crate::hir::{Binding, BindingIdx, Expr, ExprIdx, Stmt, StmtIdx};
 use crate::Name;
+
+pub(crate) struct TrackedStatement {
+    range: TextRange,
+    env: crate::common_module_ref::EnvScope,
+    arms: Box<[(u32, u32)]>,
+}
 
 pub(crate) struct LoweringCtx {
     pub(crate) body: Body,
@@ -57,21 +62,25 @@ pub(crate) struct LoweringCtx {
 
     pub(crate) client_only_until: Option<TextSize>,
 
-    pub(crate) has_no_context_annotation: bool,
-
     pub(crate) external_refs: Vec<crate::body::ExternalRef>,
 
     pub(crate) line_index: Option<Arc<LineIndex>>,
 
-    pub(crate) statements_by_line: FxHashMap<u32, Vec<TextRange>>,
+    pub(crate) statements_by_line: FxHashMap<u32, Vec<TrackedStatement>>,
+
+    pub(crate) current_env: crate::common_module_ref::EnvScope,
+    pub(crate) unterminated_expr_envs: crate::common_module_ref::EnvScope,
+    pub(crate) torn_tail_envs: crate::common_module_ref::EnvScope,
+    pub(crate) preproc_arm_stack: Vec<(u32, u32)>,
+    pub(crate) next_preproc_directive_id: u32,
+
+    pub(crate) in_module_code: bool,
 
     pub(crate) current_method_name: Option<String>,
 
     pub(crate) return_statements: Vec<TextRange>,
 
     pub(crate) is_instead_method: bool,
-
-    pub(crate) in_platform_guard: bool,
 
     pub(crate) in_except_block: bool,
 
@@ -84,6 +93,9 @@ pub(crate) struct LoweringCtx {
 
     /// The labels of the body: the name and the statement.
     pub(crate) labels: Vec<(syntax::SyntaxToken, SyntaxNode)>,
+
+    /// Cached summary of the enclosing `+` concatenation chain (set at its outermost `+`).
+    pub(crate) concat_chain: Option<query_fragment::ConcatChain>,
 
     /// Canonical decimal text for numeric literals that `f64` may round or overflow.
     pub(crate) exact_number_literals: FxHashMap<ExprIdx, String>,
@@ -108,20 +120,25 @@ impl LoweringCtx {
             loop_depth: 0,
             foreach_collections: Vec::new(),
             client_only_until: None,
-            has_no_context_annotation: false,
             external_refs: Vec::new(),
             line_index: None,
             statements_by_line: FxHashMap::default(),
+            current_env: crate::common_module_ref::EnvScope::all(),
+            unterminated_expr_envs: crate::common_module_ref::EnvScope::empty(),
+            torn_tail_envs: crate::common_module_ref::EnvScope::empty(),
+            preproc_arm_stack: Vec::new(),
+            next_preproc_directive_id: 0,
+            in_module_code: false,
             current_method_name: None,
             return_statements: Vec::new(),
             is_instead_method: false,
-            in_platform_guard: false,
             in_except_block: false,
             except_has_raise: false,
             await_exprs: Vec::new(),
             await_counts: FxHashMap::default(),
             opaque_raises: Vec::new(),
             labels: Vec::new(),
+            concat_chain: None,
             exact_number_literals: FxHashMap::default(),
             pending_exact_number: None,
         }
@@ -131,16 +148,32 @@ impl LoweringCtx {
         self.line_index = Some(line_index);
     }
 
-    pub(crate) fn track_statement_line(&mut self, range: TextRange) -> bool {
+    pub(crate) fn alloc_preproc_directive_id(&mut self) -> u32 {
+        let id = self.next_preproc_directive_id;
+        self.next_preproc_directive_id += 1;
+        id
+    }
+
+    pub(crate) fn track_statement_line(
+        &mut self,
+        range: TextRange,
+        env: crate::common_module_ref::EnvScope,
+    ) {
         let Some(ref line_index) = self.line_index else {
-            return false;
+            return;
         };
 
         let line = line_index.line_col(range.start()).line;
-        let statements = self.statements_by_line.entry(line).or_default();
-        statements.push(range);
-
-        statements.len() > 1
+        let arms: Box<[(u32, u32)]> = if self.preproc_arm_stack.is_empty() {
+            Box::default()
+        } else {
+            self.preproc_arm_stack.as_slice().into()
+        };
+        self.statements_by_line.entry(line).or_default().push(TrackedStatement {
+            range,
+            env,
+            arms,
+        });
     }
 
     pub(crate) fn emit_one_statement_per_line_diagnostics(&mut self) {
@@ -148,10 +181,28 @@ impl LoweringCtx {
             return;
         }
 
-        for (_line, ranges) in std::mem::take(&mut self.statements_by_line) {
-            if ranges.len() > 1 {
-                for range in ranges.into_iter().skip(1) {
-                    self.emit(BodyDiagnostic::OneStatementPerLine { range });
+        for (_line, entries) in std::mem::take(&mut self.statements_by_line) {
+            if entries.len() <= 1 {
+                continue;
+            }
+            for (idx, entry) in entries.iter().enumerate().skip(1) {
+                let mut overlap_envs = crate::common_module_ref::EnvScope::empty();
+                let mut dead_overlap = false;
+                for prev in &entries[..idx] {
+                    if arms_conflict(&prev.arms, &entry.arms) {
+                        continue;
+                    }
+                    if prev.env.is_dead() && entry.env.is_dead() {
+                        dead_overlap = true;
+                    } else if prev.env.may_overlap(entry.env) {
+                        overlap_envs = overlap_envs.union(prev.env.intersect(entry.env));
+                    }
+                }
+                if !overlap_envs.is_dead() || dead_overlap {
+                    self.emit(BodyDiagnostic::OneStatementPerLine {
+                        range: entry.range,
+                        overlap_envs,
+                    });
                 }
             }
         }
@@ -177,6 +228,36 @@ impl LoweringCtx {
     pub(crate) fn register_local_var(&mut self, name: Name, range: TextRange) {
         let key = NormName::intern(name.as_str());
         self.local_vars.insert(key, (name, range));
+    }
+
+    pub(crate) fn without_concat_chain<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.concat_chain.take();
+        let result = f(self);
+        self.concat_chain = saved;
+        result
+    }
+
+    pub(crate) fn with_binary_concat_chain<T>(
+        &mut self,
+        node: &SyntaxNode,
+        is_add: bool,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let saved = if is_add {
+            if self.concat_chain.is_none() {
+                self.concat_chain = Some(query_fragment::analyze_concat_chain(node));
+                Some(None)
+            } else {
+                None
+            }
+        } else {
+            Some(self.concat_chain.take())
+        };
+        let result = f(self);
+        if let Some(prev) = saved {
+            self.concat_chain = prev;
+        }
+        result
     }
 
     // Lowering runs on a tree rooted at the lowered node itself, so every
@@ -366,25 +447,6 @@ fn is_global_context_collision_8312(name: &str) -> bool {
     COLLISION_METHODS.contains(&name.fold_lower().as_str())
 }
 
-fn has_no_context_annotation_method(method_node: &SyntaxNode) -> bool {
-    let annotations: Vec<_> = method_node
-        .children()
-        .filter(|child| {
-            matches!(child.kind(), SyntaxKind::ANNOTATION | SyntaxKind::COMPILER_DIRECTIVE)
-        })
-        .collect();
-
-    annotations.iter().any(|ann| {
-        ann.descendants_with_tokens().filter_map(|el| el.into_token()).any(|token| {
-            matches!(
-                token.kind(),
-                SyntaxKind::ANN_AT_SERVER_NO_CONTEXT
-                    | SyntaxKind::ANN_AT_CLIENT_AT_SERVER_NO_CONTEXT
-            )
-        })
-    })
-}
-
 fn is_around_annotation_method(method_node: &SyntaxNode) -> bool {
     has_annotation(method_node, SyntaxKind::ANN_AROUND)
 }
@@ -484,7 +546,6 @@ pub fn lower_method_with_externals(
     record_omissions(&mut ctx, method_node);
 
     ctx.client_only_until = client_only_until(method_node, ctx.has_torn_conditionals);
-    ctx.has_no_context_annotation = has_no_context_annotation_method(method_node);
     ctx.is_instead_method = is_around_annotation_method(method_node);
 
     let name_token =
@@ -558,24 +619,21 @@ pub fn lower_method_with_externals(
         let stmts = stmt::lower_stmt_list(&mut ctx, &stmt_list);
         ctx.body.body_stmts = stmts.into_boxed_slice();
 
-        let cf_analysis = control_flow::analyze_control_flow(&stmt_list);
-
         if is_function {
+            let has_return = control_flow::has_return_stmt(&stmt_list);
             let name_range = name_token
                 .as_ref()
                 .map(|t| t.text_range())
                 .unwrap_or_else(|| method_node.text_range());
 
-            if !cf_analysis.has_return {
+            if !has_return {
                 ctx.emit(BodyDiagnostic::FunctionShouldHaveReturn { range: name_range });
             }
 
-            if cf_analysis.has_return {
+            if has_return {
                 ctx.emit(BodyDiagnostic::MissingReturn { range: name_range });
             }
         }
-
-        diagnostics::check_code_after_async_call(&mut ctx, &cf_analysis.call_stmts[..]);
     }
 
     if is_function {
@@ -636,6 +694,7 @@ fn record_omissions(ctx: &mut LoweringCtx, node: &SyntaxNode) {
                 walk.skip_subtree()
             }
             SyntaxKind::ERROR => ctx.body.lowering_incomplete = true,
+            SyntaxKind::PRE_INSERT_DIR => ctx.body.has_extension_insert = true,
             SyntaxKind::PRE_TORN_IF_PART => ctx.has_torn_conditionals = true,
             _ => {}
         }
@@ -680,7 +739,11 @@ fn finalize_await_exprs(ctx: &mut LoweringCtx) {
     }
 }
 
-fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
+fn arms_conflict(a: &[(u32, u32)], b: &[(u32, u32)]) -> bool {
+    a.iter().any(|&(dir_a, arm_a)| b.iter().any(|&(dir_b, arm_b)| dir_a == dir_b && arm_a != arm_b))
+}
+
+pub(crate) fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
         SyntaxKind::IF_STMT
@@ -693,6 +756,7 @@ fn is_compound_block_stmt(node: &SyntaxNode) -> bool {
 
 pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) -> LowerResult {
     let mut ctx = LoweringCtx::new(false);
+    ctx.in_module_code = true;
 
     if let Some(li) = line_index {
         ctx.set_line_index(li);
@@ -701,7 +765,10 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
     let mut stmts = Vec::new();
 
     for node in root.children() {
-        if matches!(node.kind(), SyntaxKind::ERROR | SyntaxKind::PRE_TORN_IF_PART) {
+        if matches!(
+            node.kind(),
+            SyntaxKind::ERROR | SyntaxKind::PRE_TORN_IF_PART | SyntaxKind::PRE_INSERT_DIR
+        ) {
             record_omissions(&mut ctx, &node);
         }
         if node.kind() == SyntaxKind::PRE_IF_DIR {
@@ -714,6 +781,13 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
             }
             continue;
         }
+        if matches!(
+            node.kind(),
+            SyntaxKind::PRE_INSERT_DIR | SyntaxKind::PRE_DELETE_DIR | SyntaxKind::PRE_TORN_IF_PART
+        ) {
+            preproc::apply_inline_directive_state(&mut ctx, &node);
+            continue;
+        }
         // Flat region markers are skipped; module-level code that used to live
         // inside a region container is now a direct sibling here.
         if !control_flow::is_statement_node(&node) {
@@ -721,23 +795,35 @@ pub fn lower_module_code(root: &SyntaxNode, line_index: Option<Arc<LineIndex>>) 
         }
 
         if node.kind() == SyntaxKind::VAR_DEF {
+            ctx.unterminated_expr_envs = ctx.unterminated_expr_envs.without(ctx.current_env);
+            ctx.torn_tail_envs = ctx.torn_tail_envs.without(ctx.current_env);
             continue;
         }
 
         record_omissions(&mut ctx, &node);
-        if let Some(stmt_id) = stmt::lower_stmt(&mut ctx, &node) {
+        let line_env = preproc::line_tracking_env(&ctx, &node);
+        let stmt_id = stmt::lower_stmt(&mut ctx, &node);
+        preproc::advance_unterminated_state(&mut ctx, &node);
+        if let Some(stmt_id) = stmt_id {
             stmts.push(stmt_id);
 
             // A compound block statement shares its header line with its first
             // body statement, which is tracked during lowering; tracking the
             // header too would double-count it as a second statement on the line.
-            if !stmt::should_skip_one_statement_per_line(&node) && !is_compound_block_stmt(&node) {
-                ctx.track_statement_line(node.text_range());
+            if let Some(env) = line_env {
+                if !stmt::should_skip_one_statement_per_line(&node)
+                    && !is_compound_block_stmt(&node)
+                {
+                    ctx.track_statement_line(node.text_range(), env);
+                }
             }
 
             if !stmt::should_skip_semicolon_check(&node) && !stmt::has_trailing_semicolon(&node) {
                 let range = stmt::last_token_range(&node);
-                ctx.emit(BodyDiagnostic::MissingSemicolon { range });
+                ctx.emit(BodyDiagnostic::MissingSemicolon {
+                    range,
+                    uncovered_envs: ctx.current_env,
+                });
             }
         }
     }

@@ -81,7 +81,7 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
 6. **No warnings, no hook bypass**:
    - `cargo clippy --all-targets --all-features -- -D warnings` must pass.
    - `git commit --no-verify` / `git push --no-verify` are forbidden — fix the hook failure.
-   - `#[allow(...)]` requires a written rationale right next to it.
+   - `#[allow(...)]` states why it is right at that place: `reason = "..."`. Clippy (`allow_attributes_without_reason`) rejects one without it.
 
 7. **Compare with the previous release** when an MCP answer, parameter or tool, a diagnostic rule or the index changes:
    ```bash
@@ -89,6 +89,7 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
    python tests/release_scan/scan.py --binary target/release/bsl-analyzer-app --source .
    ```
    Code `1` means that something that worked has stopped working: fix it. If the change is intended, record it as `tests/release_scan/README.md` says. The other codes are described there too.
+   Code `0` can still come with new failures (`новые сбои` in the summary): a check the previous release did not have has failed. Fix the answer or the check in the same change, the README says how.
 
 ## BSL language
 
@@ -107,7 +108,7 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
   - diagnostic emission and message formatting -> `ide-diagnostics`;
   - IDE features (hover / completion / refs / actions) -> `ide` / `ide-assists`.
   Before writing code, answer: "Which layer does this solution belong to, and why?" If the answer is "several", that is a design smell: either the logic belongs to one layer, or a helper is needed in a common lower layer.
-- **Lowering works without `db`.** `hir-def/body/lower` makes only syntactic decisions. Any decision that requires the receiver type, resolver, or configuration belongs in `hir-ty` (see the cascade gate in `infer.rs::dispatch_bare_ident_field_call` as the model). Adapters (`ide-diagnostics`, `ide-completion`, ...) are thin projections without their own business logic.
+- **Lowering works without `db`.** `hir-def/body/lower` makes only syntactic decisions. Any decision that requires the receiver type, resolver, or configuration belongs in `hir-ty` (see the cascade gate in `crates/hir-ty/src/infer/qualified_calls.rs::dispatch_bare_ident_field_call` as the model). Adapters (`ide-diagnostics`, `ide-completion`, ...) are thin projections without their own business logic.
 - Remove unused code and do not leave stubs.
 - Do not use regex for BSL parsing or semantics: use AST / HIR / SDBL APIs. Regex is allowed only for infrastructure utilities such as text search and output formatters.
 - origin — GitHub itrous/bsl-analyzer; develop защищена, изменения попадают в неё через PR.

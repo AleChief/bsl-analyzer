@@ -29,7 +29,10 @@ where
     S: Subscriber + for<'span> LookupSpan<'span>,
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
-    #[allow(clippy::new_ret_no_self)]
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "builds the layer; its concrete type cannot be named"
+    )]
     pub fn new(spec: &str, writer: W) -> impl Layer<S> {
         let filter = JsonFilter::from_spec(spec);
 
@@ -75,7 +78,7 @@ where
         let data = JsonDataInner { name: data.name, elapsed_ms: data.start.elapsed().as_millis() };
         let mut out = serde_json::to_string(&data).expect("Unable to serialize data");
         out.push('\n');
-        self.writer.make_writer().write_all(out.as_bytes()).expect("Unable to write data");
+        let _ = self.writer.make_writer().write_all(out.as_bytes());
     }
 }
 

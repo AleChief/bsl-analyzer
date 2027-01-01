@@ -814,6 +814,16 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         hir::value_origin_of(&self.db, file_id, owner, expr)
     }
 
+    fn platform_object_exprs(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+        exprs: &[hir::ExprId],
+        names: [&str; 2],
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        hir::platform_object_exprs(&self.db, file_id, owner, exprs, names)
+    }
+
     fn unshadowed_platform_global_calls(
         &self,
         file_id: vfs::FileId,
@@ -822,6 +832,37 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         ide_db::SalsaProvider::new(&self.db, None).unshadowed_platform_global_calls(file_id, owner)
     }
 
+    fn policy_platform_global_calls(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        ide_db::SalsaProvider::new(&self.db, None).policy_platform_global_calls(file_id, owner)
+    }
+
+    fn union_member_issues(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> Vec<hir::UnionMemberIssue> {
+        ide_db::SalsaProvider::new(&self.db, None).union_member_issues(file_id, owner)
+    }
+
+    fn non_indexable_accesses(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> Vec<hir::NonIndexableAccess> {
+        ide_db::SalsaProvider::new(&self.db, None).non_indexable_accesses(file_id, owner)
+    }
+
+    fn owner_compilation_modes(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+    ) -> hir::execution_env::CompilationModes {
+        ide_db::SalsaProvider::new(&self.db, None).owner_compilation_modes(file_id, owner)
+    }
     fn text_comparison_facts(
         &self,
         file_id: vfs::FileId,
@@ -878,6 +919,23 @@ impl ide_db::provider::AnalysisProvider for MetadataTestProvider {
         method_id: hir::MethodId,
     ) -> std::sync::Arc<[hir::ExecutedQueryText]> {
         hir::executed_query_texts(&self.db, method_id).into()
+    }
+
+    fn executed_query_parameter_facts(
+        &self,
+        file_id: vfs::FileId,
+        owner: hir::DefWithBodyId,
+        body: &std::sync::Arc<hir::Body>,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        ide_db::SalsaProvider::new(&self.db, None)
+            .executed_query_parameter_facts(file_id, owner, body)
+    }
+
+    fn calculation_register_repeated_full_writes(
+        &self,
+        file_id: vfs::FileId,
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        hir::calculation_register_repeated_full_writes(&self.db, file_id)
     }
 
     fn query_literal_flow_facts(

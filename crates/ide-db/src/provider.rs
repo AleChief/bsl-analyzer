@@ -183,6 +183,15 @@ pub trait AnalysisProvider {
         merged.map(Arc::new)
     }
 
+    /// Repeated full writes of calculation register record sets with an action period in a
+    /// document's object module.
+    fn calculation_register_repeated_full_writes(
+        &self,
+        _file_id: FileId,
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        Vec::new()
+    }
+
     /// The declared metadata object/register name for `(mdo_type, name)` (matched
     /// case-insensitively in BSL, preserving the declaration's exact casing for path lookups).
     fn resolve_metadata_object_declared_name(
@@ -665,6 +674,37 @@ pub trait AnalysisProvider {
         Default::default()
     }
 
+    /// Bare call callee IDs owned by the platform global surface for policy checks.
+    fn policy_platform_global_calls(
+        &self,
+        _f: FileId,
+        _o: DefWithBodyId,
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        Default::default()
+    }
+
+    /// Member accesses on union receivers present in some closed variants and absent in others.
+    fn union_member_issues(&self, _f: FileId, _o: DefWithBodyId) -> Vec<hir::UnionMemberIssue> {
+        Vec::new()
+    }
+
+    /// Index accesses `base[index]` on receivers whose type is proven not to support indexing.
+    fn non_indexable_accesses(
+        &self,
+        _f: FileId,
+        _o: DefWithBodyId,
+    ) -> Vec<hir::NonIndexableAccess> {
+        Vec::new()
+    }
+
+    /// Possible desktop and mobile compilation modes for `owner`.
+    fn owner_compilation_modes(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+    ) -> hir::execution_env::CompilationModes {
+        hir::execution_env::ModeEnvs::ALL.possible_modes()
+    }
     /// Call effects proved for expression IDs in the active body.
     fn platform_call_effects(
         &self,
@@ -704,6 +744,18 @@ pub trait AnalysisProvider {
         _expr: hir::ExprId,
     ) -> hir::ValueOrigin {
         hir::ValueOrigin::Unproven(hir::Unproven::OpaqueDefinition)
+    }
+
+    /// Subset of `exprs` holding an object of the platform type with these Russian and English
+    /// names, by inference or by the documentation of the parameter they read.
+    fn platform_object_exprs(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _exprs: &[hir::ExprId],
+        _names: [&str; 2],
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        rustc_hash::FxHashSet::default()
     }
 
     /// Text facts of the requested comparison operands, proven in the given body. A provider
@@ -759,6 +811,17 @@ pub trait AnalysisProvider {
     /// The query literals executed as a whole `Запрос` text in the method.
     fn executed_query_texts(&self, _method_id: MethodId) -> Arc<[hir::ExecutedQueryText]> {
         Arc::from(Vec::new())
+    }
+
+    /// Covered parameter facts for query literals executed on local unshared `Запрос` objects in
+    /// `owner`, solved over the body's CFG.
+    fn executed_query_parameter_facts(
+        &self,
+        _file_id: FileId,
+        _owner: DefWithBodyId,
+        _body: &Arc<Body>,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        Default::default()
     }
 
     /// Flow-sensitive query literal facts (query-object attestation and template rewrite status)

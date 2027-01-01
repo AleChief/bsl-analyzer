@@ -7,6 +7,7 @@ pub mod bad_words;
 pub mod begin_transaction_before_try_catch;
 pub mod builtin_function_name_as_declaration;
 pub mod cached_public;
+pub mod calculation_register_repeated_full_write;
 pub mod calculation_register_virtual_table_without_recorder;
 pub mod canonical_spelling_keywords;
 pub mod chained_in_predicate_in_query;
@@ -44,7 +45,7 @@ pub mod deprecated_message;
 pub mod deprecated_method;
 pub mod deprecated_method_call;
 pub mod deprecated_platform_api;
-mod deprecated_platform_facts;
+pub(crate) mod deprecated_platform_facts;
 pub mod deprecated_type_managed_form;
 pub mod disable_safe_mode;
 pub mod doc_comment_collection_item_type;
@@ -147,6 +148,8 @@ pub mod nested_function_in_parameters;
 pub mod nested_statements;
 pub mod nested_ternary_operator;
 pub mod non_export_methods_in_api_region;
+pub mod non_indexable_type_access;
+pub mod non_recommended_platform_method;
 pub mod non_standard_region;
 pub mod number_of_keys_in_structure_constructor;
 pub mod number_of_optional_params;
@@ -172,8 +175,10 @@ pub mod protected_module;
 pub mod public_methods_description;
 pub mod query_complex_subquery_in_virtual_table_parameters;
 pub mod query_condition_without_index;
+pub mod query_for_update_under_managed_locks;
 pub mod query_nested_fields_by_dot;
 pub mod query_order_by_document_date;
+pub mod query_parameter_not_set;
 pub mod query_parameter_source_forbidden_clause;
 pub mod query_parameter_source_without_into;
 pub mod query_parse_error;
@@ -220,6 +225,7 @@ pub mod unbound_form_event_handler;
 pub mod uninitialized_local_variable;
 pub mod union_all;
 pub mod union_field_count_mismatch;
+pub mod union_member_partially_available;
 pub mod unknown_field_in_query;
 pub mod unknown_predefined_value_in_query;
 pub mod unknown_preprocessor_symbol;
@@ -261,6 +267,7 @@ pub mod weaving_annotation_not_applicable;
 pub mod weaving_signature_mismatch;
 pub mod wrong_data_path_for_form_elements;
 pub mod wrong_http_service_handler;
+pub mod wrong_type_function_usage;
 pub mod wrong_use_function_proceed_with_call;
 pub mod wrong_use_of_rollback_transaction_method;
 pub mod wrong_web_service_handler;
@@ -437,6 +444,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         }
         DiagnosticCode::AwaitOutsideAsync => Some(&await_outside_async::METADATA),
         DiagnosticCode::ObjectModifiedInOnWrite => Some(&object_modified_in_on_write::METADATA),
+        DiagnosticCode::CalculationRegisterRepeatedFullWrite => {
+            Some(&calculation_register_repeated_full_write::METADATA)
+        }
         DiagnosticCode::PostingWhileDataExchangeLoading => {
             Some(&posting_while_data_exchange_loading::METADATA)
         }
@@ -555,6 +565,9 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::QueryConditionWithoutIndex => {
             Some(&query_condition_without_index::METADATA)
         }
+        DiagnosticCode::QueryForUpdateUnderManagedLocks => {
+            Some(&query_for_update_under_managed_locks::METADATA)
+        }
         DiagnosticCode::QueryNestedFieldsByDot => Some(&query_nested_fields_by_dot::METADATA),
         DiagnosticCode::QueryOrderByDocumentDate => Some(&query_order_by_document_date::METADATA),
         DiagnosticCode::QueryParameterSourceForbiddenClause => {
@@ -574,6 +587,7 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::QueryTotalsInValueTableInto => {
             Some(&query_totals_in_value_table_into::METADATA)
         }
+        DiagnosticCode::QueryParameterNotSet => Some(&query_parameter_not_set::METADATA),
         DiagnosticCode::AmbiguousFieldInQuery => Some(&ambiguous_field_in_query::METADATA),
         DiagnosticCode::DuplicateAliasInQuery => Some(&duplicate_alias_in_query::METADATA),
         DiagnosticCode::UnavailableAliasInQuery => Some(&unavailable_alias_in_query::METADATA),
@@ -674,6 +688,14 @@ pub fn get_metadata(code: DiagnosticCode) -> Option<&'static DiagnosticMetadata>
         DiagnosticCode::MismatchedArgCount => Some(&mismatched_arg_count::METADATA),
         DiagnosticCode::TypeMismatch => Some(&type_mismatch::METADATA),
         DiagnosticCode::TypeMismatchByDocComment => Some(&type_mismatch_by_doc_comment::METADATA),
+        DiagnosticCode::WrongTypeFunctionUsage => Some(&wrong_type_function_usage::METADATA),
+        DiagnosticCode::NonIndexableTypeAccess => Some(&non_indexable_type_access::METADATA),
+        DiagnosticCode::UnionMemberPartiallyAvailable => {
+            Some(&union_member_partially_available::METADATA)
+        }
+        DiagnosticCode::NonRecommendedPlatformMethod => {
+            Some(&non_recommended_platform_method::METADATA)
+        }
         DiagnosticCode::PossiblyUndefinedValue => Some(&possibly_undefined_value::METADATA),
         DiagnosticCode::UnresolvedField => Some(&unresolved_field::METADATA),
         DiagnosticCode::UnresolvedMetadataPath => Some(&unresolved_metadata_path::METADATA),

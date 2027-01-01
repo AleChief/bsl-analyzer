@@ -25,6 +25,7 @@ pub struct BodyContext<'a> {
     root: SyntaxNode,
     lower: &'a LowerResult,
     decl: OnceLock<Option<Arc<MethodDecl>>>,
+    cfg: OnceLock<Arc<hir::cfg::ControlFlowGraph>>,
     line_index: OnceLock<Arc<line_index::LineIndex>>,
     platform_global_calls: OnceLock<rustc_hash::FxHashSet<hir::ExprId>>,
     user_call_modules: OnceLock<rustc_hash::FxHashMap<LocalRange, ModuleId>>,
@@ -56,6 +57,7 @@ impl<'a> BodyContext<'a> {
             root,
             lower,
             decl: OnceLock::new(),
+            cfg: OnceLock::new(),
             line_index: OnceLock::new(),
             platform_global_calls: OnceLock::new(),
             user_call_modules: OnceLock::new(),
@@ -206,6 +208,26 @@ impl<'a> BodyContext<'a> {
         })
     }
 
+    /// Bare callee IDs owned by the platform global surface for policy checks.
+    pub fn policy_platform_global_calls(&self) -> rustc_hash::FxHashSet<hir::ExprId> {
+        self.analysis.provider().policy_platform_global_calls(self.file_id, self.owner)
+    }
+
+    /// Member accesses on union receivers where the member exists only in some
+    /// closed variants and is proven absent in others.
+    pub fn union_member_issues(&self) -> Vec<hir::UnionMemberIssue> {
+        self.analysis.provider().union_member_issues(self.file_id, self.owner)
+    }
+
+    /// Index accesses `base[index]` on receivers whose type is proven not to support indexing.
+    pub fn non_indexable_accesses(&self) -> Vec<hir::NonIndexableAccess> {
+        self.analysis.provider().non_indexable_accesses(self.file_id, self.owner)
+    }
+
+    /// Possible desktop and mobile compilation modes for this body.
+    pub fn owner_compilation_modes(&self) -> hir::execution_env::CompilationModes {
+        self.analysis.provider().owner_compilation_modes(self.file_id, self.owner)
+    }
     /// Callee ranges in this body resolved by inference to a user method, paired with that
     /// method's declaring module.
     pub fn user_call_modules(&self) -> &rustc_hash::FxHashMap<LocalRange, ModuleId> {
@@ -233,6 +255,16 @@ impl<'a> BodyContext<'a> {
     /// Where the value of `expr` came from, proven on every path that reaches it in this body.
     pub fn value_origin(&self, expr: hir::ExprId) -> hir::ValueOrigin {
         self.analysis.provider().value_origin(self.file_id, self.owner(), expr)
+    }
+
+    /// Subset of `exprs` holding an object of the platform type with these Russian and English
+    /// names, resolved once across the body.
+    pub fn platform_object_exprs(
+        &self,
+        exprs: &[hir::ExprId],
+        names: [&str; 2],
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        self.analysis.provider().platform_object_exprs(self.file_id, self.owner(), exprs, names)
     }
 
     /// Text facts of the requested comparison operands, proven in this body.
@@ -299,10 +331,10 @@ impl<'a> BodyContext<'a> {
     }
 
     pub fn cfg(&self) -> Arc<hir::cfg::ControlFlowGraph> {
-        match self.method_id() {
+        Arc::clone(self.cfg.get_or_init(|| match self.method_id() {
             Some(method_id) => self.analysis.method_cfg(method_id),
             None => self.analysis.module_level_cfg(),
-        }
+        }))
     }
 
     pub fn reaching_definitions(
@@ -353,6 +385,16 @@ impl<'a> BodyContext<'a> {
 
     pub fn executed_query_texts(&self) -> Option<Arc<[hir::ExecutedQueryText]>> {
         self.method_id().map(|method_id| self.analysis.executed_query_texts(method_id))
+    }
+
+    pub fn executed_query_parameter_facts(
+        &self,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        self.analysis.provider().executed_query_parameter_facts(
+            self.file_id,
+            self.owner(),
+            self.body_arc(),
+        )
     }
 
     pub fn method_sdbl_hir(&self) -> Option<hir::MethodSdblHir> {

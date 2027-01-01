@@ -1127,29 +1127,25 @@ fn is_record_set_creator(method_lower: &str) -> bool {
     )
 }
 
-/// Canonical-spelling map for metadata objects. BSL identifiers are
-/// case-insensitive, so different spellings of the same object across call sites
-/// and query texts must collapse to a single `Mdo`/`Attribute` node. First-seen
-/// spelling wins; shared between the call-edge and query-ref projections.
-/// First-seen canonical object spelling per `(type, lowercased object)`, plus the
-/// objects seen with more than one casing. The canonical spelling (first-seen in the
-/// build's deterministic order) becomes part of the durable node id; a casing variant
-/// (a later, case-insensitively-equal but exact-different spelling) is recorded so an
-/// incremental rebuild can refuse the body-only fast path for that object — the fast
-/// path cannot reproduce the cross-module first-seen ordering for inconsistently-cased
-/// objects.
+/// Resolved owners use the definition's spelling, independently of module order.
+/// Retain first-seen spelling and its safety guard for unproven identities.
 #[derive(Default)]
 pub(crate) struct MdoCanonical {
+    pub(crate) declared: crate::graph_index::DeclaredNames,
     map: FxHashMap<(MdoType, String), crate::name::Name>,
     variants: FxHashSet<(MdoType, String)>,
 }
 
 impl MdoCanonical {
-    /// The canonical spelling for `spelling`'s object: the first one seen wins; a
-    /// later differently-cased spelling of the same object is recorded as a variant
-    /// and the first-seen spelling is returned (matching the build's first-wins rule).
+    pub(crate) fn for_db(db: &dyn crate::configs::ConfigsDatabase) -> Self {
+        Self { declared: crate::graph_index::DeclaredNames::collect(db), ..Self::default() }
+    }
+
     pub(crate) fn canonical(&mut self, mdo_type: MdoType, spelling: &str) -> crate::name::Name {
         let key = (mdo_type, spelling.fold_lower());
+        if let Some(name) = self.declared.get(&key) {
+            return name.clone();
+        }
         match self.map.get(&key) {
             Some(existing) => {
                 if existing.as_str() != spelling {
@@ -1312,14 +1308,17 @@ fn push_package_query_refs(
     let has_config = db.file_has_visible_config(module.file_id);
     // An object named by `ЗНАЧЕНИЕ`/`ВЫРАЗИТЬ`/`ССЫЛКА` is a read when the configuration
     // declares it, or directly when analysing an external object with no visible configuration.
-    let named = referenced.into_iter().filter_map(|(mdo_type, name)| {
-        if has_config {
-            db.resolve_metadata_object(module.file_id, mdo_type, &name)
-                .map(|object| (mdo_type, object.name.clone()))
-        } else {
-            Some((mdo_type, name))
-        }
-    });
+    let named = referenced
+        .into_iter()
+        .filter(|(_, name)| !name.contains(crate::query_append::UNKNOWN_OPERAND))
+        .filter_map(|(mdo_type, name)| {
+            if has_config {
+                db.resolve_metadata_object(module.file_id, mdo_type, &name)
+                    .map(|object| (mdo_type, object.name.clone()))
+            } else {
+                Some((mdo_type, name))
+            }
+        });
     let tables = resolved
         .into_iter()
         .filter_map(|table| match table {
@@ -1353,6 +1352,9 @@ pub(crate) fn collect_module_query_refs(
     }
 
     let item_tree = db.item_tree_ref(file_id);
+    let item_scopes = text
+        .contains('#')
+        .then(|| crate::ModuleItemScopes::collect(&db.parse_ref(file_id).syntax_node()));
     let mut method_spans: Vec<(usize, usize)> = Vec::new();
     let mut sites = Vec::new();
     let mut dynamic_query_nodes = Vec::new();
@@ -1370,13 +1372,15 @@ pub(crate) fn collect_module_query_refs(
             crate::MethodIdInput::new(db, crate::MethodId { module, local_id: item.key() });
         let body = db.method_body_ref(method_input);
         let from = GraphNode::Method(crate::MethodId { module, local_id: item.key() });
-        if crate::dynamic_query::body_has_dynamic_query(
-            body,
-            crate::common_module_ref::EnvScope::all(),
-        ) {
+        let method_env =
+            item_scopes.as_ref().map_or(crate::common_module_ref::EnvScope::all(), |scopes| {
+                scopes.method_env_scope(crate::MethodOffset::new(range.start()))
+            });
+        if crate::dynamic_query::body_has_dynamic_query(body, method_env) {
             dynamic_query_nodes.push(from.clone());
         }
-        let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body);
+        let packages =
+            crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body, method_env);
         if packages.is_empty() {
             continue;
         }
@@ -1405,13 +1409,12 @@ pub(crate) fn collect_module_query_refs(
     if module_code_may_have_sdbl {
         let file_id_input = base_db::FileIdInput::new(db, file_id);
         let lower = module_code_lower_query(db, file_id_input);
-        if crate::dynamic_query::body_has_dynamic_query(
-            &lower.body,
-            crate::common_module_ref::EnvScope::all(),
-        ) {
+        let all_env = crate::common_module_ref::EnvScope::all();
+        if crate::dynamic_query::body_has_dynamic_query(&lower.body, all_env) {
             dynamic_query_nodes.push(GraphNode::ModuleCode(module));
         }
-        let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, &lower.body);
+        let packages =
+            crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, &lower.body, all_env);
         for package in &packages {
             push_package_query_refs(db, module, GraphNode::ModuleCode(module), package, &mut sites);
         }
@@ -1433,16 +1436,15 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
     let mut dynamic_query_nodes = Vec::new();
     for (local_id, body) in module_bodies.iter_bodies() {
         let from = GraphNode::Method(crate::MethodId { module, local_id });
-        if crate::dynamic_query::body_has_dynamic_query(
-            body,
-            module_bodies.method_env_scope(local_id),
-        ) {
+        let method_env = module_bodies.method_env_scope(local_id);
+        if crate::dynamic_query::body_has_dynamic_query(body, method_env) {
             dynamic_query_nodes.push(from.clone());
         }
         if body.sdbl_exprs().next().is_none() {
             continue;
         }
-        let packages = crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body);
+        let packages =
+            crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, body, method_env);
         if packages.is_empty() {
             continue;
         }
@@ -1451,15 +1453,13 @@ pub(crate) fn collect_module_query_refs_from_loaded_bodies(
         }
     }
     if let Some(module_code) = module_bodies.module_code() {
-        if crate::dynamic_query::body_has_dynamic_query(
-            module_code,
-            crate::common_module_ref::EnvScope::all(),
-        ) {
+        let all_env = crate::common_module_ref::EnvScope::all();
+        if crate::dynamic_query::body_has_dynamic_query(module_code, all_env) {
             dynamic_query_nodes.push(GraphNode::ModuleCode(module));
         }
         if module_code.sdbl_exprs().next().is_some() {
             let packages =
-                crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, module_code);
+                crate::sdbl_cache::lower_body_queries_for_graph(db, file_id, module_code, all_env);
             for package in &packages {
                 push_package_query_refs(
                     db,
@@ -1492,7 +1492,12 @@ fn resolve_dereference_chains(
     let resolver = crate::sdbl_cache::DbSdblResolver::new(db, file_id);
     let mut tables = Vec::new();
     for (mut mdo_type, mut name, hops) in chains {
-        for hop in hops {
+        if name.contains(crate::query_append::UNKNOWN_OPERAND) {
+            continue;
+        }
+        for hop in
+            hops.into_iter().take_while(|h| !h.contains(crate::query_append::UNKNOWN_OPERAND))
+        {
             let Some(object) = db.resolve_metadata_object(file_id, mdo_type, &name) else {
                 break;
             };
@@ -1765,7 +1770,7 @@ pub fn workspace_call_graph_query(
     let _span = tracing::info_span!("workspace_call_graph", module_count = modules.len()).entered();
 
     let mut graph = WorkspaceCallGraph::default();
-    let mut mdo_canonical = MdoCanonical::default();
+    let mut mdo_canonical = MdoCanonical::for_db(db);
 
     // Pass 1: per-method client/server dispatch, needed before edges so the
     // boundary flag can consult a callee that lives in another module. Common

@@ -280,6 +280,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "needs register metadata; RU/EN coverage lives in the handler tests",
     ),
     (
+        DiagnosticCode::CalculationRegisterRepeatedFullWrite,
+        "needs register metadata; RU/EN coverage lives in the handler tests",
+    ),
+    (
         DiagnosticCode::ObjectModifiedInOnWrite,
         "identifier-aware (handler name, ЭтотОбъект/ThisObject, attribute name_en) but needs object metadata, which the plain-source fixture cannot supply; the English path is covered by the handler unit tests",
     ),
@@ -294,6 +298,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
     (
         DiagnosticCode::QueryConditionWithoutIndex,
         "needs accumulation register metadata with dimensions; a bare query text resolves no register",
+    ),
+    (
+        DiagnosticCode::QueryForUpdateUnderManagedLocks,
+        "needs the lock control mode of a configuration; RU/EN coverage lives in the handler tests",
     ),
     (
         DiagnosticCode::QueryParameterSourceForbiddenClause,
@@ -396,6 +404,22 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "known bug: message embeds argument counts from resolved callee",
     ),
     (DiagnosticCode::TypeMismatch, "known bug: message embeds localized type names"),
+    (
+        DiagnosticCode::WrongTypeFunctionUsage,
+        "message embeds localized type name and RU/EN function spelling, by design",
+    ),
+    (
+        DiagnosticCode::NonIndexableTypeAccess,
+        "message embeds localized receiver type name, by design",
+    ),
+    (
+        DiagnosticCode::UnionMemberPartiallyAvailable,
+        "message embeds member name and localized missing type names, by design",
+    ),
+    (
+        DiagnosticCode::NonRecommendedPlatformMethod,
+        "message names the global platform method exactly as the source spells it, by design",
+    ),
     (DiagnosticCode::PossiblyUndefinedValue, "known bug: message embeds localized type names"),
     (DiagnosticCode::TypeMismatchByDocComment, "known bug: message embeds localized type names"),
     (DiagnosticCode::UnresolvedField, "known bug: message embeds field/type names"),
@@ -474,6 +498,10 @@ const EXCLUSIONS_DOCUMENTED: &[(DiagnosticCode, &str)] = &[
         "SDBL parameter-source policy; not BSL identifier parity",
     ),
     (DiagnosticCode::QueryTotalsInValueTableInto, "SDBL totals policy; not BSL identifier parity"),
+    (
+        DiagnosticCode::QueryParameterNotSet,
+        "query object usage; both spellings are covered by the rule's own tests",
+    ),
     (
         DiagnosticCode::UnknownFieldInQuery,
         "SDBL field resolution diagnostic; requires configuration metadata fixture",
@@ -1043,7 +1071,7 @@ EndProcedure"#,
 #[test]
 fn bilingual_inventory_has_expected_size() {
     let all = all_codes();
-    assert_eq!(all.len(), 259, "update the bilingual inventory when DiagnosticCode changes");
+    assert_eq!(all.len(), 266, "update the bilingual inventory when DiagnosticCode changes");
 }
 
 #[test]

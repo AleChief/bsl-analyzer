@@ -10,6 +10,7 @@ mod hir_inference_dispatch;
 mod metadata;
 mod metadata_dispatch;
 mod parameters;
+mod platform_body_checks;
 mod query;
 mod result;
 mod runner;
@@ -429,7 +430,15 @@ pub fn apply_extension_merge_with_suppressed<'db>(
             safe_collect("merge:weaving_base_sensitive", || collect_base_sensitive(&w_ctx));
         w_base_sensitive.retain(|d| {
             if result::QUERY_TEXT_FLOW_CONSUMERS.contains(&d.code)
-                || d.code == DiagnosticCode::SelfAssign
+                || matches!(
+                    d.code,
+                    DiagnosticCode::SelfAssign
+                        | DiagnosticCode::QueryParameterNotSet
+                        | DiagnosticCode::UsingObjectNotAvailableUnix
+                        | DiagnosticCode::UseSystemInformation
+                        | DiagnosticCode::DeprecatedPlatformApi
+                        | DiagnosticCode::CodeAfterAsyncCall
+                )
             {
                 !effective::range_inside_any(d.range, &spliced_cav_bodies)
             } else {
@@ -607,6 +616,12 @@ fn collect_body_sdbl_diagnostics(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
 /// or the merge would strip a finding no base-aware pass republishes.
 fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
     let mut result = collect_inference_diagnostics(ctx);
+    // Argument diagnostics (`MismatchedArgCount`, `TypeMismatch`, `WrongTypeFunctionUsage`, etc.)
+    // depend on call resolution, which a paired base module can shadow or retype.
+    result.extend(body::for_each_body_context(
+        ctx,
+        hir_inference_dispatch::collect_body_arg_diagnostics,
+    ));
     result.extend(handlers::missing_notify_handler::check(ctx));
     result.extend(handlers::unused_local_variable::check(ctx));
     if !ctx.is_disabled_with_metadata(DiagnosticCode::UnusedLocalVariable) {
@@ -621,13 +636,51 @@ fn collect_base_sensitive(ctx: &DiagnosticsContext) -> Vec<Diagnostic> {
             handlers::type_name_compared_as_text::check_body,
         ));
     }
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::NonRecommendedPlatformMethod) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::non_recommended_platform_method::check_body,
+        ));
+    }
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::UnionMemberPartiallyAvailable) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::union_member_partially_available::check_body,
+        ));
+    }
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::NonIndexableTypeAccess) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::non_indexable_type_access::check_body,
+        ));
+    }
+    // The base can shadow `Тип`/`Type` inside `Тип("...")` / `Новый(Тип("..."))` and
+    // narrow compilation modes for `CodeAfterAsyncCall` in interceptors / `#Вставка`.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::UsingObjectNotAvailableUnix)
+        || !ctx.is_disabled_with_metadata(DiagnosticCode::UseSystemInformation)
+        || !ctx.is_disabled_with_metadata(DiagnosticCode::DeprecatedPlatformApi)
+        || !ctx.is_disabled_with_metadata(DiagnosticCode::CodeAfterAsyncCall)
+    {
+        result.extend(body::for_each_body_context(
+            ctx,
+            platform_body_checks::collect_body_base_sensitive_platform_diagnostics,
+        ));
+    }
     // A type comment `// см. Функция` in an extension body can reference a function defined only
     // in the paired base module.
     if !ctx.is_disabled_with_metadata(DiagnosticCode::SelfAssign) {
         result.extend(body::for_each_body_context(ctx, handlers::self_assign::check_body));
     }
+    // Base-module variables and attributes determine whether an assignment declares a local `Запрос`.
+    if !ctx.is_disabled_with_metadata(DiagnosticCode::QueryParameterNotSet) {
+        result.extend(body::for_each_body_context(
+            ctx,
+            handlers::query_parameter_not_set::check_body,
+        ));
+    }
     result.extend(handlers::incorrect_use_like_in_query::check(ctx));
     result.extend(handlers::chained_in_predicate_in_query::check(ctx));
+    result.extend(handlers::query_for_update_under_managed_locks::check(ctx));
     result
 }
 
