@@ -176,6 +176,19 @@ mod tests {
     }
 
     #[test]
+    fn a_function_added_to_the_built_in_facts_is_dated() {
+        let source = r#"
+Процедура Тест()
+    УстановитьОтключениеЗащитыОтОпасныхДействий(Истина);
+КонецПроцедуры
+"#;
+        let reported = newer(source, Some("8.3.24"));
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("8.3.27"), "{reported:?}");
+        assert!(newer(source, Some("8.3.27")).is_empty(), "8.3.27 has the function");
+    }
+
+    #[test]
     fn global_functions_old_enough_stay_silent() {
         let source = r#"
 Процедура Тест()
@@ -252,6 +265,27 @@ mod tests {
 "#;
         let reported = newer(source, Some("8.3.17"));
         assert!(reported.is_empty(), "{reported:?}");
+    }
+
+    #[test]
+    fn an_element_older_than_the_oldest_archive_is_not_new() {
+        let source = r#"
+Процедура Тест()
+    Строки = Новый Массив;
+    Строки.Добавить(ТекущаяДата());
+    Запрос = Новый Запрос("ВЫБРАТЬ 1");
+    Запрос.Выполнить();
+    Сообщить(СтрДлина("текст"));
+    Части = СтрРазделить("a,b", ",");
+КонецПроцедуры
+"#;
+        let reported = newer(source, Some("8.3.6"));
+        assert!(reported.is_empty(), "{reported:?}");
+
+        let reported = newer(source, Some("8.3.5"));
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(reported[0].contains("СтрРазделить"), "{reported:?}");
+        assert!(reported[0].contains("8.3.6"), "{reported:?}");
     }
 
     #[test]

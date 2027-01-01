@@ -3775,6 +3775,82 @@ fn test_workspace_call_graph_query_ref_links_method_to_mdo() {
     assert!(!qref.crosses_client_to_server);
 }
 
+/// The text of a package is often assembled around a call. Whatever the call returns, the
+/// queries written out after it are read by the method too, and a method that only prints text
+/// reads nothing.
+#[test]
+fn test_workspace_call_graph_query_ref_links_queries_after_an_inserted_call() {
+    use bsl_metadata::MdoType;
+    use hir::call_graph::{EdgeKind, GraphNode};
+    use hir::ConfigsDatabase;
+
+    let temp = stdx::test_temp::tempdir().unwrap();
+    let root = temp.path().join("src/cf");
+    std::fs::create_dir_all(root.join("Catalogs")).unwrap();
+    std::fs::write(root.join("Configuration.xml"), "<Configuration/>").unwrap();
+    for (uuid, name) in [(1, "Товары"), (2, "ВидыЦен"), (3, "Склады")] {
+        std::fs::write(
+            root.join(format!("Catalogs/{name}.xml")),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<MetaDataObject xmlns="http://v8.1c.ru/8.3/MDClasses" version="2.10">
+    <Catalog uuid="00000000-0000-0000-0000-00000000000{uuid}">
+        <Properties>
+            <Name>{name}</Name>
+        </Properties>
+    </Catalog>
+</MetaDataObject>"#
+            ),
+        )
+        .unwrap();
+    }
+
+    let mut db = RootDatabaseImpl::new();
+    db.set_all_config_paths(vec![(None, root.clone())], None);
+    let file_id = FileId(0);
+    let file_path = root.join("CommonModules/РаботаСЦенами/Ext/Module.bsl");
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(file_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+
+    let mut objects_read = |text: &str| {
+        db.set_file_text(
+            file_id,
+            &format!("Функция Прочитать() Экспорт\nВозврат {text};\nКонецФункции"),
+        );
+        let mut read: Vec<String> = db
+            .workspace_call_graph(SourceRootId(0))
+            .edges()
+            .filter(|e| e.kind == EdgeKind::QueryRef)
+            .map(|e| match &e.to {
+                GraphNode::Mdo { mdo_type: MdoType::Catalog, object_name } => {
+                    object_name.as_str().to_string()
+                }
+                other => panic!("unexpected query_ref target: {other:?}"),
+            })
+            .collect();
+        read.sort();
+        read
+    };
+
+    let goods = "\"ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Товары КАК Т;\"";
+    let price_kinds = "ВЫБРАТЬ 1 КАК Один ИЗ Справочник.ВидыЦен КАК Ц";
+    assert_eq!(
+        objects_read(&format!("{goods} + Дополнение() + \"; {price_kinds}\"")),
+        ["ВидыЦен", "Товары"]
+    );
+    assert_eq!(objects_read(&format!("{goods} + \"; {price_kinds}\"")), ["ВидыЦен", "Товары"]);
+    assert_eq!(
+        objects_read(&format!(
+            "\"ВЫБРАТЬ 1 КАК Один ИЗ \" + Таблица() + \" КАК Т; {price_kinds};\n|;\n|// Склады\n|\
+             ВЫБРАТЬ 1 КАК Один ИЗ Справочник.Склады КАК С\""
+        )),
+        ["ВидыЦен", "Склады"]
+    );
+    assert!(objects_read(&format!("Дополнение() + \" // ; {price_kinds}\"")).is_empty());
+}
+
 /// A query that dereferences past the first hop reads every object and declared
 /// attribute it passes. The shape is a typical warehouse check
 /// (`Товары.ЕдиницаИзмерения.ТипИзмеряемойВеличины` over `Справочник.Номенклатура КАК
@@ -11332,4 +11408,48 @@ fn an_anonymous_source_root_does_not_prove_journal_absence_from_an_empty_listing
     assert_eq!(db.document_journal_exists_for_file(consumer, "Продажи"), None);
     assert_eq!(AcrossRootsQueryResolver::new(&db).document_journal_exists("Продажи"), None);
     std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn data_lock_control_mode_falls_back_in_single_file_mode_and_skips_plain_queries() {
+    let dir = stdx::test_temp::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("Configuration.xml"),
+        "<MetaDataObject><Configuration><Properties><Name>Тест</Name>\
+         <DataLockControlMode>Managed</DataLockControlMode></Properties>\
+         </Configuration></MetaDataObject>",
+    )
+    .unwrap();
+    let mod_path = dir.path().join("CommonModules/Запросы/Ext/Module.bsl");
+    std::fs::create_dir_all(mod_path.parent().unwrap()).unwrap();
+    let src = "Процедура Ост() Экспорт\n\
+        Запрос = Новый Запрос(\"ВЫБРАТЬ Т.Ссылка ИЗ Справочник.Товары КАК Т ДЛЯ ИЗМЕНЕНИЯ\");\n\
+        КонецПроцедуры\n";
+    std::fs::write(&mod_path, src).unwrap();
+
+    let mut db = RootDatabaseImpl::new();
+    let file_id = FileId(0);
+    let mut file_set = FileSet::new();
+    file_set.insert(file_id, VfsPath::new(mod_path.to_string_lossy().as_ref()));
+    db.set_source_root(SourceRootId(0), SourceRoot::new_local(file_set));
+    db.set_file_source_root(file_id, SourceRootId(0));
+    db.set_file_text(file_id, src);
+
+    assert_eq!(
+        db.data_lock_control_mode_for_file(file_id),
+        Some(bsl_metadata::DataLockControlMode::Managed)
+    );
+
+    let mut f = extension_metadata_db_fixture_in(true, RootDatabaseImpl::new_with_salsa_events());
+    f.db.set_file_text(
+        f.consumer,
+        "Процедура Тест()\nЗ = Новый Запрос(\"ВЫБРАТЬ 1 КАК Ч\");\nКонецПроцедуры\n",
+    );
+    assert_eq!(f.db.sdbl_hir_in_file(f.consumer).len(), 1);
+    assert!(f
+        .db
+        .salsa_event_report()
+        .unwrap()
+        .iter()
+        .all(|row| !row.name.contains("load_configuration")));
 }

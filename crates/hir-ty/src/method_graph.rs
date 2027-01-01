@@ -10,6 +10,7 @@ use crate::infer::{BodyInferenceResult, InferenceContext};
 
 thread_local! {
     static RETURN_TYPE_INFER_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static RETURN_INFERENCE_SUSPENDED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Cap on nested `infer_method_query` calls when resolving return types across a chain of
@@ -19,6 +20,32 @@ const MAX_RETURN_TYPE_INFER_DEPTH: usize = 64;
 
 pub(crate) fn return_type_depth_exceeded() -> bool {
     RETURN_TYPE_INFER_DEPTH.with(|depth| depth.get() >= MAX_RETURN_TYPE_INFER_DEPTH)
+}
+
+pub(crate) fn return_inference_suspended() -> bool {
+    RETURN_INFERENCE_SUSPENDED.with(Cell::get)
+}
+
+/// While held, user calls do not infer callee bodies: non-metadata return types come from
+/// documentation alone, while documented metadata returns degrade to `Unknown` because their
+/// bodies cannot be checked for refutation. No tracked query reached from there reads these
+/// flags, so none memoises a degraded answer.
+pub(crate) struct ReturnInferenceSuspended(usize, bool);
+
+impl ReturnInferenceSuspended {
+    pub(crate) fn enter() -> Self {
+        let prev_depth =
+            RETURN_TYPE_INFER_DEPTH.with(|depth| depth.replace(MAX_RETURN_TYPE_INFER_DEPTH));
+        let prev_suspended = RETURN_INFERENCE_SUSPENDED.with(|flag| flag.replace(true));
+        Self(prev_depth, prev_suspended)
+    }
+}
+
+impl Drop for ReturnInferenceSuspended {
+    fn drop(&mut self) {
+        RETURN_TYPE_INFER_DEPTH.with(|depth| depth.set(self.0));
+        RETURN_INFERENCE_SUSPENDED.with(|flag| flag.set(self.1));
+    }
 }
 
 struct ReturnTypeDepthGuard;
@@ -105,10 +132,6 @@ pub fn method_result_open_query<'db>(db: &'db dyn HirDatabase, method: MethodIdI
     infer_method_query(db, method).open_result
 }
 
-#[allow(
-    clippy::needless_lifetimes,
-    reason = "Salsa callback signature requires explicit lifetimes"
-)]
 pub fn method_result_open_initial<'db>(
     _db: &'db dyn HirDatabase,
     _id: salsa::Id,
@@ -118,10 +141,6 @@ pub fn method_result_open_initial<'db>(
     false
 }
 
-#[allow(
-    clippy::needless_lifetimes,
-    reason = "Salsa callback signature requires explicit lifetimes"
-)]
 pub fn method_result_open_cycle<'db>(
     _db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,
@@ -132,10 +151,6 @@ pub fn method_result_open_cycle<'db>(
     *last_provisional || value
 }
 
-#[allow(
-    clippy::needless_lifetimes,
-    reason = "Salsa callback signature requires explicit lifetimes"
-)]
 pub fn method_return_type_initial<'db>(
     db: &'db dyn HirDatabase,
     _id: salsa::Id,
@@ -145,10 +160,6 @@ pub fn method_return_type_initial<'db>(
     db.unknown()
 }
 
-#[allow(
-    clippy::needless_lifetimes,
-    reason = "Salsa callback signature requires explicit lifetimes"
-)]
 pub fn method_return_type_cycle<'db>(
     db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,
@@ -235,10 +246,6 @@ pub fn set_infer_method_lru_sweep_mode(db: &mut dyn HirDatabase, sweep: bool) {
     );
 }
 
-#[allow(
-    clippy::needless_lifetimes,
-    reason = "Salsa callback signature requires explicit lifetimes"
-)]
 pub fn infer_method_initial<'db>(
     db: &'db dyn HirDatabase,
     _id: salsa::Id,
@@ -249,10 +256,6 @@ pub fn infer_method_initial<'db>(
     Arc::new(BodyInferenceResult::empty_for(DefWithBodyId::Method(mid.local_id)))
 }
 
-#[allow(
-    clippy::needless_lifetimes,
-    reason = "Salsa callback signature requires explicit lifetimes"
-)]
 pub fn infer_method_cycle<'db>(
     _db: &'db dyn HirDatabase,
     _cycle: &salsa::Cycle,

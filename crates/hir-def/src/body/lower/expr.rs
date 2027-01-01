@@ -1,4 +1,3 @@
-use bsl_platform::capability::{Category as CapabilityCategory, EntryKind as CapabilityEntryKind};
 use intern::NormName;
 use stdx::case::CaseExt;
 use syntax::ast_utils::{
@@ -12,9 +11,9 @@ use crate::body::{
 use crate::hir::{BinaryOp, Expr, ExprIdx, Literal, UnaryOp};
 use crate::Name;
 
-use super::diagnostics::{is_deprecated_method, is_followed_by_loop_exit};
-use super::query_fragment::{self, ConcatRole};
-use super::utils::{canonical_exact_decimal, exprs_are_equal, looks_like_sdbl};
+use super::diagnostics::is_followed_by_loop_exit;
+use super::query_fragment;
+use super::utils::{canonical_exact_decimal, exprs_are_equal};
 use super::LoweringCtx;
 
 fn field_name_token(node: &SyntaxNode) -> Option<SyntaxToken> {
@@ -26,16 +25,20 @@ pub(crate) fn lower_expr_node(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprI
         return lower_expr(ctx, node);
     }
     let Some(actual_node) = active_children(node).next() else { return ctx.missing_expr() };
-    let mut expr = lower_expr(ctx, &actual_node);
-    // Numeric literals already fold the signs of their enclosing wrappers.
-    if matches!(ctx.body.expr_idx(expr), Expr::Literal(Literal::Number(_))) {
-        return expr;
-    }
     let signs: Vec<_> = node
         .children_with_tokens()
         .filter_map(|element| element.into_token())
         .filter(|token| matches!(token.kind(), SyntaxKind::MINUS | SyntaxKind::PLUS))
         .collect();
+    let mut expr = if signs.is_empty() {
+        lower_expr(ctx, &actual_node)
+    } else {
+        ctx.without_concat_chain(|ctx| lower_expr(ctx, &actual_node))
+    };
+    // Numeric literals already fold the signs of their enclosing wrappers.
+    if matches!(ctx.body.expr_idx(expr), Expr::Literal(Literal::Number(_))) {
+        return expr;
+    }
     for sign in signs.into_iter().rev() {
         let op = if sign.kind() == SyntaxKind::MINUS { UnaryOp::Neg } else { UnaryOp::Plus };
         let range = TextRange::new(sign.text_range().start(), node.text_range().end());
@@ -51,12 +54,12 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
     let expr = match node.kind() {
         SyntaxKind::LITERAL => lower_literal(ctx, node),
         SyntaxKind::BINARY_EXPR => lower_binary_expr(ctx, node),
-        SyntaxKind::UNARY_EXPR => lower_unary_expr(ctx, node),
+        SyntaxKind::UNARY_EXPR => ctx.without_concat_chain(|ctx| lower_unary_expr(ctx, node)),
         SyntaxKind::TERNARY_EXPR => lower_ternary_expr(ctx, node),
-        SyntaxKind::CALL_EXPR => lower_call_expr(ctx, node),
-        SyntaxKind::INDEX_EXPR => lower_index_expr(ctx, node),
-        SyntaxKind::FIELD_EXPR => lower_field_expr(ctx, node),
-        SyntaxKind::NEW_EXPR => lower_new_expr(ctx, node),
+        SyntaxKind::CALL_EXPR => ctx.without_concat_chain(|ctx| lower_call_expr(ctx, node)),
+        SyntaxKind::INDEX_EXPR => ctx.without_concat_chain(|ctx| lower_index_expr(ctx, node)),
+        SyntaxKind::FIELD_EXPR => ctx.without_concat_chain(|ctx| lower_field_expr(ctx, node)),
+        SyntaxKind::NEW_EXPR => ctx.without_concat_chain(|ctx| lower_new_expr(ctx, node)),
         SyntaxKind::PAREN_EXPR => {
             return active_children(node)
                 .next()
@@ -64,10 +67,12 @@ fn lower_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> ExprIdx {
                 .unwrap_or_else(|| ctx.missing_expr());
         }
         SyntaxKind::AWAIT_EXPR => {
-            let inner = active_children(node)
-                .next()
-                .map(|n| lower_expr_node(ctx, &n))
-                .unwrap_or_else(|| ctx.missing_expr());
+            let inner = ctx.without_concat_chain(|ctx| {
+                active_children(node)
+                    .next()
+                    .map(|n| lower_expr_node(ctx, &n))
+                    .unwrap_or_else(|| ctx.missing_expr())
+            });
             ctx.await_exprs.push(inner);
             *ctx.await_counts.entry(inner).or_default() += 1;
             return inner;
@@ -193,31 +198,15 @@ fn lower_literal(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 None => syntax::sdbl_query::extract_string_literal(node).unwrap_or_default(),
             };
 
-            let role = query_fragment::concat_role(node);
-            let query_source = match role {
-                // The head's query holds the text of this literal.
-                ConcatRole::Tail => None,
-                ConcatRole::Head(pieces) => syntax::sdbl_query::extract_concatenated_text(&pieces)
-                    .filter(|(text, _)| looks_like_sdbl(text))
-                    .map(|(text, map)| (text, Vec::new(), Some(map), false)),
-                ConcatRole::Alone | ConcatRole::Dynamic => looks_like_sdbl(&value).then(|| {
-                    let dynamic = matches!(role, ConcatRole::Dynamic);
-                    match torn {
-                        Some((text, map)) => (text, Vec::new(), Some(map), dynamic),
-                        None => match syntax::sdbl_query::extract_sdbl_literal(node) {
-                            Some(extracted) => (
-                                extracted.text,
-                                extracted.quote_corrections,
-                                extracted.literal_map,
-                                dynamic,
-                            ),
-                            None => (value.clone(), vec![], None, dynamic),
-                        },
-                    }
-                }),
-            };
-
-            if let Some((sdbl_text, quote_corrections, literal_map, dynamic)) = query_source {
+            if let Some(source) =
+                query_fragment::extract_query_source(ctx.concat_chain.as_ref(), node, &value, torn)
+            {
+                let query_fragment::ExtractedQuerySource {
+                    text: sdbl_text,
+                    quote_corrections,
+                    literal_map,
+                    dynamic,
+                } = source;
                 let sdbl_ast = parser::parse_sdbl_with_shared_cache(&sdbl_text);
                 let literal_text = node.text().to_string();
                 let mut query_errors = syntax::sdbl_query::collect_query_parse_errors(&sdbl_ast);
@@ -287,7 +276,6 @@ fn lower_binary_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         Some(n) => n,
         None => return Expr::Missing,
     };
-    let lhs = lower_expr_node(ctx, &lhs_node);
 
     let op_token = node.children_with_tokens().filter_map(|el| el.into_token()).find(|tok| {
         matches!(
@@ -327,11 +315,16 @@ fn lower_binary_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         })
         .unwrap_or(BinaryOp::Add);
 
-    let rhs_node = match children.next() {
-        Some(n) => n,
-        None => return Expr::Missing,
+    let (lhs, rhs_node, rhs) =
+        ctx.with_binary_concat_chain(node, matches!(op, BinaryOp::Add), |ctx| {
+            let lhs = lower_expr_node(ctx, &lhs_node);
+            let rhs_node = children.next();
+            let rhs = rhs_node.as_ref().map(|n| lower_expr_node(ctx, n));
+            (lhs, rhs_node, rhs)
+        });
+    let (Some(rhs_node), Some(rhs)) = (rhs_node, rhs) else {
+        return Expr::Missing;
     };
-    let rhs = lower_expr_node(ctx, &rhs_node);
 
     if matches!(op, BinaryOp::Add) {
         let mut current = rhs_node.clone();
@@ -407,8 +400,9 @@ fn lower_ternary_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 
     let mut children = active_children(node);
 
-    let condition =
-        children.next().map(|n| lower_expr_node(ctx, &n)).unwrap_or_else(|| ctx.missing_expr());
+    let condition = ctx.without_concat_chain(|ctx| {
+        children.next().map(|n| lower_expr_node(ctx, &n)).unwrap_or_else(|| ctx.missing_expr())
+    });
 
     let then_expr =
         children.next().map(|n| lower_expr_node(ctx, &n)).unwrap_or_else(|| ctx.missing_expr());
@@ -433,100 +427,14 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         callee_node.clone()
     };
 
-    let mut is_safe_mode_query_call = false;
-
     if actual_callee.kind() == SyntaxKind::IDENT {
         let name = actual_callee.text().to_string();
-
-        use super::diagnostics::is_safe_mode_query;
-        if is_safe_mode_query(&name) {
-            is_safe_mode_query_call = true;
-        }
-
-        use super::diagnostics::is_deprecated_global_method_8312;
-
-        if is_deprecated_global_method_8312(&name) {
-            ctx.emit(BodyDiagnostic::DeprecatedAttribute8312 {
-                name: name.clone(),
-                kind: crate::body::DeprecatedKind8312::GlobalMethod,
-                owner: None,
-                range: actual_callee.text_range(),
-            });
-        }
-
-        use super::diagnostics::is_deprecated_current_date;
-
-        if is_deprecated_current_date(&name) {
-            ctx.emit(BodyDiagnostic::DeprecatedCurrentDate {
-                name: name.clone(),
-                range: actual_callee.text_range(),
-            });
-        }
-
-        use super::diagnostics::is_deprecated_find;
-
-        if is_deprecated_find(&name) {
-            ctx.emit(BodyDiagnostic::DeprecatedFind {
-                name: name.clone(),
-                range: actual_callee.text_range(),
-            });
-        }
-
-        use super::diagnostics::is_deprecated_message;
-
-        if is_deprecated_message(&name) {
-            ctx.emit(BodyDiagnostic::DeprecatedMessage {
-                name: name.clone(),
-                range: actual_callee.text_range(),
-            });
-        }
-
-        use super::diagnostics::is_temp_files_dir;
-
-        if is_temp_files_dir(&name) {
-            ctx.emit(BodyDiagnostic::TempFilesDir {
-                name: name.clone(),
-                range: actual_callee.text_range(),
-            });
-        }
-
-        use super::diagnostics::{is_deprecated_managed_form, is_type_method};
-
-        if is_type_method(&name) {
-            if let Some(arg_list) = active_children(node).find(|n| n.kind() == SyntaxKind::ARG_LIST)
-            {
-                if let Some(first_arg) = active_children(&arg_list).next() {
-                    if let Some(string_token) = first_arg
-                        .descendants_with_tokens()
-                        .filter_map(|el| el.into_token())
-                        .find(|tok| tok.kind() == SyntaxKind::STRING)
-                    {
-                        let text = string_token.text();
-                        if text.len() >= 2 {
-                            let inner = &text[1..text.len() - 1];
-                            let content = inner.replace("\"\"", "\"");
-
-                            if is_deprecated_managed_form(&content) {
-                                ctx.emit(BodyDiagnostic::DeprecatedTypeManagedForm {
-                                    type_name: content,
-                                    range: string_token.text_range(),
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
 
         let name_lower = name.fold_lower();
         if (name_lower == "eval" || name_lower == "вычислить")
             && !ctx.is_client_only_at(node.text_range())
         {
             ctx.emit(BodyDiagnostic::ExecuteExternalCode { range: node.text_range() });
-        }
-
-        if is_os_users_method(&name) {
-            ctx.emit(BodyDiagnostic::OSUsersMethod { range: actual_callee.text_range() });
         }
 
         use super::diagnostics::check_try_number_call;
@@ -538,27 +446,9 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             check_write_log_event_call(ctx, node);
         }
 
-        if is_form_data_to_value_global_method(&name) && !ctx.has_no_context_annotation {
-            ctx.emit(BodyDiagnostic::FormDataToValue { range: actual_callee.text_range() });
-        }
-
-        if is_get_form_global_method(&name) {
-            ctx.emit(BodyDiagnostic::GetFormMethod {
-                method_name: name.clone(),
-                range: actual_callee.text_range(),
-            });
-        }
-
         if is_proceed_with_call_method(&name_lower) && !ctx.is_instead_method {
             ctx.emit(BodyDiagnostic::WrongUseFunctionProceedWithCall {
                 range: actual_callee.text_range(),
-            });
-        }
-
-        if is_deprecated_method(&name) {
-            ctx.emit(BodyDiagnostic::DeprecatedMethod {
-                name: name.clone(),
-                range: node.text_range(),
             });
         }
 
@@ -568,24 +458,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
                 callee: name,
                 module: None,
                 range: actual_callee.text_range(),
-            });
-        }
-
-        use super::diagnostics::get_modal_method_replacement;
-        if let Some(replacement) = get_modal_method_replacement(&name_lower) {
-            ctx.emit(BodyDiagnostic::UsingModalWindows {
-                method_name: actual_callee.text().to_string(),
-                replacement: replacement.to_string(),
-                range: node.text_range(),
-            });
-        }
-
-        use super::diagnostics::get_synchronous_call_replacement;
-        if let Some(replacement) = get_synchronous_call_replacement(&name_lower) {
-            ctx.emit(BodyDiagnostic::UsingSynchronousCalls {
-                method_name: actual_callee.text().to_string(),
-                replacement: replacement.to_string(),
-                range: node.text_range(),
             });
         }
     } else if actual_callee.kind() == SyntaxKind::FIELD_EXPR {
@@ -621,17 +493,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
             }
         }
 
-        if let Some(method_token) = idents.last() {
-            let method_name = method_token.text();
-
-            if is_get_form_method(method_name) {
-                ctx.emit(BodyDiagnostic::GetFormMethod {
-                    method_name: method_name.to_string(),
-                    range: method_token.text_range(),
-                });
-            }
-        }
-
         check_using_external_code_tools(ctx, &actual_callee, &idents, node);
     }
 
@@ -641,53 +502,6 @@ fn lower_call_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
 
     let args =
         arg_list_node.as_ref().map(|arg_list| lower_arg_list(ctx, arg_list)).unwrap_or_default();
-
-    if is_safe_mode_query_call && is_unsafe_safe_mode_context(node) {
-        ctx.emit(BodyDiagnostic::UnsafeSafeModeMethodCall { range: actual_callee.text_range() });
-    }
-
-    if actual_callee.kind() == SyntaxKind::FIELD_EXPR {
-        let object_name_opt = active_children(&actual_callee).next().and_then(|base_node| {
-            if base_node.kind() == SyntaxKind::IDENT {
-                return Some(base_node.text().to_string());
-            }
-
-            if base_node.kind() == SyntaxKind::EXPR {
-                if let Some(ident_child) =
-                    active_children(&base_node).find(|n| n.kind() == SyntaxKind::IDENT)
-                {
-                    return Some(ident_child.text().to_string());
-                }
-            }
-
-            base_node
-                .descendants_with_tokens()
-                .filter_map(|el| el.into_token())
-                .find(|tok| tok.kind() == SyntaxKind::IDENT)
-                .map(|tok| tok.text().to_string())
-        });
-
-        let method_token_opt = actual_callee
-            .children_with_tokens()
-            .filter_map(|el| el.into_token())
-            .filter(|tok| tok.kind() == SyntaxKind::IDENT)
-            .last();
-
-        if let (Some(object_name), Some(method_token)) = (object_name_opt, method_token_opt) {
-            use super::diagnostics::is_deprecated_attribute_8312;
-
-            if let Some(kind) =
-                is_deprecated_attribute_8312(&object_name, method_token.text(), true)
-            {
-                ctx.emit(BodyDiagnostic::DeprecatedAttribute8312 {
-                    name: method_token.text().to_string(),
-                    kind,
-                    owner: Some(object_name.clone()),
-                    range: method_token.text_range(),
-                });
-            }
-        }
-    }
 
     if actual_callee.kind() == SyntaxKind::FIELD_EXPR {
         if let Some(method_token) = actual_callee
@@ -982,39 +796,6 @@ fn lower_field_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
     let field_name =
         field_token.as_ref().map(|tok| Name::new(tok.text())).unwrap_or_else(Name::missing);
 
-    let object_name_opt = active_children(node).next().and_then(|base_node| {
-        if base_node.kind() == SyntaxKind::IDENT {
-            return Some(base_node.text().to_string());
-        }
-
-        if base_node.kind() == SyntaxKind::EXPR {
-            if let Some(ident_child) =
-                active_children(&base_node).find(|n| n.kind() == SyntaxKind::IDENT)
-            {
-                return Some(ident_child.text().to_string());
-            }
-        }
-
-        base_node
-            .descendants_with_tokens()
-            .filter_map(|el| el.into_token())
-            .find(|tok| tok.kind() == SyntaxKind::IDENT)
-            .map(|tok| tok.text().to_string())
-    });
-
-    if let (Some(field_tok), Some(object_name)) = (&field_token, &object_name_opt) {
-        use super::diagnostics::is_deprecated_attribute_8312;
-
-        if let Some(kind) = is_deprecated_attribute_8312(object_name, field_tok.text(), false) {
-            ctx.emit(BodyDiagnostic::DeprecatedAttribute8312 {
-                name: field_tok.text().to_string(),
-                kind,
-                owner: Some(object_name.clone()),
-                range: field_tok.text_range(),
-            });
-        }
-    }
-
     let direct_base_name = active_children(node).next().and_then(|base_node| {
         if base_node.kind() == SyntaxKind::IDENT {
             return Some(base_node.text().to_string());
@@ -1120,12 +901,6 @@ fn lower_new_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         .find(|tok| tok.kind() == SyntaxKind::IDENT)
         .map(|tok| Name::new(tok.text()));
 
-    if let Some(ref name) = type_name {
-        if is_file_system_type(name.as_str()) {
-            ctx.emit(BodyDiagnostic::FileSystemAccess { range: node.text_range() });
-        }
-    }
-
     let style_type_name = if let Some(ref name) = type_name {
         if is_style_element_type(name.as_str()) {
             Some(name.as_str().to_string())
@@ -1147,51 +922,12 @@ fn lower_new_expr(ctx: &mut LoweringCtx, node: &SyntaxNode) -> Expr {
         });
     }
 
-    let is_system_info = if let Some(ref name) = type_name {
-        is_system_information_type(name.as_str())
-    } else {
-        extract_type_name_from_first_arg(node)
-            .map(|name| is_system_information_type(&name))
-            .unwrap_or(false)
-    };
-
-    if is_system_info {
-        ctx.emit(BodyDiagnostic::UseSystemInformation { range: node.text_range() });
-    }
-
-    if !ctx.in_platform_guard {
-        let unix_unavailable_type = if let Some(ref name) = type_name {
-            is_unix_unavailable_type(name.as_str()).then(|| name.as_str().to_string())
-        } else {
-            extract_type_name_from_first_arg(node).filter(|name| is_unix_unavailable_type(name))
-        };
-
-        if let Some(type_name_str) = unix_unavailable_type {
-            ctx.emit(BodyDiagnostic::UsingObjectNotAvailableUnix {
-                type_name: type_name_str,
-                range: node.text_range(),
-            });
-        }
-    }
-
     let args = active_children(node)
         .find(|n| n.kind() == SyntaxKind::ARG_LIST)
         .map(|arg_list| lower_arg_list(ctx, &arg_list))
         .unwrap_or_default();
 
     Expr::New { type_name, args: args.into_boxed_slice() }
-}
-
-fn is_os_users_method(name: &str) -> bool {
-    bsl_platform::security::registry()
-        .lookup_global(name)
-        .is_some_and(|e| matches!(e.category, bsl_platform::security::Category::OsUsers))
-}
-
-fn is_file_system_type(name: &str) -> bool {
-    bsl_platform::security::registry()
-        .lookup_constructor(name)
-        .is_some_and(|e| matches!(e.category, bsl_platform::security::Category::FileSystem))
 }
 
 pub fn is_style_element_type(name: &str) -> bool {
@@ -1252,14 +988,6 @@ fn is_comparison_operand(node: &SyntaxNode) -> bool {
         }
     }
     false
-}
-
-fn is_system_information_type(name: &str) -> bool {
-    has_capability_entry(name, CapabilityCategory::SystemInformation, CapabilityEntryKind::Type)
-}
-
-fn is_unix_unavailable_type(name: &str) -> bool {
-    has_capability_entry(name, CapabilityCategory::UnixUnavailableObject, CapabilityEntryKind::Type)
 }
 
 fn is_write_log_event_method(name: &str) -> bool {
@@ -1634,30 +1362,6 @@ fn extract_type_name_from_first_arg(node: &SyntaxNode) -> Option<String> {
     }
 }
 
-fn is_get_form_method(name: &str) -> bool {
-    has_capability_entry(name, CapabilityCategory::GetForm, CapabilityEntryKind::AnyReceiverMethod)
-}
-
-fn is_form_data_to_value_global_method(name: &str) -> bool {
-    has_capability_entry(
-        name,
-        CapabilityCategory::FormDataToValue,
-        CapabilityEntryKind::GlobalMethod,
-    )
-}
-
-fn is_get_form_global_method(name: &str) -> bool {
-    has_capability_entry(name, CapabilityCategory::GetForm, CapabilityEntryKind::GlobalMethod)
-}
-
-fn has_capability_entry(
-    name: &str,
-    category: CapabilityCategory,
-    kind: CapabilityEntryKind,
-) -> bool {
-    bsl_platform::capability::registry().lookup(category, kind, name).is_some()
-}
-
 fn is_proceed_with_call_method(name_lower: &str) -> bool {
     matches!(name_lower, "продолжитьвызов" | "proceedwithcall")
 }
@@ -1879,103 +1583,4 @@ fn find_method_name_for_magic_number(node: &SyntaxNode) -> Option<String> {
     }
 
     None
-}
-
-fn is_unsafe_safe_mode_context(call_node: &SyntaxNode) -> bool {
-    let mut current = call_node.parent();
-
-    while let Some(node) = current {
-        match node.kind() {
-            SyntaxKind::UNARY_EXPR
-                if node
-                    .children_with_tokens()
-                    .filter_map(|el| el.into_token())
-                    .any(|tok| tok.kind() == SyntaxKind::KW_NOT) =>
-            {
-                return true;
-            }
-            SyntaxKind::BINARY_EXPR => {
-                let has_comparison =
-                    node.children_with_tokens().filter_map(|el| el.into_token()).any(|tok| {
-                        matches!(
-                            tok.kind(),
-                            SyntaxKind::EQ
-                                | SyntaxKind::NEQ
-                                | SyntaxKind::LT
-                                | SyntaxKind::LE
-                                | SyntaxKind::GT
-                                | SyntaxKind::GE
-                        )
-                    });
-                if has_comparison {
-                    return false;
-                }
-                let has_boolean = node
-                    .children_with_tokens()
-                    .filter_map(|el| el.into_token())
-                    .any(|tok| matches!(tok.kind(), SyntaxKind::KW_AND | SyntaxKind::KW_OR));
-                if has_boolean {
-                    return true;
-                }
-            }
-            SyntaxKind::PAREN_EXPR | SyntaxKind::EXPR => {}
-            SyntaxKind::IF_STMT | SyntaxKind::ELSIF_CLAUSE => {
-                if let Some(cond) = active_children(&node).find(|n| n.kind() == SyntaxKind::EXPR) {
-                    let call_range = call_node.text_range();
-                    let contains_call = cond
-                        .descendants()
-                        .any(|n| n.kind() == SyntaxKind::CALL_EXPR && n.text_range() == call_range);
-                    if contains_call {
-                        let has_comparison = cond.descendants().any(|n| {
-                            n.kind() == SyntaxKind::BINARY_EXPR
-                                && n.children_with_tokens().filter_map(|el| el.into_token()).any(
-                                    |tok| {
-                                        matches!(
-                                            tok.kind(),
-                                            SyntaxKind::EQ
-                                                | SyntaxKind::NEQ
-                                                | SyntaxKind::LT
-                                                | SyntaxKind::LE
-                                                | SyntaxKind::GT
-                                                | SyntaxKind::GE
-                                        )
-                                    },
-                                )
-                        });
-                        return !has_comparison;
-                    }
-                }
-                return false;
-            }
-            SyntaxKind::ASSIGN_STMT => {
-                if let Some(rhs_node) = active_children(&node).nth(1) {
-                    let call_range = call_node.text_range();
-                    if rhs_node.text_range() == call_range {
-                        return false;
-                    }
-                    if rhs_node.kind() == SyntaxKind::EXPR {
-                        if let Some(inner) = active_children(&rhs_node).next() {
-                            if inner.text_range() == call_range {
-                                return false;
-                            }
-                        }
-                    }
-                }
-                return false;
-            }
-            SyntaxKind::ARG_LIST | SyntaxKind::CALL_EXPR | SyntaxKind::CALL_STMT => {
-                return false;
-            }
-            SyntaxKind::STMT_LIST
-            | SyntaxKind::PROCEDURE_DEF
-            | SyntaxKind::FUNCTION_DEF
-            | SyntaxKind::SOURCE_FILE => {
-                break;
-            }
-            _ => {}
-        }
-        current = node.parent();
-    }
-
-    false
 }

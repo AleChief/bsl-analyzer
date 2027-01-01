@@ -1166,8 +1166,11 @@ fn the_attested_object_kind_methods_resolve_under_their_real_names() {
 /// hand. Each entry carries the type's English canonical name.
 #[test]
 fn curated_attestations_stay_off_types_the_extract_cannot_complete() {
-    const ELEMENTS_ADDRESSED_BY_NAME: &[&str] =
-        &["SpreadsheetDocumentDrawingCollection", "StandardAttributeDescriptions"];
+    const ELEMENTS_ADDRESSED_BY_NAME: &[&str] = &[
+        "QueryResultSelection",
+        "SpreadsheetDocumentDrawingCollection",
+        "StandardAttributeDescriptions",
+    ];
 
     let document: Value =
         serde_json::from_str(include_str!("../data/platform_overlays.json")).expect("overlay JSON");
@@ -1662,6 +1665,39 @@ fn a_misspelt_replacement_type_is_reported_with_its_target() {
     );
 }
 
+/// The EDT model describes a build of 8.3.27 that does not have the two functions yet.
+#[test]
+fn the_unsafe_action_protection_functions_are_known() {
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+
+    for (russian, english, returns, parameters) in [
+        (
+            "ПолучитьОтключениеЗащитыОтОпасныхДействий",
+            "GetUnsafeActionProtectionDisabled",
+            Some("Булево"),
+            0,
+        ),
+        (
+            "УстановитьОтключениеЗащитыОтОпасныхДействий",
+            "SetUnsafeActionProtectionDisabled",
+            None,
+            1,
+        ),
+    ] {
+        let function = data.get_global_function(russian).unwrap();
+        assert_eq!(function.english_name, english);
+        assert_eq!(data.get_global_function(english).map(|found| found.id), Some(function.id));
+        assert_eq!(function.return_type.as_deref(), returns);
+        assert_eq!(function.parameters.len(), parameters);
+        assert!(function.parameters.iter().all(|parameter| !parameter.is_optional));
+        assert_eq!(function.min_version.as_deref(), Some("8.3.27"));
+        let context = function.context.as_ref().unwrap();
+        assert!(context.server && context.thick_client && context.external_connection);
+        assert!(!context.thin_client && !context.web_client && !context.mobile_client);
+    }
+}
+
 /// Every version correction must resolve to a record of the built-in facts that
 /// is served with the date the entry names: a correction of an absent target is
 /// skipped at load time, so a misspelt or stale entry would otherwise go unnoticed.
@@ -1732,6 +1768,29 @@ fn every_version_correction_resolves_to_a_built_in_record_served_with_its_date()
             }
         }
     }
+}
+
+/// The archives the facts are built from start at 8.3.8 and know `УправляемаяФорма` until
+/// 8.3.14, so these dates come from the platform help.
+#[test]
+fn dates_the_archives_do_not_know_come_from_the_platform_help() {
+    let help = PlatformHelp::without_io(&PlatformHelpRequest::Bundled).unwrap();
+    let data = PlatformData::from_help(help);
+    let type_date = |name: &str| data.get_type(name).unwrap().min_version.clone();
+    let form_date =
+        |name: &str| data.get_method("ClientApplicationForm", name).unwrap().min_version.clone();
+
+    assert_eq!(type_date("Массив").as_deref(), Some("8.0"));
+    assert_eq!(type_date("ФормаКлиентскогоПриложения").as_deref(), Some("8.2"));
+    assert_eq!(form_date("Закрыть").as_deref(), Some("8.2"));
+    assert_eq!(form_date("ПоказатьВыборИзСписка").as_deref(), Some("8.3.3"));
+    let function = data.get_global_function("СтрНайти").unwrap();
+    assert_eq!(function.min_version.as_deref(), Some("8.3.6"));
+
+    // The control: the archives date what is really new, and nothing dates `Произвольный`.
+    assert_eq!(type_date("ТокенДоступа").as_deref(), Some("8.3.21"));
+    assert_eq!(form_date("ВыбратьИзСпискаАсинх").as_deref(), Some("8.3.18"));
+    assert_eq!(type_date("Произвольный"), None);
 }
 
 /// The folded names of the functions the shipped passing attestation leaves out.

@@ -166,6 +166,13 @@ impl AnalysisProvider for SalsaProvider<'_> {
         self.db.resolve_metadata_object(file_id, mdo_type, name)
     }
 
+    fn calculation_register_repeated_full_writes(
+        &self,
+        file_id: FileId,
+    ) -> Vec<hir::RepeatedCalculationRegisterWrite> {
+        hir::calculation_register_repeated_full_writes(self.db, file_id)
+    }
+
     fn resolve_metadata_object_declared_name(
         &self,
         file_id: FileId,
@@ -442,17 +449,7 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn owner_has_form_context(&self, file_id: FileId, owner: DefWithBodyId) -> bool {
-        if self.effective_for(file_id).is_some() {
-            match owner {
-                DefWithBodyId::Method(local_id) => hir::method_has_form_context(
-                    self.interface_method(MethodId { module: ModuleId::new(file_id), local_id })
-                        .as_deref(),
-                ),
-                DefWithBodyId::ModuleCode => true,
-            }
-        } else {
-            hir::owner_has_form_context(self.db, file_id, owner)
-        }
+        self.routed_owner_has_form_context(file_id, owner)
     }
 
     fn interface_method_named(
@@ -508,17 +505,7 @@ impl AnalysisProvider for SalsaProvider<'_> {
         &self,
         module_id: ModuleId,
     ) -> Arc<hir::call_graph::ModuleMemberShadowScopes> {
-        if self.effective_for(module_id.file_id).is_some() {
-            let vars = self.module_interface(module_id).variable_env_scopes();
-            return Arc::new(hir::call_graph::ModuleMemberShadowScopes::build(
-                &vars,
-                Some(&self.module_metadata(module_id)),
-            ));
-        }
-        crate::body_shared_sets::module_member_shadow_scopes_query(
-            self.db,
-            FileIdInput::new(self.db, module_id.file_id),
-        )
+        self.routed_module_member_shadow_scopes(module_id)
     }
 
     fn interface_variable_named(
@@ -560,6 +547,15 @@ impl AnalysisProvider for SalsaProvider<'_> {
         )
     }
 
+    fn owner_compilation_modes(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+    ) -> hir::execution_env::CompilationModes {
+        let (eff, weav) = (self.effective_for(file_id), self.weaving_for(file_id));
+        hir::routed_owner_compilation_modes(self.db, file_id, owner, eff, weav)
+    }
+
     fn platform_call_effects(
         &self,
         file_id: FileId,
@@ -591,31 +587,7 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn infer_owner(&self, file_id: FileId, owner: DefWithBodyId) -> hir::InferOwnerResult {
-        // Owner inference is a per-body projection of the same merge routing as `infer`:
-        // an effective `#Вставка` body must be inferred in the spliced module context and a
-        // weaving interceptor in the base-fallback one, otherwise its assignment-target
-        // verdicts describe a different body than the one the caller is walking.
-        if let Some(eid) = self.effective_for(file_id) {
-            let bodies = hir::module_bodies_effective(self.db, eid);
-            let body = match owner {
-                DefWithBodyId::Method(local_id) => bodies.body(local_id),
-                DefWithBodyId::ModuleCode => bodies.module_code(),
-            };
-            if let Some(body) = body {
-                return hir::infer_effective_owner(self.db, eid, owner, body);
-            }
-        }
-        if let Some(wid) = self.weaving_for(file_id) {
-            let bodies = self.db.module_bodies(ModuleId::new(file_id));
-            let body = match owner {
-                DefWithBodyId::Method(local_id) => bodies.body(local_id),
-                DefWithBodyId::ModuleCode => bodies.module_code(),
-            };
-            if let Some(body) = body {
-                return hir::infer_weaving_owner(self.db, wid, owner, body);
-            }
-        }
-        hir::infer_owner(self.db, file_id, owner)
+        self.routed_infer_owner(file_id, owner)
     }
 
     fn value_origin(
@@ -625,6 +597,16 @@ impl AnalysisProvider for SalsaProvider<'_> {
         expr: hir::ExprId,
     ) -> hir::ValueOrigin {
         hir::value_origin_of(self.db, file_id, owner, expr)
+    }
+
+    fn platform_object_exprs(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        exprs: &[hir::ExprId],
+        names: [&str; 2],
+    ) -> rustc_hash::FxHashSet<hir::ExprId> {
+        hir::platform_object_exprs(self.db, file_id, owner, exprs, names)
     }
 
     fn text_comparison_facts(
@@ -689,19 +671,28 @@ impl AnalysisProvider for SalsaProvider<'_> {
         }
     }
 
+    fn executed_query_parameter_facts(
+        &self,
+        file_id: FileId,
+        owner: DefWithBodyId,
+        body: &Arc<hir::Body>,
+    ) -> rustc_hash::FxHashMap<hir::ExprId, hir::ExecutedQueryParameterFacts> {
+        let flow = self.body_flow_for(file_id, owner, body);
+        let infer = self.infer_owner(file_id, owner);
+        hir::executed_query_parameter_facts(
+            self.db,
+            &flow,
+            &infer,
+            matches!(owner, DefWithBodyId::Method(_)),
+        )
+    }
+
     fn query_literal_flow_facts(
         &self,
         file_id: FileId,
         owner: DefWithBodyId,
     ) -> Option<Arc<rustc_hash::FxHashMap<hir::ExprId, hir::QueryLiteralFlowFacts>>> {
-        if let Some(eid) = self.effective_for(file_id) {
-            crate::queries::query_literal_flow_facts_effective_query(self.db, eid, owner)
-        } else if let Some(wid) = self.weaving_for(file_id) {
-            crate::queries::query_literal_flow_facts_weaving_query(self.db, wid, owner)
-        } else {
-            let input = FileIdInput::new(self.db, file_id);
-            crate::queries::query_literal_flow_facts_standalone_query(self.db, input, owner)
-        }
+        self.routed_query_literal_flow_facts(file_id, owner)
     }
 
     fn arg_diagnostics_of(
@@ -775,17 +766,7 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn method_line_index(&self, method_id: hir::MethodId) -> Arc<line_index::LineIndex> {
-        if self.effective_for(method_id.module.file_id).is_some() {
-            let text = self
-                .method_syntax(method_id)
-                .map(|root| root.text().to_string())
-                .unwrap_or_default();
-            return Arc::new(line_index::LineIndex::new(&text));
-        }
-        crate::queries::method_line_index_query(
-            self.db,
-            hir::MethodIdInput::new(self.db, method_id),
-        )
+        self.routed_method_line_index(method_id)
     }
 
     fn file_source_root_id(&self, file_id: FileId) -> SourceRootId {
@@ -793,7 +774,8 @@ impl AnalysisProvider for SalsaProvider<'_> {
     }
 
     fn method_cfg(&self, method_id: hir::MethodId) -> Arc<hir::cfg::ControlFlowGraph> {
-        self.db.method_cfg(hir::MethodIdInput::new(self.db, method_id))
+        self.effective_method_cfg(method_id)
+            .unwrap_or_else(|| self.db.method_cfg(hir::MethodIdInput::new(self.db, method_id)))
     }
 
     fn method_path_terminates(

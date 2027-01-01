@@ -36,6 +36,7 @@ use stdx::case::CaseExt;
 use vfs::FileId;
 
 mod completeness;
+pub(crate) use completeness::{incremental_fallback_reason, UnsafeAuxCasing};
 pub(crate) mod resolve_index;
 
 #[cfg(test)]
@@ -144,7 +145,17 @@ use crate::graph::input::{db_for_files_in_snapshot, GraphBatchSnapshot};
 // ids) for parallel bounded-memory `graph(action="resolve")`.
 // 44: `unresolved_calls` holds the global common modules an idle handler may come from. Without
 // those rows a patch of an older graph never finds the module that attaches the handler.
-pub(crate) const SCHEMA_VERSION: u32 = 44;
+// 45: object and dependent IDs use the declared spelling whenever it is unambiguous, and
+// patching one form's module keeps the elements of namesake forms that share its node (base
+// and extension). Version-44 graphs can lack those elements or depend on first-reference
+// casing while every source fingerprint matches, so they must be rebuilt before serving.
+// 46: a piece of a query text concatenated with a run-time value yields the `query_ref` edges of
+// every query in it, not only of a piece whose first word starts a query. Older graphs lack
+// those edges for unchanged sources, so they must be rebuilt before serving.
+// 47: `unresolved_calls` stores canonical folded scopes for common/manager modules, including
+// manager calls of objects without a manager module. Older graphs lack those rows or store
+// unfolded scopes, so they must be rebuilt before serving.
+pub(crate) const SCHEMA_VERSION: u32 = 47;
 
 /// One file's persisted identity in the `files` table: its complete content hash,
 /// a compact projection retained for the existing drift API, and (for `.bsl`) its
@@ -534,7 +545,20 @@ impl GraphDbWriter {
         Ok(())
     }
 
-    /// Persist the set of inconsistently-cased objects into a single `meta` row
+    /// Persist whether any form module in this build was reached through a symlinked path.
+    /// Incremental `Form.xml` updates read this flag so deleting a form symlink still triggers
+    /// a full rebuild instead of leaving stale rows under the previous walked form key.
+    pub(crate) fn write_has_symlinked_forms(&mut self, has_symlinked: bool) -> anyhow::Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('has_symlinked_forms', ?1)",
+                params![if has_symlinked { "1" } else { "0" }],
+            )
+            .context("writing has_symlinked_forms flag")?;
+        Ok(())
+    }
+
+    /// Persist unresolved casing conflicts into a single `meta` row
     /// (`casing_variants`, newline-joined). The incremental fast path reads it to
     /// refuse a body-only update that touches such an object. Empty for the common,
     /// consistently-cased configuration.
@@ -1203,6 +1227,11 @@ fn spawn_build_watchdog(
                     }
                     if abort_on_stall {
                         tracing::error!("BSL_GRAPH_STALL_ABORT=1: aborting the stalled process");
+                        // Stderr of a stdio server is written by its own thread; give the writer
+                        // a brief best-effort window to flush before aborting (when the queue is
+                        // already full because the client never reads, the record may still be
+                        // dropped like any other stderr log).
+                        std::thread::sleep(std::time::Duration::from_millis(200));
                         std::process::abort();
                     }
                 }
@@ -1434,6 +1463,7 @@ pub(crate) fn build_graph_database_inner(
     let file_rows = file_rows?;
     writer.write_files(&file_rows)?;
     writer.write_casing_variants(&summary.casing_variant_objects)?;
+    writer.write_has_symlinked_forms(completeness::universe_has_symlinked_form(universe))?;
     writer.write_unresolved_calls(&summary.unresolved_calls)?;
     writer.write_dynamic_calls(&summary.dynamic_calls)?;
     writer.write_dynamic_queries(&summary.dynamic_queries)?;
@@ -1456,10 +1486,9 @@ pub(crate) fn build_graph_database_inner(
 }
 
 /// Canonicalise a freshly-projected aux (`mdo`/`attribute`) node/edge id against the
-/// object spellings already in the store. The durable id embeds the source-written
-/// object casing, but a full rebuild fixes it to the global first-seen owner; an
-/// incremental reprojection of a subset only knows the subset's casing, so for an
-/// object an unchanged module already owns we must reuse the stored spelling.
+/// object spellings already in the store. Unambiguous declarations already
+/// produce matching IDs. First-seen owners without such a definition still
+/// need the stored spelling after the incremental safety check.
 ///
 /// `existing_mdo` maps each stored `mdo/<Type>/<obj>` id, lowercased (Unicode-aware,
 /// since SQLite's `lower()` folds ASCII only and object names are Cyrillic), to its
@@ -1496,10 +1525,21 @@ fn split_attribute_id(id: &str) -> Option<(&'static str, &str)> {
     ["attribute/", "ts_attr/"].into_iter().find_map(|p| Some((p, id.strip_prefix(p)?)))
 }
 
+const MDO_NODE_KIND: &str = "mdo";
+
+/// All `(sql_kind, id_prefix)` pairs whose nodes [`aux_object`] parses for `etype`.
+pub(crate) fn aux_kind_prefixes(etype: &str) -> [(&'static str, String); 3] {
+    [
+        (MDO_NODE_KIND, format!("mdo/{etype}/")),
+        ("attribute", format!("attribute/{etype}/")),
+        ("attribute", format!("ts_attr/{etype}/")),
+    ]
+}
+
 /// Split an aux durable id into its `(EnglishType, object)` segments. `None` for a
 /// `method`/`module` id. Object/type segments never contain `/` (BSL identifiers and
 /// english type names exclude it), so the split is unambiguous.
-fn aux_object(id: &str) -> Option<(&str, &str)> {
+pub(crate) fn aux_object(id: &str) -> Option<(&str, &str)> {
     if let Some(rest) = id.strip_prefix("mdo/") {
         return rest.split_once('/');
     }
@@ -1529,13 +1569,14 @@ fn incremental_safety_check(
     conn: &Connection,
     changed_files: &[String],
     rows: &ide::ReprojectedRows,
+    metadata_owner_ids: &[String],
     roots: Option<&bsl_search::WorkspaceRoots>,
 ) -> anyhow::Result<()> {
     use std::collections::{HashMap, HashSet};
 
     install_changed_file_keys(conn, changed_files, roots)?;
 
-    // (C) Objects the full build saw with inconsistent casing across modules. Their
+    // (C) Objects without an unambiguous declaration and with inconsistent casing. Their
     // cross-module first-seen ordering is not reconstructable from the canonicalised
     // store, so the fast path must not touch them. Recorded as lowercased
     // `englishtype/object` keys in the `casing_variants` meta row.
@@ -1559,7 +1600,8 @@ fn incremental_safety_check(
     {
         let mut stmt = conn.prepare("SELECT id FROM nodes WHERE kind IN ('mdo', 'attribute')")?;
         let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        for id in ids.flatten() {
+        for id in ids {
+            let id = id?;
             if let Some((etype, obj)) = aux_object(&id) {
                 stored_obj
                     .entry((etype.to_lowercase(), obj.to_lowercase()))
@@ -1570,23 +1612,26 @@ fn incremental_safety_check(
     let reprojected_aux = rows
         .nodes
         .iter()
-        .filter(|n| n.kind == "mdo" || n.kind == "attribute")
+        .filter(|n| n.kind == MDO_NODE_KIND || n.kind == "attribute")
         .map(|n| n.id.as_str())
-        .chain(rows.edges.iter().map(|e| e.to_id.as_str()));
+        .chain(rows.edges.iter().flat_map(|e| [e.from_id.as_str(), e.to_id.as_str()]));
     for id in reprojected_aux {
         if touches_variant(id) {
-            anyhow::bail!("incremental update: touches casing-variant object {id}; full rebuild");
+            return Err(UnsafeAuxCasing(format!(
+                "incremental update: touches casing-variant object {id}; full rebuild"
+            ))
+            .into());
         }
         if let Some((etype, obj)) = aux_object(id) {
             if let Some(stored) = stored_obj.get(&(etype.to_lowercase(), obj.to_lowercase())) {
                 if stored != obj {
-                    anyhow::bail!(
-                        "incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild"
-                    );
+                    return Err(UnsafeAuxCasing(format!("incremental update: aux object casing drift ({obj} vs stored {stored}); full rebuild")).into());
                 }
             }
         }
     }
+    completeness::check_form_owner_casing(metadata_owner_ids, rows, &variant_keys, &stored_obj)?;
+    completeness::check_stored_changed_form_keys(conn, metadata_owner_ids)?;
 
     // (B) Aux objects the changed modules referenced before the edit. A tabular-section column
     // is left out: the query that reads it references its object too, which decides ownership.
@@ -1597,13 +1642,14 @@ fn incremental_safety_check(
     let old_aux: HashSet<String> = {
         let mut stmt = conn.prepare(old_sql)?;
         let it = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        it.filter_map(|r| r.ok()).collect()
+        it.collect::<rusqlite::Result<_>>()?
     };
     for id in &old_aux {
         if touches_variant(id) {
-            anyhow::bail!(
+            return Err(UnsafeAuxCasing(format!(
                 "incremental update: drops/keeps a casing-variant object {id}; full rebuild"
-            );
+            ))
+            .into());
         }
     }
     let new_aux: HashSet<&str> = rows
@@ -1619,12 +1665,16 @@ fn incremental_safety_check(
            AND NOT EXISTS (SELECT 1 FROM changed_file_keys changed \
                            WHERE changed.root_id = n.file_root_id \
                              AND changed.path = n.file_path)";
+    // A surviving caller cannot change a declared owner's spelling. This also
+    // covers an owner absent from the new rows after its last local use disappeared.
+    let declared: HashSet<_> = rows.declared_names.owners().collect();
     for dropped in old_aux.iter().filter(|x| !new_aux.contains(x.as_str())) {
+        if aux_object(dropped).is_some_and(|key| declared.contains(&key)) {
+            continue;
+        }
         let survivors: i64 = conn.query_row(survivors_sql, params![dropped], |r| r.get(0))?;
         if survivors > 0 {
-            anyhow::bail!(
-                "incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild"
-            );
+            return Err(UnsafeAuxCasing(format!("incremental update: dropped aux ref {dropped} still referenced by an unchanged module; full rebuild")).into());
         }
     }
     Ok(())
@@ -1776,49 +1826,25 @@ pub(crate) fn local_metadata_delta(
             &mut owners,
             &mut forms,
         );
-        let mut matched_form_keys = Vec::new();
         for (_file_id, module_path) in &universe.files {
             let Some(xml_candidate) = form_xml_for_module(module_path) else { continue };
             if !xml.eq_ignore_ascii_case(&xml_candidate) {
                 continue;
             }
-            let text = module_path.to_string_lossy().replace('\\', "/");
-            let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
-            let scope = owner.as_ref().map_or_else(
-                || "common".to_owned(),
-                |(kind, object)| format!("{}/{}", kind.english_name(), object),
-            );
-            owners.push(format!("form/{scope}/{form_name}"));
-            matched_form_keys.push((owner, form_name));
-            found_owner = true;
-        }
-        if !matched_form_keys.is_empty() {
-            for (_file_id, module_path) in &universe.files {
-                let text = module_path.to_string_lossy().replace('\\', "/");
-                let Some((owner, form_name)) = ide::form_key_for_path(&text) else { continue };
-                let same_key = matched_form_keys.iter().any(|(target_owner, target_form)| {
-                    stdx::case::eq_ignore_case(&form_name, target_form)
-                        && match (&owner, target_owner) {
-                            (None, None) => true,
-                            (Some((k1, o1)), Some((k2, o2))) => {
-                                k1 == k2 && stdx::case::eq_ignore_case(o1, o2)
-                            }
-                            _ => false,
-                        }
-                });
-                if same_key {
-                    let scope = owner.as_ref().map_or_else(
-                        || "common".to_owned(),
-                        |(kind, object)| format!("{}/{}", kind.english_name(), object),
-                    );
-                    owners.push(format!("form/{scope}/{form_name}"));
-                    forms.push(module_path.clone());
-                }
+            let walked = universe.walked_path_for(module_path).unwrap_or(module_path);
+            if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, module_path) {
+                return Ok(None);
             }
+            let Some(owner) = completeness::form_owner_id(module_path) else { continue };
+            owners.push(owner);
+            found_owner = true;
         }
         if !found_owner {
             return Ok(None);
         }
+    }
+    if !completeness::append_namesake_forms(&conn, universe, &mut owners, &mut forms)? {
+        return Ok(None);
     }
     owners.sort();
     owners.dedup();
@@ -1958,6 +1984,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     if changed_paths.is_empty() && metadata_paths.is_empty() && xml_observations.is_empty() {
         return Ok(BodyPatch {
             rows: ide::ReprojectedRows {
+                declared_names: Default::default(),
                 nodes: Vec::new(),
                 edges: Vec::new(),
                 sig_hashes: FxHashMap::default(),
@@ -2041,6 +2068,7 @@ pub(crate) fn compute_body_patch_with_metadata(
             }
         })?;
         ide::ReprojectedRows {
+            declared_names: Default::default(),
             nodes: projected_nodes,
             edges: projected_edges,
             sig_hashes: summary.module_sig_hashes,
@@ -2050,7 +2078,16 @@ pub(crate) fn compute_body_patch_with_metadata(
             dynamic_queries: summary.dynamic_queries,
         }
     } else if changed_modules.is_empty() {
+        let declared_names = if !effective_changed_paths.is_empty() {
+            all_modules
+                .first()
+                .map(|m| ide::graph_index::DeclaredNames::collect(&open_batch(&[*m])))
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
         ide::ReprojectedRows {
+            declared_names,
             nodes: Vec::new(),
             edges: Vec::new(),
             sig_hashes: FxHashMap::default(),
@@ -2085,13 +2122,21 @@ pub(crate) fn compute_body_patch_with_metadata(
     let mut metadata_owner_ids = owner_ids.to_vec();
     let mut metadata_form_paths = form_paths.to_vec();
     for path in &effective_changed_paths {
-        let text = path.to_string_lossy().replace('\\', "/");
-        let Some((owner, form)) = ide::form_key_for_path(&text) else { continue };
-        let scope = owner.map_or_else(
-            || "common".to_owned(),
-            |(kind, name)| format!("{}/{}", kind.english_name(), name),
-        );
-        metadata_owner_ids.push(format!("form/{scope}/{form}"));
+        let walked = universe.walked_path_for(path).unwrap_or(path);
+        let text = walked.to_string_lossy().replace('\\', "/");
+        let walked_key = ide::form_key_for_path(&text);
+        if !stdx::path_exclusion::same_path_ignoring_windows_verbatim(walked, path)
+            && (walked_key.is_some()
+                || ide::form_key_for_path(&path.to_string_lossy().replace('\\', "/")).is_some())
+        {
+            return Err(UnsafeAuxCasing(format!(
+                "symlinked form path cannot prove previous form key: {}",
+                walked.display()
+            ))
+            .into());
+        }
+        let Some((owner, form)) = walked_key else { continue };
+        metadata_owner_ids.push(completeness::format_form_owner_id(owner, &form));
         if let Some(xml) = form_xml_for_module(path).map(PathBuf::from) {
             if !metadata_form_paths.contains(&xml) {
                 metadata_form_paths.push(xml);
@@ -2104,15 +2149,12 @@ pub(crate) fn compute_body_patch_with_metadata(
         // become bindings in this same metadata publication. Their structural owner
         // prefixes join the same transaction, replacing rather than duplicating the
         // existing form→item/attribute and mdo→form rows.
-        for (_, path) in files {
-            let Some((owner, form)) = ide::form_key_for_path(&path.to_string_lossy()) else {
+        for (file_id, path) in files {
+            let text = paths.get(file_id).map(String::as_str).unwrap_or("");
+            let Some(owner) = completeness::form_owner_id_from_str(text) else {
                 continue;
             };
-            let scope = owner.map_or_else(
-                || "common".to_owned(),
-                |(kind, name)| format!("{}/{}", kind.english_name(), name),
-            );
-            metadata_owner_ids.push(format!("form/{scope}/{form}"));
+            metadata_owner_ids.push(owner);
             metadata_form_paths.push(path.clone());
         }
     }
@@ -2139,6 +2181,7 @@ pub(crate) fn compute_body_patch_with_metadata(
     }));
     form_modules.sort_by_key(|module| module.file_id);
     form_modules.dedup();
+    completeness::include_sibling_form_modules(&paths, &mut metadata_owner_ids, &mut form_modules);
     if !source_projection_empty && (!metadata_owner_ids.is_empty() || !form_modules.is_empty()) {
         if let Some(representative) = all_modules.first().copied() {
             let mut projection_ids = vec![representative];
@@ -2154,6 +2197,19 @@ pub(crate) fn compute_body_patch_with_metadata(
                 Some(&config_cache),
             );
             unread.extend(loaded.unread);
+            let declarations = ide::graph_index::DeclaredNames::collect(&loaded.db);
+            completeness::canonicalize_form_owner_ids(&declarations, &mut metadata_owner_ids);
+            // Owner filters and deletion prefixes are exact IDs. A changed XML
+            // declaration may differ even when the path itself did not change.
+            if !metadata_paths.is_empty() && owner_ids.iter().any(|id| id.starts_with("mdo/")) {
+                completeness::confirm_metadata_owners(
+                    &loaded.db,
+                    representative.file_id,
+                    &declarations,
+                    metadata_paths,
+                    owner_ids,
+                )?;
+            }
             let (nodes, edges) = ide::reproject_metadata_owners(
                 &loaded.db,
                 representative.file_id,
@@ -2178,40 +2234,27 @@ pub(crate) fn compute_body_patch_with_metadata(
         anyhow::bail!("graph source changed after the frozen batch snapshot was captured");
     }
 
-    let mut metadata_node_prefixes = Vec::new();
-    for owner in metadata_owner_ids {
-        if let Some(rest) = owner.strip_prefix("mdo/") {
-            metadata_node_prefixes.extend([
-                owner.clone(),
-                format!("attribute/{rest}"),
-                format!("tabular_section/{rest}"),
-                format!("ts_attr/{rest}"),
-                format!("form/{rest}"),
-                format!("form_item/{rest}"),
-                format!("form_attr/{rest}"),
-            ]);
-        } else if let Some(rest) = owner.strip_prefix("form/") {
-            metadata_node_prefixes.extend([
-                owner.clone(),
-                format!("form_item/{rest}"),
-                format!("form_attr/{rest}"),
-            ]);
-        }
-    }
-    metadata_node_prefixes.sort();
-    metadata_node_prefixes.dedup();
+    let metadata_node_prefixes = completeness::build_metadata_node_prefixes(&metadata_owner_ids);
 
-    // Normalised `(file_root_id, file_path)` keys for the changed modules — used both to gate the
-    // fast path and to scope the per-module deletes below.
-    let changed_files: Vec<String> =
-        changed_modules.iter().map(|m| paths[&m.file_id].clone()).collect();
+    // Normalised `(file_root_id, file_path)` keys for all changed modules (including
+    // deleted ones) — used both to gate the fast path and to scope the per-module deletes.
+    let changed_files: Vec<String> = effective_changed_paths
+        .iter()
+        .map(|p| universe.walked_path_for(p).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        .collect();
 
     // Bail to a full rebuild for the aux-casing cases the DB-pinned canonicalisation
     // cannot reproduce (a no-op for normal, consistent-casing edits).
     {
         let src = Connection::open_with_flags(src_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .with_context(|| format!("opening graph db {} read-only", src_path.display()))?;
-        incremental_safety_check(&src, &changed_files, &rows, project.search_roots.as_ref())?;
+        incremental_safety_check(
+            &src,
+            &changed_files,
+            &rows,
+            &metadata_owner_ids,
+            project.search_roots.as_ref(),
+        )?;
     }
 
     let mut all_changed_paths = changed_paths.to_vec();
@@ -2433,7 +2476,7 @@ fn write_body_patch(
         let existing_mdo: std::collections::HashMap<String, String> = {
             let mut stmt = tx.prepare("SELECT id FROM nodes WHERE kind = 'mdo'")?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-            rows.filter_map(|r| r.ok()).map(|id| (id.to_lowercase(), id)).collect()
+            rows.map(|id| id.map(|id| (id.to_lowercase(), id))).collect::<rusqlite::Result<_>>()?
         };
 
         // Keep the reverse index local to endpoints whose incoming edges this patch changes.
@@ -2646,6 +2689,12 @@ fn write_body_patch(
             tx.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('casing_variants', ?1)",
                 params![set.into_iter().collect::<Vec<_>>().join("\n")],
+            )?;
+        }
+        if completeness::universe_has_symlinked_form(universe) {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('has_symlinked_forms', '1')",
+                [],
             )?;
         }
 
@@ -2925,8 +2974,7 @@ fn plan_caller_delta(
             let Some(scope) = ide::scope_for_path(file) else {
                 return Ok(None); // not name-keyed → its callers aren't indexable
             };
-            let folded_scope =
-                ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
+            let folded_scope = ide::folded_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
                  WHERE target_scope = ?1 OR target_scope = ?2",
@@ -2983,8 +3031,7 @@ fn plan_caller_delta(
             return Ok(None); // not name-keyed → its callers aren't indexable
         }
         if let Some(scope) = scope.filter(|_| !moved.is_empty()) {
-            let folded_scope =
-                ide::folded_common_scope_for_path(file).unwrap_or_else(|| scope.clone());
+            let folded_scope = ide::folded_scope_for_path(file).unwrap_or_else(|| scope.clone());
             let mut stmt = conn.prepare(
                 "SELECT caller_root_id, caller_path FROM unresolved_calls \
                      WHERE (target_scope = ?1 OR target_scope = ?2) AND method_lower = ?3",

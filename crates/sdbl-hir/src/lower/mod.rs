@@ -1,6 +1,7 @@
 mod chained_in;
 mod clauses;
 mod context;
+mod declared_sources;
 mod diagnostics;
 #[cfg(test)]
 mod document_journal_tests;
@@ -28,6 +29,7 @@ use crate::source_map::SdblSourceMap;
 
 pub use chained_in::chained_in_predicate_ranges;
 pub use context::LoweringContext;
+pub use query_checks::{for_update_clause_range, for_update_keyword_range};
 
 use bsl_metadata::{Configuration, QueryMetadataResolver};
 
@@ -263,6 +265,10 @@ fn lower_sdbl_to_hir_impl(
         if !ctx.graph_only {
             check_statement_into_rules(&member_asts, &mut sdbl_queries[first_member..]);
             if let Some(first) = sdbl_queries.get_mut(first_member) {
+                first
+                    .hir
+                    .diagnostics
+                    .extend(ctx.for_update_under_managed_locks_in_node(select_query.syntax()));
                 for range in chained_in::chained_in_predicate_ranges_in_node(
                     select_query.syntax(),
                     &parse_errors,
@@ -566,7 +572,8 @@ impl LoweringContext<'_> {
             crate::source_map::TokenCategory::ClauseKeyword,
         );
 
-        self.scope.set_declared_aliases(from_clause::declared_source_aliases(query.from_clause()));
+        let (aliases, source_count) = declared_sources::declared_sources(query.from_clause());
+        self.scope.set_declared_sources(aliases, source_count);
         let from = self.lower_from_clause(query.from_clause());
 
         for table in &from {

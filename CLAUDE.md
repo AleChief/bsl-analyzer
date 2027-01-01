@@ -81,7 +81,7 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
 6. **No warnings, no hook bypass**:
    - `cargo clippy --all-targets --all-features -- -D warnings` must pass.
    - `git commit --no-verify` / `git push --no-verify` are forbidden — fix the hook failure.
-   - `#[allow(...)]` requires a written rationale right next to it.
+   - `#[allow(...)]` states why it is right at that place: `reason = "..."`. Clippy (`allow_attributes_without_reason`) rejects one without it.
 
 7. **Compare with the previous release** when an MCP answer, parameter or tool, a diagnostic rule or the index changes:
    ```bash
@@ -89,6 +89,7 @@ Detailed reference: `docs/architecture/ARCHITECTURE.md`, `docs/contributing/DEVE
    python tests/release_scan/scan.py --binary target/release/bsl-analyzer-app --source .
    ```
    Code `1` means that something that worked has stopped working: fix it. If the change is intended, record it as `tests/release_scan/README.md` says. The other codes are described there too.
+   Code `0` can still come with new failures (`новые сбои` in the summary): a check the previous release did not have has failed. Fix the answer or the check in the same change, the README says how.
 
 ## BSL language
 
