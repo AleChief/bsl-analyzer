@@ -16,8 +16,9 @@ class Wire:
         self.guard = threading.Timer(200, self.p.kill); self.guard.start()
         self.n, self.got, self.more = 0, {}, threading.Condition()
         threading.Thread(target=self.read, daemon=True).start()
-        self.wait(self.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "repro", "version": "1"}}), 120)
+        self.first = self.wait(self.send("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "repro", "version": "1"}}), 120)
         self.hello = time.time() - self.start
+        if "error" in self.first: return
         self.p.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n'); self.p.stdin.flush()
 
     def read(self):
@@ -139,9 +140,17 @@ def parallel():
 
 def pause():
     p = Project(); p.module("Цены", "Процедура П() Экспорт\nКонецПроцедуры\n"); p.configuration()
-    s = Wire(p, "c"); print(f"   без паузы: initialize через {s.hello:.1f} с"); s.ready(); s.close()
-    p.put(".bsl-analyzer/watch-paused", str(int(time.time()) + 25)); s = Wire(p, "c"); print(f"   пауза 25 с, кэш готов: initialize через {s.hello:.1f} с")
-    s.ready(); p.put(".bsl-analyzer/watch-paused", str(int(time.time()) + 25)); t = time.time(); s.wait(s.send("tools/list", {})); print(f"   работающий сервер в паузе: tools/list через {time.time() - t:.1f} с"); s.close(); p.close()
+    signal = lambda seconds: p.put(".bsl-analyzer/watch-paused", str(int(time.time()) + seconds))
+    def start(title):
+        s = Wire(p, "c"); refused = (s.first.get("error") or {})
+        print(f"   {title}: initialize через {s.hello:.1f} с, " + (f"отказ: {json.dumps(refused, ensure_ascii=False)}" if refused else "сервер отвечает"), flush=True)
+        return s, not refused
+    s, _ = start("без паузы"); s.ready(); s.close()
+    for seconds in (3, 25, 90):
+        signal(seconds); s, served = start(f"пауза {seconds} с, кэш готов")
+        if served: s.close()
+        else: print("   процесс завершился сам, код", s.p.wait(20)); s.guard.cancel()
+    signal(-5); s, _ = start("после паузы"); s.ready(); signal(25); t = time.time(); s.wait(s.send("tools/list", {})); print(f"   работающий сервер в паузе: tools/list через {time.time() - t:.1f} с"); s.close(); p.close()
 
 
 for name, case in (("Б. занятый кэш", busy), ("В. виды", kinds), ("Г. форма расширения", extension_form), ("Д. порядок", order), ("Е. unknown", parallel), ("Ж. пауза", pause)):

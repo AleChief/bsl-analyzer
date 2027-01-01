@@ -15,7 +15,7 @@ jobs:
         include:
           - ref: b0d972f252fb2b4d46f75e2966c3186d06f70753
             side: develop
-          - ref: 415d6a090b7c71f2bf0f575b75db3daba0dc3f6c
+          - ref: bb3bc2421ab06faeec6eb2264543b65afc5829e5
             side: branch
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
@@ -35,4 +35,4 @@ jobs:
       - run: cargo build --locked --release -p bsl-analyzer --bin bsl-analyzer-app
         working-directory: code
       - name: Answers
-        run: timeout 300 python3 $REPRO/issues.py "$APP" busy
+        run: timeout 300 python3 $REPRO/issues.py "$APP" pause
