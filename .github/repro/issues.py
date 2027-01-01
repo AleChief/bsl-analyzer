@@ -119,7 +119,10 @@ def order():
     p.configuration()
     found = lambda s, limit: re.findall(r"CommonModules/([А-Яа-я]+)/", json.dumps(s.call("search", action="search_code", query="Остаток", limit=limit)[1], ensure_ascii=False))
     uniq = lambda x: list(dict.fromkeys(x)); ask = lambda s: uniq(found(s, 50)) + ["limit 2:"] + uniq(found(s, 2)); s = Wire(p, "c"); s.ready(); print("   до правки:", ask(s))
-    p.put("cf/CommonModules/Длинный/Ext/Module.bsl", m["Длинный"] + "// заметка\n"); time.sleep(12); print("   после правки:", ask(s)); s.close()
+    p.put("cf/CommonModules/Длинный/Ext/Module.bsl", m["Длинный"] + "// заметка\n"); t = time.time(); seen = {}
+    while time.time() - t < 25:
+        seen.setdefault(" ".join(ask(s)), round(time.time() - t, 1)); time.sleep(.4)
+    print("   после правки, ответ и секунда, когда он появился:"); [print("     ", at, k) for k, at in seen.items()]; s.close()
     s = Wire(p, "c2"); s.ready(); print("   с нуля:", ask(s)); s.close(); p.close()
 
 

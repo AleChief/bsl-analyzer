@@ -15,7 +15,7 @@ jobs:
         include:
           - ref: b0d972f252fb2b4d46f75e2966c3186d06f70753
             side: develop
-          - ref: 03b5c5fa1fd2d4e698ab4f36f616fd476bd0fe65
+          - ref: c60fdb846c2ca08fa9863f43a83273d1f8a77a15
             side: branch
     env:
       APP: ${{ github.workspace }}/code/target/release/bsl-analyzer-app
