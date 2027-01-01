@@ -102,10 +102,12 @@ def extension_form():
     for cf, f in (("cf", "ФормаЭлемента"), ("cfe", "Расш_Форма")):
         p.xml(f"{cf}/Catalogs/Товары/Forms/{f}.xml", "Form", f, "<FormType>Managed</FormType>")
         p.put(f"{cf}/Catalogs/Товары/Forms/{f}/Ext/Form.xml", '<?xml version="1.0" encoding="UTF-8"?>\n<Form xmlns="http://v8.1c.ru/8.3/xcf/logform" version="2.17"><Attributes/></Form>')
+    p.xml("cfe/Catalogs/Товары/Templates/Расш_Макет.xml", "Template", "Расш_Макет", "<TemplateType>TextDocument</TemplateType>")
     p.configuration(); s = Wire(p, "c"); s.ready(); base = dict(action="form", object_type="Catalog", object_name="Товары")
     for extra in ({}, {"root_id": "Расш"}, {"root_id": ""}, {"form_name": "Расш_Форма"}):
         x = s.call("metadata", **base, **extra); t = x[0] + json.dumps(x[1], ensure_ascii=False)
         print(f"   {extra}: ФормаЭлемента={'ФормаЭлемента' in t} Расш_Форма={'Расш_Форма' in t} полнота={completeness(x)} | {short(x, 260)}")
+    for extra in ({}, {"root_id": ""}, {"template_name": "Расш_Макет"}): print(f"   template {extra}:", short(s.call("metadata", **{**base, "action": "template"}, **extra), 260))
     s.close(); p.close()
 
 
@@ -143,6 +145,7 @@ def pause():
 
 
 for name, case in (("Б. занятый кэш", busy), ("В. виды", kinds), ("Г. форма расширения", extension_form), ("Д. порядок", order), ("Е. unknown", parallel), ("Ж. пауза", pause)):
+    if len(sys.argv) > 2 and case.__name__ not in sys.argv[2:]: continue
     print("#####", name, flush=True)
     try: case()
     except Exception: traceback.print_exc(file=sys.stdout)
