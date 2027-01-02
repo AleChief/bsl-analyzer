@@ -1566,6 +1566,7 @@ impl McpServer {
 
         let p = params.0;
         let mode = p.mode.as_deref().unwrap_or("auto");
+        let connection = tools::params::given_name(p.connection.as_deref());
         if p.predefined_code.as_ref().is_some_and(|code| p.action != "object" || code.is_empty()) {
             return Err(McpError::invalid_params(
                 "predefined_code requires action=object and a non-empty code",
@@ -1596,7 +1597,7 @@ impl McpServer {
         }
 
         let source_only = matches!(p.action.as_str(), "info" | "form" | "template");
-        let live = mode == "infobase" || (mode == "auto" && p.connection.is_some());
+        let live = mode == "infobase" || (mode == "auto" && connection.is_some());
         if live && source_only {
             return Err(McpError::invalid_params(
                 format!("Metadata action '{}' is unavailable in infobase mode", p.action),
@@ -1636,7 +1637,7 @@ impl McpServer {
                     let meta_type = require(p.meta_type, "meta_type", "tree in infobase mode")?;
                     tools::metadata::get_live_metadata_tree(
                         &self.state,
-                        p.connection.as_deref(),
+                        connection,
                         &meta_type,
                         p.name_mask,
                         p.max_items.unwrap_or(100),
@@ -1649,7 +1650,7 @@ impl McpServer {
                     let object_name = require(p.object_name, "object_name", "object")?;
                     tools::metadata::get_live_metadata_object(
                         &self.state,
-                        p.connection.as_deref(),
+                        connection,
                         &object_type,
                         &object_name,
                         p.predefined_code.as_deref(),
@@ -2861,7 +2862,7 @@ impl McpServer {
         let max_output_tokens =
             p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS);
         let member_kind = p.member_kind.map(SymbolMemberKindFilter::as_str);
-        let member_name = p.member_name.clone();
+        let member_name = tools::params::given_name(p.member_name.as_deref()).map(str::to_owned);
         let symbol = p.symbol.clone();
         let root_id = p.root_id.clone();
         let path = p.path.clone();
@@ -4065,7 +4066,7 @@ impl McpServer {
             SyntaxHelpParams::ByName(p) => tools::platform::bsl_syntax_help(
                 platform,
                 &p.name,
-                p.type_name.as_deref(),
+                tools::params::given_name(p.type_name.as_deref()),
                 p.max_output_tokens.unwrap_or(tools::response::DEFAULT_OUTPUT_BUDGET_TOKENS),
             ),
             SyntaxHelpParams::ByReferenceId(p) => {
@@ -4379,6 +4380,24 @@ mod surface_guards {
                     "{error}"
                 );
             }
+        }
+    }
+
+    /// Naming a connection moves `mode=auto` to the live infobase; a blank one names none.
+    #[tokio::test]
+    async fn a_blank_connection_leaves_metadata_on_the_sources() {
+        let server = McpServer::new(
+            McpProfile::Workspace,
+            SharedState::shared(bsl_platform::ProcessPlatform::instance()),
+        );
+        for (connection, live) in [("", false), ("  ", false), ("absent", true)] {
+            let call = serde_json::json!({"action": "info", "connection": connection});
+            let params = serde_json::from_value::<MetadataParams>(call).unwrap();
+            let token = tokio_util::sync::CancellationToken::new();
+            let answer =
+                server.metadata(Parameters(params), token, tasks::TaskCapable(false)).await;
+            let refused = answer.is_err_and(|e| e.message.contains("unavailable in infobase mode"));
+            assert_eq!(refused, live, "{connection:?}");
         }
     }
 
@@ -7806,6 +7825,40 @@ mod rescan_hatch_consultations {
         state.shutdown();
     }
 
+    /// A card with no members says the object has none, so a blank filter must not empty it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blank_member_name_keeps_every_member() {
+        let dir = stdx::test_temp::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../bsl-metadata/fixtures/designer");
+        std::fs::create_dir_all(dir.path().join("Catalogs")).unwrap();
+        for file in ["Configuration.xml", "Catalogs/Справочник1.xml"] {
+            std::fs::copy(fixture.join(file), dir.path().join(file)).unwrap();
+        }
+        let state = SharedState::workspace_with_manual_hub(dir.path().to_path_buf()).unwrap();
+        state.diagnostics().ensure_loading();
+        crate::diagnostics_state::test_support::wait_ready(state.diagnostics());
+        let server = McpServer::new(McpProfile::Workspace, state);
+
+        let mut shown = Vec::new();
+        for member_name in [None, Some(""), Some("  "), Some("реквизит1"), Some("НетТакого")]
+        {
+            let mut params = symbol_params("Справочник.Справочник1");
+            params.0.member_name = member_name.map(str::to_owned);
+            let response = server.symbol_info(params, token(), tasks::TaskCapable(false)).await;
+            let Ok(rmcp::model::CallToolResponse::Complete(card)) = response else {
+                panic!("the card is inline without task capability")
+            };
+            let card = card.structured_content.unwrap();
+            shown.push(card["members"].as_array().map_or(0, Vec::len));
+        }
+        let [unset, empty, spaces, one, none] = shown[..] else { unreachable!() };
+        assert!(unset > 1, "the catalog has members: {unset}");
+        assert_eq!((empty, spaces), (unset, unset));
+        assert_eq!((one, none), (1, 0), "a name still selects");
+        server.shutdown();
+    }
+
     /// An absent card for a request made BY NAME is a candidate; a name that resolved is
     /// not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8415,6 +8468,21 @@ mod platform_catalog_calls {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_blank_owner_type_is_an_unset_one() {
+        let server = reference_server();
+        let help = |type_name: Value| {
+            server.syntax_help(Parameters(json!({"name": "Сообщить", "type_name": type_name})))
+        };
+        let unset = help(Value::Null).await.unwrap();
+        assert_ne!(body(&unset)["status"], "not_found", "{}", body(&unset));
+        for blank in ["", "  "] {
+            assert_eq!(wire(&help(json!(blank)).await.unwrap()), wire(&unset), "{blank:?}");
+        }
+        let unknown = help(json!("НетТакогоТипа")).await.unwrap();
+        assert_eq!(body(&unknown)["unresolved"], "type_name");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

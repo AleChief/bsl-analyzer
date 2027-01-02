@@ -542,10 +542,8 @@ pub async fn execute_query(
         ));
     }
 
-    // Same reading of an empty name as `validate`: `connection` is one parameter of one tool,
-    // and two actions must not disagree about what an unset value means.
     let selected = state
-        .onec_connection(connection.filter(|name| !name.is_empty()))
+        .onec_connection(connection)
         .map_err(|e| McpError::invalid_params(e, Some(json!({"phase": "admission"}))))?;
     let client = selected.http_client().ok_or_else(|| {
         McpError::invalid_params(

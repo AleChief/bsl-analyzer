@@ -11,6 +11,7 @@ pub mod location;
 pub mod metadata;
 pub mod name_answer;
 pub mod outline;
+pub(crate) mod params;
 pub mod platform;
 pub mod query;
 pub mod redact;
