@@ -68,15 +68,15 @@ def reply(path: str, b: dict) -> tuple[int, Any]:
             return 400, {"error": "Объект метаданных не найден: " + b["metadata"]}
         if b.get("metadata"):  # из записей эталона с документом связано только проведение
             rows = [r for r in rows if r[3] == "_$Data$_.Post"]
-        rows = rows[: b["limit"] or 100]
-        return 200, {"columns": LOG["columns"], "rows": rows, "total": len(rows), "truncated": len(rows) >= (b["limit"] or 100)}
+        limit = b["limit"] or 100
+        return 200, {"columns": LOG["columns"], "rows": rows[:limit], "total": len(rows[:limit]), "truncated": len(rows) > limit}
     kind = next((k for k in m.KINDS.values() if k.many == b.get("meta_type")), None)
     if path in ("/metadata-list", "/metadata-structure") and not kind:
         return 400, {"error": "Unknown metadata type: " + str(b.get("meta_type"))}
     if path == "/metadata-list":
         mask, limit = (b.get("name_mask") or "").upper(), b["limit"] or 100
         found = [{"name": o.name, "full_name": o.ru, "synonym": o.syn} for o in m.OBJECTS if o.kind == kind.en and (mask in o.name.upper() or mask in o.syn.upper())]
-        return 200, {"items": found[:limit], "returned": len(found[:limit]), "truncated": len(found[:limit]) >= limit}
+        return 200, {"items": found[:limit], "returned": len(found[:limit]), "truncated": len(found) > limit}
     if path == "/metadata-structure":
         o = m.BY_NAME.get((kind.en, b["name"]))
         return (200, structure(o)) if o else (404, {"error": "Metadata object not found: " + b["name"]})

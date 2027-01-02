@@ -301,10 +301,18 @@ pub fn debug_wait_stop(
     timeout_secs: Option<u64>,
     max_output_tokens: usize,
 ) -> Result<CallToolResult, McpError> {
+    let timeout = std::time::Duration::from_secs(timeout_secs.unwrap_or(30));
+    // Checked before the session is taken: a deadline that overflows panics with the session
+    // locked, and every later action, `disconnect` included, would then fail until a restart.
+    if std::time::Instant::now().checked_add(timeout).is_none() {
+        return Err(McpError::invalid_params(
+            format!("timeout_secs is too large: {}", timeout.as_secs()),
+            None,
+        ));
+    }
     let mut guard = session_mutex.lock().unwrap();
     let session =
         guard.as_mut().ok_or_else(|| McpError::invalid_params("No active debug session", None))?;
-    let timeout = std::time::Duration::from_secs(timeout_secs.unwrap_or(30));
     let stop = session
         .wait_for_stop(timeout)
         .map_err(|e| McpError::internal_error(format!("Error waiting for stop: {e}"), None))?;
@@ -436,17 +444,32 @@ pub fn debug_locals(
         }
         return Ok(CallToolResult::success(vec![ContentBlock::text(out)]));
     }
-    let mut out = format!("# Local Variables (stack level {})\n\n", level);
-    let _ = writeln!(out, "| Name | Type | Value |");
-    let _ = writeln!(out, "|------|------|-------|");
-    for v in &vars {
-        let expandable = if v.expandable { " >" } else { "" };
-        let _ = writeln!(out, "| {}{expandable} | {} | {} |", v.name, v.type_name, v.value);
-    }
+    let mut out = format_locals(level, &vars);
     if !warnings.is_empty() {
         out.push_str(&warnings);
     }
     Ok(text_within_budget(out, max_output_tokens, LOCALS_NOTE))
+}
+
+/// A value is any text of the running program: a pipe or a line break in it would split the row
+/// into extra columns or lines, and the budget's row-boundary cut would land inside a value.
+fn format_locals(level: u32, vars: &[bsl_debug::session::Variable]) -> String {
+    use crate::tools::metadata::escape_markdown;
+
+    let mut out = format!("# Local Variables (stack level {level})\n\n");
+    let _ = writeln!(out, "| Name | Type | Value |");
+    let _ = writeln!(out, "|------|------|-------|");
+    for v in vars {
+        let _ = writeln!(
+            out,
+            "| {}{} | {} | {} |",
+            escape_markdown(&v.name),
+            if v.expandable { " >" } else { "" },
+            escape_markdown(&v.type_name),
+            escape_markdown(&v.value)
+        );
+    }
+    out
 }
 
 pub fn debug_eval(
@@ -497,6 +520,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_local_keeps_its_row_whatever_its_value_holds() {
+        let local =
+            |name: &str, type_name: &str, value: &str, expandable| bsl_debug::session::Variable {
+                name: name.into(),
+                type_name: type_name.into(),
+                value: value.into(),
+                expandable,
+            };
+        let out = format_locals(
+            1,
+            &[
+                local("Строка", "Строка", "\"Кресло | офисное\nсерое\"", false),
+                local("Путь", "Строка", "\"C:\\Обмен\"", false),
+                local("Сумма", "Число", "12,3", false),
+                local("Данные", "Структура", "Структура", true),
+            ],
+        );
+        let rows: Vec<&str> = out.lines().skip(4).collect();
+        assert_eq!(
+            rows,
+            [
+                "| Строка | Строка | \"Кресло \\| офисное серое\" |",
+                "| Путь | Строка | \"C:\\\\Обмен\" |",
+                "| Сумма | Число | 12,3 |",
+                "| Данные > | Структура | Структура |",
+            ]
+        );
+    }
+
+    #[test]
     fn eval_within_budget_is_untouched() {
         assert_eq!(format_eval("Итог", "42", "Число", 6000), "**Итог** = `42` (Число)");
     }
@@ -516,5 +569,16 @@ mod tests {
         let out = format_eval(&"э".repeat(10_000), "1", "Число", 100);
         assert!(out.len() <= 100 * 4, "must stay inside the budget: {}", out.len());
         assert!(out.ends_with(EVAL_NOTE), "an expression-driven cut must be marked: {out}");
+    }
+
+    #[test]
+    fn a_wait_that_no_clock_can_hold_is_refused_before_the_session_is_taken() {
+        let session = Arc::new(Mutex::new(None));
+        let refusal = |secs| {
+            debug_wait_stop(&session, Some(secs), 6000).expect_err("there is no session").message
+        };
+        assert_eq!(refusal(u64::MAX), format!("timeout_secs is too large: {}", u64::MAX));
+        assert_eq!(refusal(86_400), "No active debug session", "a long wait is not refused");
+        assert!(!session.is_poisoned());
     }
 }
