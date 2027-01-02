@@ -524,7 +524,8 @@ struct LegacySearchQueryParams {
     #[schemars(length(min = 1))]
     #[serde(deserialize_with = "deserialize_non_empty_string")]
     query: String,
-    /// Cap on returned hits (default 10, max 50).
+    /// Cap on returned hits (default 10, minimum 1, max 50).
+    #[schemars(range(min = 1))]
     limit: Option<usize>,
     /// Output budget in tokens (~4 chars each) for the text listing and the structured hits
     /// together; over-budget results are trimmed to fit with `budget_exhausted: true` (default
@@ -543,7 +544,8 @@ struct DocsSearchParams {
     #[schemars(length(min = 1))]
     #[serde(deserialize_with = "deserialize_non_empty_string")]
     query: String,
-    /// Cap on returned platform-reference hits (default 10, max 50).
+    /// Cap on returned platform-reference hits (default 10, minimum 1, max 50).
+    #[schemars(range(min = 1))]
     limit: Option<usize>,
     /// Output budget in tokens (~4 chars each) for text and structured content together.
     max_output_tokens: Option<usize>,
@@ -1919,7 +1921,7 @@ impl McpServer {
             // tier then semantic tail).
             SearchCommand::SearchCode(params) => {
                 let query = params.query;
-                let limit = params.limit.unwrap_or(10).min(50);
+                let limit = tools::search::hit_limit(params.limit)?;
                 let max_output_tokens = usize::MAX;
                 if self.state.diagnostics().worktree.is_some() {
                     let state = self.state.clone();
@@ -2071,7 +2073,7 @@ impl McpServer {
                 let baseline = self.state.reference_baseline_view();
                 let configured = baseline.configured;
                 let external = baseline.external;
-                let limit = limit.unwrap_or(10).min(50);
+                let limit = tools::search::hit_limit(limit)?;
                 let max_output_tokens = usize::MAX;
                 let outcome = tools::search::search_call(ct, move |cancel| {
                     let semantic_failure =
@@ -3949,7 +3951,7 @@ impl McpServer {
                     }
                     _ => unreachable!(),
                 };
-                let limit = limit.unwrap_or(10).min(50);
+                let limit = tools::search::hit_limit(limit)?;
                 let max_output_tokens = usize::MAX;
                 let engine = self.state.search_engine().clone();
                 let platform = self.state.platform();
@@ -7214,7 +7216,7 @@ mod tool_descriptions {
             it (already bounded by `limit`), not the configuration-wide match count.
               - action: Requested search, platform-listing, or lifecycle action.
               - kind: Optional platform entity kind: type, method, property, constructor, or global_function.
-              - limit: Cap on returned platform-reference hits (default 10, max 50).
+              - limit: Cap on returned platform-reference hits (default 10, minimum 1, max 50).
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query for the selected search action.
@@ -7316,7 +7318,7 @@ mod tool_descriptions {
             comparable within one response, meaningless across searches or backends.
               - action: Requested search, platform-listing, or lifecycle action.
               - kind: Optional platform entity kind: type, method, property, constructor, or global_function.
-              - limit: Cap on returned hits (default 10, max 50).
+              - limit: Cap on returned hits (default 10, minimum 1, max 50).
               - max_output_tokens: Output budget in tokens (~4 chars each) for text and structured content together.
               - name: Optional case-insensitive substring of the Russian or English platform entity name.
               - query: Free-text query.
@@ -8468,6 +8470,30 @@ mod platform_catalog_calls {
             .as_str()
             .unwrap()
             .to_owned()
+    }
+
+    /// "No results found" must mean that the index has none, so a search for zero hits is refused,
+    /// in every action that takes a limit and in both profiles.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_search_for_zero_hits_is_refused() {
+        let workspace = workspace_server();
+        let reference = reference_server();
+        for action in ["search_code", "find_docs", "search_docs"] {
+            for (limit, refused) in [(json!(0), true), (json!(1), false), (json!(null), false)] {
+                let call = json!({"action": action, "query": "Массив", "limit": limit});
+                let params = serde_json::from_value(call.clone()).unwrap();
+                let mut answers =
+                    vec![workspace.workspace_search(Parameters(params), token()).await];
+                if action != "search_code" {
+                    let params = serde_json::from_value(call).unwrap();
+                    answers.push(reference.reference_search(Parameters(params), token()).await);
+                }
+                for answer in answers {
+                    let zero = answer.is_err_and(|e| e.message == "limit must be at least 1");
+                    assert_eq!(zero, refused, "{action} with limit {limit}");
+                }
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
