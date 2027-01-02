@@ -282,7 +282,8 @@ pub const SYMBOL_KINDS: &[&str] = &[
 pub enum DefinitionRole {
     /// The declaration the configuration itself carries, or the only one there is.
     Base,
-    /// `&Вместо` — replaces the base body, which then runs only via `ПродолжитьВызов`.
+    /// `&Вместо` — replaces the base body, which then runs only via `ПродолжитьВызов` — or
+    /// `&ИзменениеИКонтроль`, whose edited copy of the base body runs in its place.
     Instead,
     /// `&Перед` — runs before the base body.
     Before,
@@ -1437,7 +1438,13 @@ fn weaving_sites(
             let Some(node) = candidate.syntax_node(&parse) else {
                 continue;
             };
-            let Some(interception) = hir::interceptor_target(&node) else {
+            // `&ИзменениеИКонтроль` runs instead of the base body, as the effective-exports
+            // calculation has it: same-named sites must not depend on which of the two
+            // replacing annotations the extension chose.
+            let replacement = hir::extract_change_and_validate(&node).map(|change| {
+                hir::Interception { kind: hir::InterceptionKind::Around, target: change.target }
+            });
+            let Some(interception) = replacement.or_else(|| hir::interceptor_target(&node)) else {
                 continue;
             };
             if !name_eq(&interception.target, method.as_str()) {
