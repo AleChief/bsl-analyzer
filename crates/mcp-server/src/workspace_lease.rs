@@ -1651,21 +1651,22 @@ impl LockGuard {
         Ok(Self { _file: file })
     }
 
-    /// Windows has no `flock`, but an open that shares neither reading nor writing is exclusive by
+    /// Windows has no `flock`, but an open for writing that does not share writing is exclusive by
     /// itself: a second opener fails with a sharing violation until the first handle closes.
-    /// Deleting stays shared, as it is under `flock`: a cache directory may be wiped under a live
-    /// owner.
+    /// Reading and deleting stay shared, as they are under `flock`: a cache directory may be copied
+    /// or wiped under a live owner.
     #[cfg(windows)]
     fn try_acquire(path: &Path) -> io::Result<Self> {
         use std::os::windows::fs::OpenOptionsExt;
 
+        const FILE_SHARE_READ: u32 = 0x1;
         const FILE_SHARE_DELETE: u32 = 0x4;
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .share_mode(FILE_SHARE_DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open(path)?;
         Ok(Self { _file: file })
     }
